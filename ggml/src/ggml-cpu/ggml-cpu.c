@@ -3218,7 +3218,7 @@ struct ggml_cplan ggml_graph_plan(
 
 
 // Try to fuse the current node with subsequent nodes for better performance.
-// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied. With params == NULL only detect the fusion.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
 static int ggml_cpu_try_fuse_ops(
@@ -3246,13 +3246,43 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->ne[0]        == node->ne[0]   &&
                 mul_w->nb[0]        == sizeof(float)) {
 
-                ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                if (params) {
+                    ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                }
                 return 1;
             }
         }
     }
 
     return 0;
+}
+
+// NOPs and nodes without the compute flag are skipped
+static bool ggml_cpu_node_is_computed(const struct ggml_tensor * node) {
+    return !ggml_op_is_empty(node->op) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+}
+
+// small ops without internal barriers run on thread 0 only, so no barrier is needed between two of them
+static bool ggml_cpu_node_is_serial(const struct ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_MUL:
+        case GGML_OP_SCALE:
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_ROPE:
+        case GGML_OP_GLU:
+        case GGML_OP_UNARY:
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+        case GGML_OP_SET_ROWS:
+        case GGML_OP_SOFT_MAX:
+            return ggml_nelements(node->src[0]) <= 8192;
+        default:
+            return false;
+    }
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3286,31 +3316,47 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
-        if (ggml_op_is_empty(node->op)) {
-            // skip NOPs
+        if (!ggml_cpu_node_is_computed(node)) {
             continue;
         }
 
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-            continue;
-        }
+        const bool serial = params.nth > 1 && ggml_cpu_node_is_serial(node);
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-        if (n_fused > 0) {
-            node_n += n_fused;
+        int n_fused;
+        if (!serial) {
+            n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+            if (n_fused == 0) {
+                ggml_compute_forward(&params, node);
+            }
+        } else if (state->ith == 0) {
+            struct ggml_compute_params params1 = params;
+            params1.nth = 1;
+            n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params1, cplan);
+            if (n_fused == 0) {
+                ggml_compute_forward(&params1, node);
+            }
         } else {
-            ggml_compute_forward(&params, node);
+            n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, NULL, cplan);
         }
+        node_n += n_fused;
 
-        if (state->ith == 0 && cplan->abort_callback &&
+        // all threads take the same decision: skip the barrier only if this node and the next computed node are both serial
+        int next_n = node_n + 1;
+        while (next_n < cgraph->n_nodes && !ggml_cpu_node_is_computed(cgraph->nodes[next_n])) {
+            next_n++;
+        }
+        const bool sync = next_n < cgraph->n_nodes && !(serial && ggml_cpu_node_is_serial(cgraph->nodes[next_n]));
+
+        // abort only where all threads stop at the same node
+        if (state->ith == 0 && (sync || next_n >= cgraph->n_nodes) && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
-        if (node_n + 1 < cgraph->n_nodes) {
+        if (sync) {
             ggml_barrier(state->threadpool);
         }
     }
