@@ -3159,6 +3159,7 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t neq2 = node->src[0]->ne[2]; // number of query heads
                         const int64_t DK = node->src[1]->ne[0];
                         const int64_t DV = node->src[2]->ne[0];
+                        const int64_t nek1 = node->src[1]->ne[1];
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
@@ -3167,7 +3168,13 @@ struct ggml_cplan ggml_graph_plan(
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + CACHE_LINE_SIZE_F32));
+
+                        // Batched single row function: per thread the unmasked keys with a weight and a rescale factor per head,
+                        // for all heads and one chunk in the decode path, else for two heads (with their partials) and all keys
+                        size_t chunk_kv = (nek1 + n_chunks - 1)/n_chunks;
+                        size_t batched  = sizeof(float)*n_tasks*(MAX((size_t) (2*neq2 + 1)*chunk_kv, (size_t) (2*(2+DV) + 5*nek1)) + CACHE_LINE_SIZE_F32);
+                        decode += batched;
 
                         cur += MAX(prefill, decode);
                     } break;
