@@ -29,6 +29,11 @@
 #include <sys/sysctl.h>
 #endif
 
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 
 // backend buffer type
 
@@ -2957,6 +2962,27 @@ static void ggml_backend_cpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t 
     memset(buffer->context, value, buffer->size);
 }
 
+// clear of a buffer that owns its memory: whole pages are given back to the kernel, which returns them zeroed on first use,
+// so a large cleared buffer (e.g. the KV cache of a long context) takes memory only where it has been written
+static void ggml_backend_cpu_buffer_clear_owned(ggml_backend_buffer_t buffer, uint8_t value) {
+    GGML_ASSERT(buffer);
+#if defined(__linux__) && !defined(GGML_USE_CPU_HBM)
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    if (value == 0 && buffer->size >= 64*page) {
+        uint8_t * data  = (uint8_t *) buffer->context;
+        uint8_t * first = (uint8_t *) (((uintptr_t) data + page - 1) / page * page);
+        uint8_t * last  = (uint8_t *) (((uintptr_t) data + buffer->size) / page * page);
+        // fails for locked memory, then all of it is written
+        if (madvise(first, last - first, MADV_DONTNEED) == 0) {
+            memset(data, 0, first - data);
+            memset(last, 0, data + buffer->size - last);
+            return;
+        }
+    }
+#endif
+    memset(buffer->context, value, buffer->size);
+}
+
 static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
     /* .free_buffer     = */ ggml_backend_cpu_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_cpu_buffer_get_base,
@@ -2967,7 +2993,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
     /* .set_tensor_2d   = */ NULL,
     /* .get_tensor_2d   = */ NULL,
     /* .cpy_tensor      = */ ggml_backend_cpu_buffer_cpy_tensor,
-    /* .clear           = */ ggml_backend_cpu_buffer_clear,
+    /* .clear           = */ ggml_backend_cpu_buffer_clear_owned,
     /* .reset           = */ NULL,
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,
