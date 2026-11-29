@@ -582,6 +582,10 @@ void ggml_barrier(struct ggml_threadpool * tp);
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 
+// chunk counter for ops with no barrier before their chunk loop: it is zero between ops, the last thread to finish resets it
+int  ggml_threadpool_chunk_nb_next(struct ggml_threadpool * tp);
+void ggml_threadpool_chunk_nb_done(struct ggml_threadpool * tp, int nth);
+
 #ifdef __cplusplus
 }
 #endif

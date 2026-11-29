@@ -499,6 +499,8 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
+    atomic_int GGML_CACHE_ALIGN chunk_nb;      // see ggml_threadpool_chunk_nb_next
+    atomic_int GGML_CACHE_ALIGN n_chunk_nb_done;
 
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
@@ -626,6 +628,18 @@ void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
 
 int ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value) {
     return atomic_fetch_add_explicit(&tp->current_chunk, value, memory_order_relaxed);
+}
+
+int ggml_threadpool_chunk_nb_next(struct ggml_threadpool * tp) {
+    return atomic_fetch_add_explicit(&tp->chunk_nb, 1, memory_order_relaxed);
+}
+
+void ggml_threadpool_chunk_nb_done(struct ggml_threadpool * tp, int nth) {
+    // the barrier after the op makes the reset visible before the next use
+    if (atomic_fetch_add_explicit(&tp->n_chunk_nb_done, 1, memory_order_acq_rel) == nth - 1) {
+        atomic_store_explicit(&tp->chunk_nb, 0, memory_order_relaxed);
+        atomic_store_explicit(&tp->n_chunk_nb_done, 0, memory_order_relaxed);
+    }
 }
 
 #if defined(__gnu_linux__)
@@ -3528,6 +3542,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
         threadpool->current_chunk    = 0;
+        threadpool->chunk_nb         = 0;
+        threadpool->n_chunk_nb_done  = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
         threadpool->abort            = -1;

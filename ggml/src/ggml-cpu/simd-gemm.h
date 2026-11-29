@@ -4,11 +4,28 @@
 
 #include "simd-mappings.h"
 
+#if defined(GGML_SIMD) && !defined(__riscv_v)
+
+// SVE vectors are sizeless and cannot be array elements, use NEON for the tiles
 // TODO: add support for sizeless vector types
-#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+#if defined(__ARM_FEATURE_SVE)
+    #define GEMM_F32_EPR             4
+    #define GEMM_F32_VEC             float32x4_t
+    #define GEMM_F32_VEC_SET1(x)     vdupq_n_f32(x)
+    #define GEMM_F32_VEC_LOAD        vld1q_f32
+    #define GEMM_F32_VEC_STORE       vst1q_f32
+    #define GEMM_F32_VEC_FMA(a, b, c) vfmaq_f32(a, b, c)
+#else
+    #define GEMM_F32_EPR       GGML_F32_EPR
+    #define GEMM_F32_VEC       GGML_F32_VEC
+    #define GEMM_F32_VEC_SET1  GGML_F32_VEC_SET1
+    #define GEMM_F32_VEC_LOAD  GGML_F32_VEC_LOAD
+    #define GEMM_F32_VEC_STORE GGML_F32_VEC_STORE
+    #define GEMM_F32_VEC_FMA   GGML_F32_VEC_FMA
+#endif
 
 // TODO: untested on avx512
-// These are in units of GGML_F32_EPR
+// These are in units of GEMM_F32_EPR
 #if defined(__AVX512F__) || defined(__ARM_NEON)
     static constexpr int GEMM_RM = 4;
     static constexpr int GEMM_RN = 4; // 16+4+1 = 25/32
@@ -27,31 +44,31 @@ static inline void simd_gemm_ukernel(
     const float * GGML_RESTRICT B,
     int K, int N)
 {
-    static constexpr int KN = GGML_F32_EPR;
+    static constexpr int KN = GEMM_F32_EPR;
 
-    GGML_F32_VEC acc[RM][RN];
+    GEMM_F32_VEC acc[RM][RN];
     for (int64_t i = 0; i < RM; i++) {
         for (int r = 0; r < RN; r++) {
-            acc[i][r] = GGML_F32_VEC_LOAD(C + i * N + r * KN);
+            acc[i][r] = GEMM_F32_VEC_LOAD(C + i * N + r * KN);
         }
     }
 
     for (int64_t kk = 0; kk < K; kk++) {
-        GGML_F32_VEC Bv[RN];
+        GEMM_F32_VEC Bv[RN];
         for (int r = 0; r < RN; r++) {
-            Bv[r] = GGML_F32_VEC_LOAD(B + kk * N + r * KN);
+            Bv[r] = GEMM_F32_VEC_LOAD(B + kk * N + r * KN);
         }
         for (int64_t i = 0; i < RM; i++) {
-            GGML_F32_VEC p = GGML_F32_VEC_SET1(A[i * K + kk]);
+            GEMM_F32_VEC p = GEMM_F32_VEC_SET1(A[i * K + kk]);
             for (int r = 0; r < RN; r++) {
-                acc[i][r] = GGML_F32_VEC_FMA(acc[i][r], Bv[r], p);
+                acc[i][r] = GEMM_F32_VEC_FMA(acc[i][r], Bv[r], p);
             }
         }
     }
 
     for (int64_t i = 0; i < RM; i++) {
         for (int r = 0; r < RN; r++) {
-            GGML_F32_VEC_STORE(C + i * N + r * KN, acc[i][r]);
+            GEMM_F32_VEC_STORE(C + i * N + r * KN, acc[i][r]);
         }
     }
 }
@@ -113,7 +130,7 @@ static void simd_gemm(
     const float * GGML_RESTRICT B,
     int M, int K, int N)
 {
-    static constexpr int KN = GGML_F32_EPR;
+    static constexpr int KN = GEMM_F32_EPR;
 
     int64_t ii = 0;
     for (; ii + GEMM_RM <= M; ii += GEMM_RM) {

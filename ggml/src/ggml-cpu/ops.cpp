@@ -9389,7 +9389,34 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
-            for (int tk = 0; tk < kv_tile; tk++) {
+            int tk0 = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+            // 4x4 blocks: convert 4 rows of 4 values, transpose in registers, store 4 columns
+            if (kv_type == GGML_TYPE_F16 && DK % 4 == 0) {
+                for (; tk0 + 4 <= kv_tile; tk0 += 4) {
+                    const ggml_fp16_t * k_f16[4];
+                    for (int j = 0; j < 4; j++) {
+                        k_f16[j] = (const ggml_fp16_t *) ((const char *) k->data + kv_row(ic + tk0 + j)*nbk1 + ik2*nbk2 + ik3*nbk3);
+                    }
+                    for (int64_t dk = 0; dk < DK; dk += 4) {
+                        const float32x4_t r0 = vcvt_f32_f16(vld1_f16((const __fp16 *) k_f16[0] + dk));
+                        const float32x4_t r1 = vcvt_f32_f16(vld1_f16((const __fp16 *) k_f16[1] + dk));
+                        const float32x4_t r2 = vcvt_f32_f16(vld1_f16((const __fp16 *) k_f16[2] + dk));
+                        const float32x4_t r3 = vcvt_f32_f16(vld1_f16((const __fp16 *) k_f16[3] + dk));
+                        const float32x4_t t0 = vtrn1q_f32(r0, r1);
+                        const float32x4_t t1 = vtrn2q_f32(r0, r1);
+                        const float32x4_t t2 = vtrn1q_f32(r2, r3);
+                        const float32x4_t t3 = vtrn2q_f32(r2, r3);
+                        float * out = K_f32 + dk * KV_TILE_SZ + tk0;
+                        vst1q_f32(out + 0*KV_TILE_SZ, vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                        vst1q_f32(out + 1*KV_TILE_SZ, vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                        vst1q_f32(out + 2*KV_TILE_SZ, vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                        vst1q_f32(out + 3*KV_TILE_SZ, vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                    }
+                }
+            }
+#endif
+            for (int tk = tk0; tk < kv_tile; tk++) {
                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (kv_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
@@ -9665,28 +9692,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
     } else {
 
-        // total rows in q
-        const int64_t nr = neq1*neq2*neq3;
-
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
-
-        // 4x chunks per thread
-        int nth_scaled = nth * 4;
-        int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
-        int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
-
-        if (nth == 1 || nchunk < nth || disable_chunking) {
-            nchunk = nth;
-        }
-
-        if (ith == 0) {
-            ggml_threadpool_chunk_set(params->threadpool, nth);
-        }
-
-        ggml_barrier(params->threadpool);
-
-        const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
         bool use_tiled = !use_ref &&
@@ -9696,17 +9703,41 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                 neq1 >= Q_TILE_SZ);
 #if defined(GGML_SIMD) && !defined(__x86_64__) && !defined(_M_X64)
 #if defined(__ARM_FEATURE_SVE)
-        const int64_t f32_epr = svcntw();
+        // the tiled GEMM uses NEON tiles in SVE builds
+        const int64_t f32_epr = GEMM_F32_EPR;
 #else
         const int64_t f32_epr = GGML_F32_EPR;
 #endif
         use_tiled &= (DV % f32_epr == 0);
 #endif
+
+        // work units: in the tiled path one Q tile of one head, a tile cut by a chunk boundary would cost as much as two
+        const int64_t unit_rows      = use_tiled ? Q_TILE_SZ : 1;
+        const int64_t units_per_head = (neq1 + unit_rows - 1) / unit_rows;
+        const int64_t n_units        = units_per_head*neq2*neq3;
+
+        // 16x chunks per thread: with a causal mask the cost per row grows, small chunks keep fast and slow cores busy until the end
+        int nth_scaled = nth * 16;
+        int64_t chunk_size = (n_units + nth_scaled - 1) / nth_scaled;
+        int64_t nchunk     = (n_units + chunk_size - 1) / chunk_size;
+
+        if (nth == 1 || nchunk < nth || disable_chunking) {
+            nchunk = nth;
+            chunk_size = (n_units + nchunk - 1) / nchunk;
+        }
+
+        // first row of a unit, the units of one head cover its neq1 rows
+        auto unit_row = [&](int64_t iu) {
+            return (iu / units_per_head)*neq1 + MIN((iu % units_per_head)*unit_rows, neq1);
+        };
+
         int current_chunk = ith;
 
         while (current_chunk < nchunk) {
-            const int64_t ir0 = dr * current_chunk;
-            const int64_t ir1 = MIN(ir0 + dr, nr);
+            const int64_t iu0 = MIN(chunk_size*current_chunk, n_units);
+            const int64_t iu1 = MIN(iu0 + chunk_size, n_units);
+            const int64_t ir0 = unit_row(iu0);
+            const int64_t ir1 = unit_row(iu1);
 
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
@@ -9714,8 +9745,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
             }
 
-            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+            current_chunk = nth + ggml_threadpool_chunk_nb_next(params->threadpool);
         }
+        ggml_threadpool_chunk_nb_done(params->threadpool, nth);
     }
 }
 
