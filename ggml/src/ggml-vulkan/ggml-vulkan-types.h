@@ -82,6 +82,8 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <future>
 #include <condition_variable>
 #include <thread>
+#include <filesystem>
+#include <fstream>
 
 #if defined(_MSC_VER)
 # define NOMINMAX 1
@@ -196,6 +198,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 #define VK_VENDOR_ID_AMD 0x1002
 
 #define VK_VENDOR_ID_APPLE 0x106b
+
+#define VK_VENDOR_ID_ARM 0x13b5
 
 #define VK_VENDOR_ID_INTEL 0x8086
 
@@ -1055,6 +1059,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
 
     std::vector<vk_pipeline_ref> all_pipelines;
+
+    vk::PipelineCache pipeline_cache;
+    std::string pipeline_cache_path;
+    size_t pipeline_cache_saved_count {};
+    size_t pipeline_cache_saved_size {};
+    std::mutex pipeline_cache_mutex;
 
     vk::Fence fence;
     vk_buffer sync_staging;

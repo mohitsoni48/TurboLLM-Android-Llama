@@ -1,5 +1,10 @@
 #include "ggml-vulkan-common.h"
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -776,7 +781,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 #endif
 
     try {
-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+        pipeline->pipeline = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info).value;
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
         throw;
@@ -836,6 +841,180 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipeline->compile_pending = false;
     }
     device->compile_cv.notify_all();
+}
+
+// GGML_VK_PIPELINE_CACHE_DIR as given (0/off disables), else a per-user directory, by default only for the Arm proprietary driver which keeps no disk cache of its own
+static std::string ggml_vk_pipeline_cache_dir(const vk_device & device, bool & is_default) {
+    is_default = false;
+    const char * env = getenv("GGML_VK_PIPELINE_CACHE_DIR");
+    if (env && *env) {
+        return (!strcmp(env, "0") || !strcmp(env, "off")) ? std::string() : std::string(env);
+    }
+    if (device->vendor_id != VK_VENDOR_ID_ARM || device->driver_id != vk::DriverId::eArmProprietary) {
+        return {};
+    }
+    is_default = true;
+    const char * xdg  = getenv("XDG_CACHE_HOME");
+    const char * home = getenv("HOME");
+    // the XDG spec says to ignore relative paths
+    if (xdg && xdg[0] == '/') {
+        return std::string(xdg) + "/llama.cpp/vk-cache";
+    }
+    if (home && *home) {
+        return std::string(home) + "/.cache/llama.cpp/vk-cache";
+    }
+    return {};
+}
+
+// a default directory must belong to this user and not be writable by others, another user could plant cache files
+static bool ggml_vk_pipeline_cache_dir_private(const std::string & dir) {
+#if defined(_WIN32)
+    GGML_UNUSED(dir);
+    return true;
+#else
+    struct stat st;
+    return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+#endif
+}
+
+// our header in front of the driver's cache data: some drivers crash on corrupted data that still has a valid Vulkan header
+struct vk_pipeline_cache_file_header {
+    char     magic[8];
+    uint64_t size;
+    uint64_t hash;
+};
+
+static constexpr char vk_pipeline_cache_magic[8] = { 'G', 'G', 'M', 'L', 'V', 'K', 'P', '1' };
+
+static uint64_t ggml_vk_fnv1a(const uint8_t * data, size_t size) {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < size; i++) {
+        hash = (hash ^ data[i]) * 0x100000001b3ULL;
+    }
+    return hash;
+}
+
+static void ggml_vk_load_pipeline_cache(vk_device & device) {
+    bool is_default;
+    const std::string dir = ggml_vk_pipeline_cache_dir(device, is_default);
+    if (dir.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path leaf(dir);
+    if (leaf.has_parent_path()) {
+        std::filesystem::create_directories(leaf.parent_path(), ec);
+    }
+    if (std::filesystem::create_directory(leaf, ec)) {
+        std::filesystem::permissions(leaf, std::filesystem::perms::owner_all, ec);
+    }
+    if (!std::filesystem::is_directory(leaf, ec) || (is_default && !ggml_vk_pipeline_cache_dir_private(dir))) {
+        GGML_LOG_INFO("ggml_vulkan: pipeline cache disabled (directory '%s' cannot be created or is not private)\n", dir.c_str());
+        return;
+    }
+    char name[32];
+    snprintf(name, sizeof(name), "%04x-%04x.bin", device->properties.vendorID, device->properties.deviceID);
+    device->pipeline_cache_path = (leaf / name).string();
+
+    // temp files of saves that never finished, old enough not to belong to a save that is still running
+    const std::string tmp_prefix = std::string(name) + ".tmp";
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (std::filesystem::directory_iterator it(leaf, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto mtime = it->last_write_time(ec);
+        if (!ec && it->path().filename().string().rfind(tmp_prefix, 0) == 0 && now - mtime > std::chrono::minutes(10)) {
+            std::filesystem::remove(it->path(), ec);
+        }
+    }
+
+    std::vector<uint8_t> file;
+    std::ifstream f(device->pipeline_cache_path, std::ios::binary);
+    if (f) {
+        file.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+
+    // only pass data that is complete and unchanged since we wrote it, anything else starts an empty cache
+    std::vector<uint8_t> data;
+    vk_pipeline_cache_file_header fh {};
+    if (file.size() >= sizeof(fh)) {
+        memcpy(&fh, file.data(), sizeof(fh));
+        const uint8_t * blob = file.data() + sizeof(fh);
+        if (memcmp(fh.magic, vk_pipeline_cache_magic, sizeof(fh.magic)) == 0 && fh.size == file.size() - sizeof(fh) &&
+            fh.hash == ggml_vk_fnv1a(blob, fh.size)) {
+            data.assign(blob, blob + fh.size);
+        }
+    }
+
+    // and only data that was written by this device and driver build
+    const size_t header_size = 16 + VK_UUID_SIZE;
+    uint32_t header[4] = {};
+    if (data.size() >= header_size) {
+        memcpy(header, data.data(), sizeof(header));
+    }
+    if (data.size() < header_size || header[0] < header_size || header[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+        header[2] != device->properties.vendorID || header[3] != device->properties.deviceID ||
+        memcmp(data.data() + 16, device->properties.pipelineCacheUUID.data(), VK_UUID_SIZE) != 0) {
+        data.clear();
+    }
+
+    try {
+        device->pipeline_cache = device->device.createPipelineCache({ {}, data.size(), data.data() });
+        // baseline for skipping saves: what the driver serializes now, which can differ from the loaded size
+        size_t size = 0;
+        if (device->device.getPipelineCacheData(device->pipeline_cache, &size, nullptr) == vk::Result::eSuccess) {
+            device->pipeline_cache_saved_size = size;
+        }
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_WARN("ggml_vulkan: pipeline cache creation failed: %s\n", e.what());
+        device->pipeline_cache_path.clear();
+    }
+}
+
+static void ggml_vk_save_pipeline_cache(vk_device & device) {
+    if (!device->pipeline_cache) {
+        return;
+    }
+    std::lock_guard<std::mutex> save_guard(device->pipeline_cache_mutex);
+    {
+        std::lock_guard<std::mutex> guard(device->compile_mutex);
+        if (device->all_pipelines.size() == device->pipeline_cache_saved_count) {
+            return;
+        }
+        device->pipeline_cache_saved_count = device->all_pipelines.size();
+    }
+
+    std::vector<uint8_t> data;
+    try {
+        // pipelines found in the cache do not grow it, then there is nothing new to write
+        size_t size = 0;
+        if (device->device.getPipelineCacheData(device->pipeline_cache, &size, nullptr) != vk::Result::eSuccess || size <= device->pipeline_cache_saved_size) {
+            return;
+        }
+        data = device->device.getPipelineCacheData(device->pipeline_cache);
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_WARN("ggml_vulkan: pipeline cache not saved: %s\n", e.what());
+        return;
+    }
+    const std::string tmp_path = device->pipeline_cache_path + ".tmp" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    vk_pipeline_cache_file_header fh {};
+    memcpy(fh.magic, vk_pipeline_cache_magic, sizeof(fh.magic));
+    fh.size = data.size();
+    fh.hash = ggml_vk_fnv1a(data.data(), data.size());
+    bool ok;
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        f.write((const char *) &fh, sizeof(fh));
+        f.write((const char *) data.data(), data.size());
+        ok = f.good();
+    }
+    std::error_code ec;
+    if (ok) {
+        std::filesystem::rename(tmp_path, device->pipeline_cache_path, ec);
+    }
+    if (!ok || ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return;
+    }
+    device->pipeline_cache_saved_size = data.size();
 }
 
 void ggml_vk_destroy_pipeline(vk::Device& device, vk_pipeline& pipeline) {
@@ -5494,6 +5673,8 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
         }
+
+        ggml_vk_load_pipeline_cache(device);
 
         // Queues
         device->compute_queue = ggml_vk_create_queue(device, compute_queue_family_index, 0, { vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer }, false);
@@ -14166,6 +14347,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
+    ggml_vk_save_pipeline_cache(ctx->device);
     if (ctx->keepalive_thread.joinable()) {
         ctx->keepalive_stop.set_value();
         ctx->keepalive_thread.join();
@@ -16078,7 +16260,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->perf_logger->print_timings();
     }
 
-    if (!ctx->device->support_async) {
+    // app processes are often killed without cleanup, so also save after graphs that compiled new pipelines
+    ggml_vk_save_pipeline_cache(ctx->device);
+
+    if (!ctx->device->support_async || host_memory_used) {
         ggml_vk_synchronize(ctx);
     }
 
@@ -17886,6 +18071,10 @@ vk_device_struct::~vk_device_struct() {
         ggml_vk_destroy_pipeline(device, pl);
     }
     all_pipelines.clear();
+
+    if (pipeline_cache) {
+        device.destroyPipelineCache(pipeline_cache);
+    }
 
     device.destroyDescriptorSetLayout(dsl);
 
