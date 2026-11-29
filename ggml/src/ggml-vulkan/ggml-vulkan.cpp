@@ -276,12 +276,90 @@ size_t vk_tensor_offset(const ggml_tensor * tensor) {
     return (uint8_t *) tensor->data - (uint8_t *) vk_ptr_base;
 }
 
+// the repack buffer type of the CPU backend and the layout of a weight in it
+struct vk_cpu_repack_api {
+    ggml_backend_buffer_type_t buft = nullptr;
+    bool (*get_layout)(const ggml_tensor * t, int64_t * nrows, int64_t * interleave) = nullptr;
+    bool (*supports)(const ggml_tensor * t) = nullptr;
+};
+
+static const vk_cpu_repack_api & ggml_vk_cpu_repack() {
+    static const vk_cpu_repack_api api = [] {
+        vk_cpu_repack_api res;
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+        if (reg) {
+            auto get_buft = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_buffer_type");
+            res.buft       = get_buft ? get_buft() : nullptr;
+            res.get_layout = (decltype(res.get_layout)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_get_layout");
+            res.supports   = (decltype(res.supports))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_supports");
+        }
+        return res;
+    }();
+    return api;
+}
+
+// the A type of the MMQ pipeline that reads this CPU repacked weight in place, GGML_TYPE_COUNT if there is none
+static ggml_type ggml_vk_cpu_repack_mmq_type(const ggml_tensor * src0) {
+    int64_t nrows = 0;
+    int64_t interleave = 0;
+    if (!ggml_vk_cpu_repack().get_layout || !ggml_vk_cpu_repack().get_layout(src0, &nrows, &interleave) || interleave != 8) {
+        return GGML_TYPE_COUNT;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+            return nrows == 4 ? src0->type : GGML_TYPE_COUNT;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            return nrows == 8 ? src0->type : GGML_TYPE_COUNT;
+        default:
+            return GGML_TYPE_COUNT;
+    }
+}
+
+// hybrid matmuls expected to beat the CPU kernels: measured against the CPU repack GEMM at a 512 batch, the GPU wins for these types once both weight dims are >= 1024,
+// q8_0 / q5_0 and narrower weights (e.g. 640 or 960 wide models) are faster on the CPU, so the whole graph then stays there
+static bool ggml_vk_hybrid_mul_mat_worth(const ggml_tensor * src0) {
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            return std::min(src0->ne[0], src0->ne[1]) >= 1024;
+        default:
+            return false;
+    }
+}
+
+// CPU-side buffer types the device reads in place in host_import_uma mode
+bool ggml_vk_buft_is_cpu_side(ggml_backend_buffer_type_t buft) {
+    return vk_instance.host_import_uma && buft != nullptr && (buft == ggml_backend_vk_host_buffer_type() || buft == ggml_vk_cpu_repack().buft);
+}
+
+bool ggml_vk_buft_is_borrowed(ggml_backend_buffer_type_t buft) {
+    return ggml_vk_buft_is_cpu_side(buft) && !(vk_instance.host_import_failed & 1u);
+}
+
+// tensors in host buffers read in place, their buffer context is not a Vulkan one
+static bool ggml_vk_tensor_in_host_buffer(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return buffer->buft->iface.get_name != ggml_backend_vk_buffer_type_name;
+}
+
+static bool ggml_vk_host_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!ggml_vk_tensor_in_host_buffer(a) || !ggml_vk_tensor_in_host_buffer(b)) {
+        return false;
+    }
+    const uint8_t * a_base = (const uint8_t *) a->data;
+    const uint8_t * b_base = (const uint8_t *) b->data;
+    return a_base < b_base + ggml_nbytes(b) && b_base < a_base + ggml_nbytes(a);
+}
+
 size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
     // vk_tensor_offset() is relative to vk_ptr_base, but mapped host tensors need an offset relative to their Vulkan buffer.
     if (ctx->device->uma) {
         vk_buffer buf = nullptr;
         size_t off = 0;
-        ggml_vk_host_get(ctx->device, t->data, buf, off);
+        ggml_vk_host_get_compute(ctx->device, t, buf, off, false);
         if (buf) {
             return off;
         }
@@ -3235,6 +3313,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q4_k_q8_1", matmul_q4_k_q8_1_len, matmul_q4_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
                 sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q5_k_q8_1", matmul_q5_k_q8_1_len, matmul_q5_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
                 sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q6_k_q8_1", matmul_q6_k_q8_1_len, matmul_q6_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                if (vk_instance.host_import_uma) {
+                    sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_int, "matmul_q4_0x4x8_q8_1", matmul_q4_0x4x8_q8_1_len, matmul_q4_0x4x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_int_k, "matmul_q4_kx8x8_q8_1", matmul_q4_kx8x8_q8_1_len, matmul_q4_kx8x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_int_k, "matmul_q6_kx8x8_q8_1", matmul_q6_kx8x8_q8_1_len, matmul_q6_kx8x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                }
                 sg_create_mmq({GGML_TYPE_IQ3_S, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_iq3_s_q8_1", matmul_iq3_s_q8_1_len, matmul_iq3_s_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
             }
 #endif
@@ -6392,6 +6475,13 @@ void ggml_vk_instance_init() {
     }
 
     vk_instance.multi_device = host_buffer_import_count > 1 && vk_instance.device_host_buffer_import[0];
+
+    // Mali has no coherent + cached memory: on a single integrated Mali, host buffers are cached memory imported into the device, and the CPU and GPU share one copy of the repacked weights
+    if (!vk_instance.multi_device && vk_instance.device_indices.size() == 1 && vk_instance.device_host_buffer_import[0] &&
+        getenv("GGML_VK_DISABLE_HOST_IMPORT") == nullptr) {
+        const vk::PhysicalDeviceProperties props = vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[0]].getProperties();
+        vk_instance.host_import_uma = props.vendorID == VK_VENDOR_ID_ARM && props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+    }
 }
 
 void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
@@ -6659,7 +6749,7 @@ vk_subbuffer ggml_vk_tensor_subbuffer(
     vk_buffer buffer = nullptr;
     size_t offset = 0;
     if (ctx->device->uma) {
-        ggml_vk_host_get(ctx->device, tensor->data, buffer, offset);
+        ggml_vk_host_get_compute(ctx->device, tensor, buffer, offset);
     }
     if (!buffer) {
         auto buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
@@ -7441,8 +7531,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     bool src1_uma = false;
 
     if (ctx->device->uma) {
-        ggml_vk_host_get(ctx->device, src0->data, d_Qx, qx_buf_offset);
-        ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
+        ggml_vk_host_get_compute(ctx->device, src0, d_Qx, qx_buf_offset);
+        ggml_vk_host_get_compute(ctx->device, src1, d_Qy, qy_buf_offset);
         src0_uma = d_Qx != nullptr;
         src1_uma = d_Qy != nullptr;
     }
@@ -7469,6 +7559,12 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const ggml_type mmp_type_b = y_kernel_type;
     const std::vector<vk_matmul_pipeline_pair> * mmp_map =
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+    const ggml_type repack_type_a = vk_instance.host_import_uma && src0->buffer && src0->buffer->buft == ggml_vk_cpu_repack().buft ? ggml_vk_cpu_repack_mmq_type(src0) : GGML_TYPE_COUNT;
+    if (repack_type_a != GGML_TYPE_COUNT) {
+        // supports_op only accepts repacked weights for these pipelines
+        GGML_ASSERT(src0_uma && quantize_y && !x_non_contig);
+        mmp_map = &ctx->device->pipeline_matmul.at({ repack_type_a, GGML_TYPE_Q8_1, false, false, false, true });
+    }
 
     const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
     const bool qy_needs_dequant = y_needs_reformat;
@@ -8550,8 +8646,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     bool src1_uma = false;
 
     if (ctx->device->uma) {
-        ggml_vk_host_get(ctx->device, src0->data, d_Qx, qx_buf_offset);
-        ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
+        ggml_vk_host_get_compute(ctx->device, src0, d_Qx, qx_buf_offset);
+        ggml_vk_host_get_compute(ctx->device, src1, d_Qy, qy_buf_offset);
         src0_uma = d_Qx != nullptr;
         src1_uma = d_Qy != nullptr;
     }
@@ -11248,7 +11344,7 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
         uma[i] = false;
 
         if (ctx->device->uma) {
-            ggml_vk_host_get(ctx->device, tensors[i]->data, buf[i], offset[i]);
+            ggml_vk_host_get_compute(ctx->device, tensors[i], buf[i], offset[i]);
             uma[i] = buf[i] != nullptr;
         }
         if (!uma[i]) {
@@ -12391,7 +12487,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
             uma[i] = false;
 
             if (ctx->device->uma) {
-                ggml_vk_host_get(ctx->device, tensors[i]->data, buf[i], offset[i]);
+                ggml_vk_host_get_compute(ctx->device, tensors[i], buf[i], offset[i]);
                 uma[i] = buf[i] != nullptr;
             }
             if (!uma[i]) {
@@ -13732,11 +13828,22 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             if (unsynced_nodes.size() == 0) {
                 return false;
             }
+            if (ggml_vk_tensor_in_host_buffer(node)) {
+                for (auto &other : unsynced_nodes) {
+                    if (ggml_vk_host_tensors_overlap(node, other)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             auto n_base = vk_tensor_offset(node) + node->view_offs;
             auto n_size = ggml_nbytes(node);
             ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)node->buffer->context;
             vk_buffer a_buf = a_buf_ctx->dev_buffer;
             for (auto &other : unsynced_nodes) {
+                if (ggml_vk_tensor_in_host_buffer(other)) {
+                    continue;
+                }
                 ggml_backend_vk_buffer_context * o_buf_ctx = (ggml_backend_vk_buffer_context *)other->buffer->context;
                 vk_buffer o_buf = o_buf_ctx->dev_buffer;
                 if (a_buf == o_buf) {
@@ -14649,6 +14756,13 @@ static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer
     ggml_vk_host_free(buffer->context);
 }
 
+static void ggml_backend_vk_host_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    if (value == 0 && ggml_vk_host_zero_lazy(buffer->context, buffer->size)) {
+        return;
+    }
+    memset(buffer->context, value, buffer->size);
+}
+
 static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_type_alloc_buffer(" << size << ")");
 
@@ -14663,6 +14777,7 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = buft;
     buffer->iface.free_buffer = ggml_backend_vk_host_buffer_free_buffer;
+    buffer->iface.clear       = ggml_backend_vk_host_buffer_clear;
 
     return buffer;
 
@@ -14670,7 +14785,9 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
 }
 
 static size_t ggml_backend_vk_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    return vk_instance.devices[0]->properties.limits.minMemoryMapAlignment;
+    const vk::PhysicalDeviceLimits & limits = vk_instance.devices[0]->properties.limits;
+    // tensors in host buffers are bound in place in host_import_uma mode
+    return std::max<size_t>(limits.minMemoryMapAlignment, vk_instance.host_import_uma ? limits.minStorageBufferOffsetAlignment : 0);
 
     UNUSED(buft);
 }
@@ -14730,6 +14847,14 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    if (ggml_vk_buft_is_cpu_side(tensor->buffer->buft)) {
+        // host memory that the device reads in place: wait for the device, then copy on the CPU
+        ggml_vk_synchronize(ctx);
+        for (size_t i = 0; i < n_copies; i++) {
+            memcpy((uint8_t *) tensor->data + offset + i * stride_tensor, (const uint8_t *) data + i * stride_data, size);
+        }
+        return;
+    }
     GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
 
     if (size == 0) {
@@ -14793,6 +14918,14 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_get_tensor_2d_async(" << size << ", " << n_copies << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    if (ggml_vk_buft_is_cpu_side(tensor->buffer->buft)) {
+        // host memory that the device writes in place: wait for the device (this also invalidates the CPU caches), then copy
+        ggml_vk_synchronize(ctx);
+        for (size_t i = 0; i < n_copies; i++) {
+            memcpy((uint8_t *) data + i * stride_data, (const uint8_t *) tensor->data + offset + i * stride_tensor, size);
+        }
+        return;
+    }
     GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
 
     if (size == 0) {
@@ -14985,6 +15118,11 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         ctx->compute_ctx.reset();
     }
+
+    for (const auto & range : ctx->host_invalidate) {
+        ggml_vk_host_invalidate(range);
+    }
+    ctx->host_invalidate.clear();
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
@@ -15630,6 +15768,9 @@ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgr
 }
 
 bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool elementwise) {
+    if (ggml_vk_tensor_in_host_buffer(a) || ggml_vk_tensor_in_host_buffer(b)) {
+        return ggml_vk_host_tensors_overlap(a, b) && !(elementwise && a->data == b->data && ggml_nbytes(a) == ggml_nbytes(b));
+    }
     ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)a->buffer->context;
     vk_buffer a_buf = a_buf_ctx->dev_buffer;
     ggml_backend_vk_buffer_context * b_buf_ctx = (ggml_backend_vk_buffer_context *)b->buffer->context;
@@ -15782,6 +15923,29 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     // Reserve tensor context space for all nodes
     ctx->tensor_ctxs.resize(cgraph->n_nodes);
+
+    // host memory read or written in place: the CPU may reuse or read it as soon as this returns, so the graph is waited for
+    bool host_memory_used = false;
+    if (vk_instance.host_import_uma) {
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (ggml_vk_is_empty(cgraph->nodes[i])) {
+                continue;
+            }
+            for (int j = 0; j < GGML_MAX_SRC && !host_memory_used; j++) {
+                host_memory_used = node->src[j] && ggml_vk_tensor_in_host_buffer(node->src[j]);
+            }
+            if (ggml_vk_tensor_in_host_buffer(node)) {
+                host_memory_used = true;
+                vk_buffer buf;
+                size_t offset;
+                ggml_vk_host_get_compute(ctx->device, node, buf, offset, false);
+                if (!(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
+                    ctx->host_invalidate.push_back({ buf, offset, ggml_nbytes(node) });
+                }
+            }
+        }
+    }
 
     bool first_node_in_batch = true; // true if next node will be first node in a batch
     int submit_node_idx = 0; // index to first node in a batch
@@ -16901,9 +17065,38 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_buffer_type(ggml_ba
     return ggml_backend_vk_buffer_type(ctx->device);
 }
 
+// host buffers come from device 0 (or are imported with multi_device) and the CPU reads them, so both need coherent + cached memory (uncached is ~100x slower, Mali has none)
+static bool ggml_vk_host_buffer_usable(size_t idx) {
+    static const std::vector<bool> usable = [] {
+        ggml_vk_instance_init();
+        const size_t n = vk_instance.device_indices.size();
+        if (vk_instance.multi_device) {
+            return std::vector<bool>(n, true);
+        }
+        const vk::MemoryPropertyFlags flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached;
+        const std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
+        std::vector<bool> res(n);
+        for (size_t i = 0; i < n; i++) {
+            const vk::PhysicalDeviceMemoryProperties mem_props = devices[vk_instance.device_indices[i]].getMemoryProperties();
+            for (uint32_t t = 0; t < mem_props.memoryTypeCount; t++) {
+                res[i] = res[i] || (mem_props.memoryTypes[t].propertyFlags & flags) == flags;
+            }
+        }
+        for (size_t i = 1; i < n; i++) {
+            res[i] = res[i] && res[0];
+        }
+        // host buffers are cached memory imported into the device
+        if (vk_instance.host_import_uma) {
+            res[0] = true;
+        }
+        return res;
+    }();
+    return idx < usable.size() && usable[idx];
+}
+
 static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(ggml_backend_dev_t dev) {
-    UNUSED(dev);
-    return ggml_backend_vk_host_buffer_type();
+    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+    return ggml_vk_host_buffer_usable(ctx->device) ? ggml_backend_vk_host_buffer_type() : nullptr;
 }
 
 static enum ggml_backend_dev_type ggml_backend_vk_device_get_type(ggml_backend_dev_t dev) {
@@ -16922,7 +17115,7 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
     ggml_backend_vk_device_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps = {
         /* .async                 = */ true,
-        /* .host_buffer           = */ true,
+        /* .host_buffer           = */ ggml_vk_host_buffer_usable(ctx->device),
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ true,
         /* .mmap_support          = */ !ctx->is_integrated_gpu,
@@ -16936,12 +17129,54 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
     return ggml_backend_vk_init(ctx->device);
 }
 
+// MUL_MAT on weights repacked by the CPU backend, read in place by the matmul_*x4x8 / *x8x8 MMQ shaders
+static bool ggml_vk_mul_mat_cpu_repack_supported(vk_device & device, const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_type type_a = op->op == GGML_OP_MUL_MAT && !src0->view_src ? ggml_vk_cpu_repack_mmq_type(src0) : GGML_TYPE_COUNT;
+    if (type_a == GGML_TYPE_COUNT || !ggml_vk_hybrid_mul_mat_worth(src0)) {
+        return false;
+    }
+    // never bind a misaligned offset, the import starts at a page boundary
+    if ((uintptr_t) src0->data % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+        return false;
+    }
+    if (!(src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src0) &&
+          src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+          (src1->ne[0] * src1->ne[1]) % 4 == 0 && ggml_vk_src1_prec_allows_q8(op) &&
+          op->ne[1] > (int64_t) ggml_vk_mul_mat_vec_max_cols(device) && device->integer_dot_product &&
+          ggml_nbytes(src0) <= device->properties.limits.maxStorageBufferRange &&
+          device->pipeline_matmul.count({ type_a, GGML_TYPE_Q8_1, false, false, false, true }) != 0)) {
+        return false;
+    }
+    // import the weight buffer now, a failure keeps the op on the CPU
+    return ggml_vk_host_import_buffer(device, src0->buffer);
+}
+
 static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
-    const vk_device& device = ggml_vk_get_device(ctx->device);
+    vk_device device = ggml_vk_get_device(ctx->device);
 
     if (ggml_get_src_scale(op, 0)) {
         return false;
+    }
+
+    if (vk_instance.host_import_uma) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const ggml_tensor * src = op->src[i];
+            const ggml_backend_buffer_t buffer = src ? (src->view_src ? src->view_src->buffer : src->buffer) : nullptr;
+            if (buffer == nullptr) {
+                continue;
+            }
+            // matmul weights the CPU repacks are not placed in host buffers, so that the CPU keeps them in its repack buffer type
+            if (buffer->buft == ggml_backend_vk_host_buffer_type() && buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE && i == 0 &&
+                (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && (!ggml_vk_cpu_repack().supports || ggml_vk_cpu_repack().supports(src))) {
+                return false;
+            }
+            if (buffer->buft == ggml_vk_cpu_repack().buft && !(i == 0 && ggml_vk_mul_mat_cpu_repack_supported(device, op))) {
+                return false;
+            }
+        }
     }
 
     const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&
@@ -17623,6 +17858,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 }
 
 static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    // Graph inputs in host buffers read in place by a pure GPU graph make the Mali driver keep about 0.5 GB per graph until exit,
+    // so the host buffer type is only used in place once hybrid matmuls run, otherwise the scheduler copies the inputs as before
+    if (ggml_vk_buft_is_borrowed(buft) && (buft != ggml_backend_vk_host_buffer_type() || vk_instance.host_weights_offloaded)) {
+        return true;
+    }
     if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
         return false;
     }
@@ -17636,7 +17876,33 @@ static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_ba
 static bool ggml_backend_vk_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_vk_device_context * dev_ctx = (ggml_backend_vk_device_context *)dev->context;
 
+    if (vk_instance.host_import_uma) {
+        // only matmuls on weights read in place (repacked, or plain in the host buffer type): copying weights for every graph costs more than it saves
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_backend_buffer_t buf = src0->view_src ? src0->view_src->buffer : src0->buffer;
+        if (op->op != GGML_OP_MUL_MAT || buf == nullptr || (buf->buft != ggml_vk_cpu_repack().buft && buf->buft != ggml_backend_vk_host_buffer_type()) ||
+            !ggml_vk_hybrid_mul_mat_worth(src0)) {
+            return false;
+        }
+        if (ggml_vk_get_op_batch_size(op) < dev_ctx->op_offload_min_batch_size) {
+            return false;
+        }
+        if (buf->buft == ggml_vk_cpu_repack().buft) {
+            vk_instance.host_weights_offloaded = true;
+        }
+        return true;
+    }
+
     return ggml_vk_get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
+}
+
+// the device reads this CPU-side buffer type in place on unified memory, but ops on it belong to the CPU unless offloaded
+static bool ggml_backend_vk_device_borrows_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    ggml_backend_vk_device_context * dev_ctx = (ggml_backend_vk_device_context *)dev->context;
+    if (buft == nullptr) {
+        return dev_ctx->device == 0 && vk_instance.host_import_uma && !(vk_instance.host_import_failed & 1u);
+    }
+    return dev_ctx->device == 0 && ggml_vk_buft_is_borrowed(buft);
 }
 
 static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t dev) {
@@ -17782,6 +18048,11 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
                 ctx->is_integrated_gpu = ggml_backend_vk_get_device_type(i) == vk::PhysicalDeviceType::eIntegratedGpu;
                 ctx->pci_bus_id = ggml_backend_vk_get_device_pci_id(i);
                 ctx->op_offload_min_batch_size = min_batch_size;
+                // on Mali, copying host weights to the GPU for every graph costs more than the offloaded ops save
+                const vk::PhysicalDeviceProperties props = vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[i]].getProperties();
+                if (props.vendorID == VK_VENDOR_ID_ARM && !vk_instance.host_import_uma && !getenv("GGML_OP_OFFLOAD_MIN_BATCH")) {
+                    ctx->op_offload_min_batch_size = std::numeric_limits<int>::max();
+                }
                 devices.push_back(new ggml_backend_device {
                     /* .iface   = */ ggml_backend_vk_device_i,
                     /* .reg     = */ reg,
@@ -17798,6 +18069,9 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_borrows_buft") == 0) {
+        return (void *) ggml_backend_vk_device_borrows_buft;
+    }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;

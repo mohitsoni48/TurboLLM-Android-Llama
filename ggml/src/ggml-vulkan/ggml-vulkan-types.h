@@ -285,10 +285,12 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    // A is in the layout of the CPU repack
+    bool a_repacked = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, a_repacked)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.a_repacked);
     }
 };
 
@@ -1114,6 +1116,8 @@ struct vk_buffer_struct {
     void * ptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
+    // imported non-coherent host memory: the weights in it were flushed to the GPU once
+    bool host_weights_flushed {};
 
     vk_device device;
 
@@ -1313,8 +1317,17 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+struct vk_host_range {
+    vk_buffer buf;
+    size_t offset;
+    size_t size;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
+
+    // non-coherent host memory written by the GPU, invalidated for the CPU after the next synchronize
+    std::vector<vk_host_range> host_invalidate;
 
     vk_device device;
 
@@ -1409,10 +1422,21 @@ struct ggml_backend_vk_buffer_context {
 
 };
 
+struct vk_host_import {
+    size_t    begin;
+    size_t    end;
+    vk_buffer buf;
+};
+
 struct vk_host_allocation {
     void *    base = nullptr;
     size_t    size = 0;
     vk_buffer views[GGML_VK_MAX_DEVICES];  // indexed by device->idx; null = not (yet) mapped here
+    // a CPU buffer imported in place: the import is released when the buffer is freed
+    ggml_backend_buffer_t owner = nullptr;
+    void (*owner_free)(ggml_backend_buffer_t) = nullptr;
+    // host buffer in host_import_uma mode: imported in chunk-aligned ranges on first use, importing pins the pages
+    std::vector<vk_host_import> imports;
 };
 
 struct vk_instance_t {
@@ -1436,8 +1460,12 @@ struct vk_instance_t {
 
     size_t host_import_alignment = 0;
     uint32_t host_import_failed = 0;  // bitmask by device->idx, guarded by host_allocations_mutex
+    // set once a matmul on CPU repacked weights was offloaded; only then the host buffer type is used in place (pure GPU graphs keep copying their inputs)
+    std::atomic<bool> host_weights_offloaded{false};
 
     bool multi_device = false;
+    // a single Mali on unified memory with host pointer import: host buffers and repacked CPU weights are imported and read in place
+    bool host_import_uma = false;
     bool allreduce_disabled = false;
 };
 
