@@ -3250,12 +3250,13 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
                         const svint16_t q8sums_02 = svld1_s16(pg128_all, vy0[i].bsums + 8);
                         const svint16_t q8sums_11 = svld1_s16(pg128_all, vy1[i].bsums);
                         const svint16_t q8sums_12 = svld1_s16(pg128_all, vy1[i].bsums + 8);
-                        const svint64x2_t q6scales_0_tmp = svld2_s64(pg128_all, (const int64_t *)scale0);
-                        const svint16_t q6scales_01 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_0_tmp, 0)));
-                        const svint16_t q6scales_02 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_0_tmp, 1)));
-                        const svint64x2_t q6scales_1_tmp = svld2_s64(pg128_all, (const int64_t *)scale1);
-                        const svint16_t q6scales_11 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_1_tmp, 0)));
-                        const svint16_t q6scales_12 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_1_tmp, 1)));
+                        // load only the 16 scales, a wider load reads past the end of the last block
+                        const svint8_t  q6scales_0  = svld1_s8(pg128_all, scale0);
+                        const svint16_t q6scales_01 = svunpklo_s16(q6scales_0);
+                        const svint16_t q6scales_02 = svunpkhi_s16(q6scales_0);
+                        const svint8_t  q6scales_1  = svld1_s8(pg128_all, scale1);
+                        const svint16_t q6scales_11 = svunpklo_s16(q6scales_1);
+                        const svint16_t q6scales_12 = svunpkhi_s16(q6scales_1);
                         const svint64_t prod = svdup_n_s64(0);
 
                         svint32_t isum_tmp1 = svreinterpret_s32_s64(svdot_s64(svdot_s64(prod, q8sums_01, q6scales_01), q8sums_02, q6scales_02));
@@ -3334,8 +3335,10 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
                         // process q8sum summation 256 bit route
                         const svint16_t q8sums_0 = svld1_s16(pg256_all, vy0[i].bsums);
                         const svint16_t q8sums_1 = svld1_s16(pg256_all, vy1[i].bsums);
-                        const svint16_t q6scales_0 = svunpklo_s16(svld1_s8(pg256_all, scale0));
-                        const svint16_t q6scales_1 = svunpklo_s16(svld1_s8(pg256_all, scale1));
+                        // load only the 16 scales, a full vector reads past the end of the last block
+                        const svbool_t pg8_16 = svptrue_pat_b8(SV_VL16);
+                        const svint16_t q6scales_0 = svunpklo_s16(svld1_s8(pg8_16, scale0));
+                        const svint16_t q6scales_1 = svunpklo_s16(svld1_s8(pg8_16, scale1));
                         const svint64_t prod = svdup_n_s64(0);
                         svint32_t isum_tmp1  = svreinterpret_s32_s64(svdot_s64(prod, q8sums_0, q6scales_0));
                         svint32_t isum_tmp2  = svreinterpret_s32_s64(svdot_s64(prod, q8sums_0, q6scales_1));
