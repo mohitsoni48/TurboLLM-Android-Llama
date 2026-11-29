@@ -1593,6 +1593,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
+        mmaps_used_ranges.resize(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
             const auto & file = files[idx];
 
@@ -1914,6 +1915,7 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                mmaps_used_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
@@ -2049,6 +2051,16 @@ bool llama_model_loader::load_all_data(
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+                }
+                // tensors copied to another buffer (repacked or offloaded weights) also lie between the mapped ones
+                auto & used = mmaps_used_ranges.at(idx);
+                std::sort(used.begin(), used.end());
+                size_t pos = mmap_used.first;
+                for (const auto & range : used) {
+                    if (range.first > pos) {
+                        mapping->unmap_fragment(pos, range.first);
+                    }
+                    pos = std::max(pos, range.second);
                 }
             }
         }
