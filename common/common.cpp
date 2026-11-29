@@ -59,6 +59,10 @@
 #include <pwd.h>
 #endif
 
+#if defined(__aarch64__) && defined(__linux__)
+#include <sched.h>
+#endif
+
 #if defined(_AIX)
 #include <sys/systemcfg.h>
 #endif
@@ -218,6 +222,32 @@ int32_t common_cpu_get_num_math() {
                 return result;
             }
         }
+    }
+#elif defined(__aarch64__) && defined(__linux__)
+    // skip the slowest core class if it is at most half as fast as the fastest core and at least 3 faster cores remain
+    cpu_set_t affinity;
+    if (!sched_getaffinity(0, sizeof(affinity), &affinity)) {
+        std::vector<uint64_t> capacity;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &affinity)) {
+                continue;
+            }
+            uint64_t value = 0;
+            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity");
+            if (f >> value) {
+                capacity.push_back(value);
+            }
+        }
+        if (!capacity.empty()) {
+            const uint64_t slowest = *std::min_element(capacity.begin(), capacity.end());
+            const uint64_t fastest = *std::max_element(capacity.begin(), capacity.end());
+            const int32_t n_fast = std::count_if(capacity.begin(), capacity.end(), [&](uint64_t v) { return v > slowest; });
+            if (slowest * 2 <= fastest && n_fast >= 3) {
+                return n_fast;
+            }
+        }
+        // do not start more threads than the CPUs this process may use
+        return std::min<int32_t>(common_cpu_get_num_physical_cores(), CPU_COUNT(&affinity));
     }
 #elif defined(__riscv) && defined(__linux__)
     std::ifstream cpuinfo("/proc/cpuinfo");
