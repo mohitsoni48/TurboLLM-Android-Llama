@@ -234,6 +234,9 @@ extern "C" {
     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
     // Get additional buffer types provided by the device (returns a NULL-terminated array)
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
+    // Proc "ggml_backend_dev_borrows_buft", for devices on unified memory: true if the device reads this CPU buffer type in place, while the ops on it stay on the CPU unless offloaded (buft NULL: whether it borrows any)
+    // The scheduler then keeps such ops on the CPU, offloads them without copying the weights, and synchronizes the device before the next split on another backend
+    typedef bool                         (*ggml_backend_dev_borrows_buft_t)(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)

@@ -17,6 +17,10 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// Whether the caches this thread creates next may be placed in the host buffer of a GPU that reads CPU buffers in place
+// (for ops of CPU layers offloaded to it). Follows the op_offload of the context, default true.
+void llama_kv_cache_set_host_buffer_borrowing(bool value);
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {

@@ -62,6 +62,13 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+// set from the op_offload of the context that creates the cache
+static thread_local bool kv_host_buffer_borrowing = true;
+
+void llama_kv_cache_set_host_buffer_borrowing(bool value) {
+    kv_host_buffer_borrowing = value;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -162,6 +169,38 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // host buffer type of the first GPU if that GPU reads it in place (ggml_backend_dev_borrows_buft_t) and would take some matmul of this model at a prefill batch,
+    // otherwise the cache of CPU layers stays in CPU memory and the graph runs as without the GPU
+    ggml_backend_buffer_type_t borrowing_buft = nullptr;
+    if (offload && kv_host_buffer_borrowing && !model.devices.empty()) {
+        ggml_backend_dev_t gpu = model.devices[0].dev;
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(gpu);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu);
+        auto borrows = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
+        if (host_buft && borrows && borrows(gpu, host_buft)) {
+            for (const auto & [name, w] : model.tensors_by_name) {
+                ggml_backend_buffer_type_t w_buft = w->buffer ? ggml_backend_buffer_get_type(w->buffer) : nullptr;
+                if (ggml_n_dims(w) != 2 || w_buft == nullptr || !borrows(gpu, w_buft)) {
+                    continue;
+                }
+                ggml_tensor x = {};
+                x.type = GGML_TYPE_F32;
+                x.ne[0] = w->ne[0]; x.ne[1] = 512; x.ne[2] = 1; x.ne[3] = 1;
+                x.nb[0] = sizeof(float); x.nb[1] = x.nb[0] * x.ne[0]; x.nb[2] = x.nb[1] * x.ne[1]; x.nb[3] = x.nb[2];
+                ggml_tensor mm = x;
+                mm.op = GGML_OP_MUL_MAT;
+                mm.ne[0] = w->ne[1];
+                mm.nb[1] = mm.nb[0] * mm.ne[0]; mm.nb[2] = mm.nb[1] * mm.ne[1]; mm.nb[3] = mm.nb[2];
+                mm.src[0] = w;
+                mm.src[1] = &x;
+                if (ggml_backend_dev_supports_op(gpu, &mm) && ggml_backend_dev_offload_op(gpu, &mm)) {
+                    borrowing_buft = host_buft;
+                    break;
+                }
+            }
+        }
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -218,6 +257,11 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // a GPU on unified memory that reads its host buffers in place holds the cache of CPU layers there, so offloaded ops use it without copies
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && borrowing_buft) {
+                buft = borrowing_buft;
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);

@@ -4550,6 +4550,8 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
+    // rows interleaved together, and bytes taken from each row in turn
+    virtual void layout(int64_t & nrows, int64_t & interleave) const = 0;
 };
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
@@ -4918,6 +4920,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 #undef MMID_MATRIX_ROW
     }
 
+    void layout(int64_t & nrows, int64_t & interleave) const override {
+        nrows      = NB_COLS;
+        interleave = INTER_SIZE;
+    }
+
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
         GGML_LOG_DEBUG("%s: repack tensor %s with %s_%dx%d\n", __func__, t->name, ggml_type_name(t->type),
                        (int) NB_COLS, (int) INTER_SIZE);
@@ -5257,6 +5264,20 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     }
 };
 }  // namespace ggml::cpu::repack
+
+// whether the repack buffer type takes this weight, for other backends that leave such weights to the CPU
+bool ggml_backend_cpu_repack_supports(const struct ggml_tensor * t) {
+    return ggml_repack_get_optimal_repack_type(t) != nullptr;
+}
+
+// layout of a weight in the repack buffer type, for other backends that read it in place on unified memory
+bool ggml_backend_cpu_repack_get_layout(const struct ggml_tensor * t, int64_t * nrows, int64_t * interleave) {
+    if (t->buffer == nullptr || t->buffer->buft != ggml_backend_cpu_repack_buffer_type() || t->extra == nullptr) {
+        return false;
+    }
+    static_cast<const ggml::cpu::repack::tensor_traits_base *>(t->extra)->layout(*nrows, *interleave);
+    return true;
+}
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
     static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type_repack = {
