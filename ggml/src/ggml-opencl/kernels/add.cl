@@ -82,6 +82,19 @@ kernel void kernel_add_row(
     dst[gid] = src0[gid] + src1[idx1];
 }
 
+// ADD_F16_IN_F32 adds the f16 kernels in float and rounds once, like the CPU backend
+#ifdef ADD_F16_IN_F32
+#define ADD_T       float
+#define ADD_T4      float4
+#define TO_ADD_T    convert_float
+#define TO_ADD_T4   convert_float4
+#else
+#define ADD_T       half
+#define ADD_T4      half4
+#define TO_ADD_T    convert_half
+#define TO_ADD_T4   convert_half4
+#endif
+
 kernel void kernel_add_f16(
         global char * src0,
         ulong  offset0,
@@ -135,20 +148,20 @@ kernel void kernel_add_f16(
     for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
         const int i10 = i0 % ne10;
 
-        half v0, v1;
+        ADD_T v0, v1;
         if (type_src0 == 1) {
-            v0 = convert_half(*((global float *)(src0_ptr + i0*nb00)));
+            v0 = TO_ADD_T(*((global float *)(src0_ptr + i0*nb00)));
         } else {
-            v0 = *((global half *)(src0_ptr + i0*nb00));
+            v0 = TO_ADD_T(*((global half *)(src0_ptr + i0*nb00)));
         }
 
         if (type_src1 == 1) {
-            v1 = convert_half(*((global float *)(src1_ptr + i10*nb10)));
+            v1 = TO_ADD_T(*((global float *)(src1_ptr + i10*nb10)));
         } else {
-            v1 = *((global half *)(src1_ptr + i10*nb10));
+            v1 = TO_ADD_T(*((global half *)(src1_ptr + i10*nb10)));
         }
 
-        *((global half *)(dst_ptr + i0*nb0)) = v0 + v1;
+        *((global half *)(dst_ptr + i0*nb0)) = convert_half(v0 + v1);
     }
 }
 
@@ -169,22 +182,22 @@ kernel void kernel_add_row_f16(
     uint gid = get_global_id(0);
     uint idx1 = gid - (gid/ne)*ne; // get_global_id(0) % ne
 
-    half4 v0, v1;
+    ADD_T4 v0, v1;
     if (type_src0 == 1) {
         global float4* src0_f32 = (global float4*)((global char*)src0 + offset0);
-        v0 = convert_half4(src0_f32[gid]);
+        v0 = TO_ADD_T4(src0_f32[gid]);
     } else {
         global half4* src0_f16 = (global half4*)((global char*)src0 + offset0);
-        v0 = src0_f16[gid];
+        v0 = TO_ADD_T4(src0_f16[gid]);
     }
 
     if (type_src1 == 1) {
         global float4* src1_f32 = (global float4*)((global char*)src1 + offset1);
-        v1 = convert_half4(src1_f32[idx1]);
+        v1 = TO_ADD_T4(src1_f32[idx1]);
     } else {
         global half4* src1_f16 = (global half4*)((global char*)src1 + offset1);
-        v1 = src1_f16[idx1];
+        v1 = TO_ADD_T4(src1_f16[idx1]);
     }
 
-    dst[gid] = v0 + v1;
+    dst[gid] = convert_half4(v0 + v1);
 }

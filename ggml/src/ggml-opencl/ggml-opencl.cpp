@@ -119,8 +119,19 @@ static fastdiv_vals init_fastdiv_values(uint64_t d_64) {
 enum GPU_FAMILY {
     ADRENO,
     INTEL,
+    MALI,
     UNKNOWN,
 };
+
+// Mali rejects a local size larger than the global size. The clamp gives the single partial work-group that non-uniform work-groups give elsewhere.
+static void ggml_cl_clamp_local_size(GPU_FAMILY gpu_family, cl_uint work_dim, const size_t * global_work_size, size_t * local_work_size) {
+    if (gpu_family != GPU_FAMILY::MALI || local_work_size == nullptr) {
+        return;
+    }
+    for (cl_uint i = 0; i < work_dim; i++) {
+        local_work_size[i] = std::min(local_work_size[i], global_work_size[i]);
+    }
+}
 
 enum ADRENO_GPU_GEN {
     ADRENO_UNKNOWN,
@@ -675,6 +686,7 @@ struct ggml_backend_opencl_context {
     bool has_khr_subgroup_shuffle = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
+    bool has_arm_matrix_multiply = false;
     bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
     bool disable_fusion;
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
@@ -981,6 +993,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_convert_block_q6_K_noshuffle, kernel_restore_block_q6_K_noshuffle;
     cl_kernel kernel_convert_bf16_to_f16, kernel_convert_f16_to_bf16;
     cl_kernel kernel_mul_mat_q4_0_f32_8x_flat;
+    cl_kernel kernel_mul_mat_q4_0_f32_8x_flat_multi = nullptr;
     cl_kernel kernel_convert_block_q4_0_noshuffle;
     cl_kernel kernel_restore_block_q4_0_noshuffle;
     cl_kernel kernel_convert_block_q4_1_noshuffle;
@@ -1252,8 +1265,19 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemv_f32_f32_mcr = nullptr;
     cl_kernel kernel_mul_mm_f16_f32_l4_lm;
     cl_kernel kernel_mul_mm_f16_f32_l4_lm_n8;
+    cl_kernel kernel_mul_mm_f16_f32_mma = nullptr;
+    cl_kernel kernel_soft_max_4_wg = nullptr;
+    cl_kernel kernel_attn_decode = nullptr;
     cl_kernel kernel_mul_mm_q1_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_q4_0_f32_l4_lm;
+    cl_kernel kernel_mul_mm_q4_0_q8_1_mma = nullptr;
+    cl_kernel kernel_mul_mm_q4_1_q8_1_mma = nullptr;
+    cl_kernel kernel_mul_mm_q8_0_q8_1_mma = nullptr;
+    cl_kernel kernel_mul_mm_q4_K_q8_1_mma = nullptr;
+    cl_kernel kernel_mma_q4_K_scales = nullptr;
+    cl_kernel kernel_mma_q6_K_scales = nullptr;
+    cl_kernel kernel_mul_mm_q6_K_q8_1_mma = nullptr;
+    cl_kernel kernel_quant_a_q8_1 = nullptr;          // plain activation q8_1 pre-pass
     cl_kernel kernel_mul_mm_q4_1_f32_l4_lm;
     cl_kernel kernel_mul_mm_q5_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_q5_1_f32_l4_lm;
@@ -1384,6 +1408,12 @@ struct ggml_backend_opencl_context {
                 return;
             }
         }
+        size_t local_clamped[3];
+        if (gpu_family == MALI && local_work_size != nullptr) {
+            std::copy(local_work_size, local_work_size + work_dim, local_clamped);
+            ggml_cl_clamp_local_size(gpu_family, work_dim, global_work_size, local_clamped);
+            local_work_size = local_clamped;
+        }
 #ifdef GGML_OPENCL_PROFILING
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1479,7 +1509,6 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4 = nullptr;
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a = nullptr;  // dp4a (int8) dense q6_K prefill GEMM
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_act_vload4 = nullptr;
-    cl_kernel kernel_quant_a_q8_1;                    // plain activation q8_1 pre-pass
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_r1;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_kimg;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok;
@@ -1654,6 +1683,11 @@ struct ggml_backend_opencl_context {
         }
     }
 };
+
+// Mali has 16-wide subgroups like Intel and uses the Intel kernel variants.
+static inline bool use_intel_kernels(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->gpu_family == INTEL || backend_ctx->gpu_family == MALI;
+}
 
 // All registered devices with a default device in the front.
 static std::vector<ggml_backend_device> g_ggml_backend_opencl_devices;
@@ -2471,6 +2505,11 @@ static std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_conte
         compile_opts += " -qcom-enable-large-buffer ";
     }
 
+    // Mali cannot require a subgroup size, ggml_opencl_is_device_supported accepts only Mali GPUs with 16-wide subgroups.
+    if (backend_ctx->gpu_family == MALI) {
+        compile_opts += " -DINTEL_GPU=1 -DREQD_SUBGROUP_SIZE_16= -DREQD_SUBGROUP_SIZE_32=";
+    }
+
     return compile_opts;
 }
 
@@ -2495,8 +2534,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("add.cl");
 #endif
+        // the f16 test tolerance needs a single rounding on Mali
+        const std::string add_opts = backend_ctx->gpu_family == MALI ? compile_opts + " -DADD_F16_IN_F32" : compile_opts;
         backend_ctx->program_add =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), add_opts);
 
         CL_CHECK((backend_ctx->kernel_add         = clCreateKernel(backend_ctx->program_add, "kernel_add", &err), err));
         CL_CHECK((backend_ctx->kernel_add_row     = clCreateKernel(backend_ctx->program_add, "kernel_add_row", &err), err));
@@ -3061,6 +3102,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat = clCreateKernel(backend_ctx->program_mul_mv_q4_0_f32_8x_flat, "kernel_mul_mat_q4_0_f32_8x_flat", &err), err));
+        if (backend_ctx->gpu_family == MALI) {
+            CL_CHECK((backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi = clCreateKernel(backend_ctx->program_mul_mv_q4_0_f32_8x_flat, "kernel_mul_mat_q4_0_f32_8x_flat_multi", &err), err));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -4334,6 +4378,115 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    // mul_mm_q8_1_mma and its activation pre-pass, Mali only
+    if (backend_ctx->gpu_family == MALI && backend_ctx->has_arm_matrix_multiply) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mm_q8_1_mma.cl.h"
+        };
+        const std::string kernel_src_quant {
+            #include "quant_a_q8_1.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mm_q8_1_mma.cl");
+        const std::string kernel_src_quant = read_file("quant_a_q8_1.cl");
+#endif
+        const std::pair<const char *, cl_kernel *> variants[] = {
+            { " -DMMA_Q4_0", &backend_ctx->kernel_mul_mm_q4_0_q8_1_mma },
+            { " -DMMA_Q4_1", &backend_ctx->kernel_mul_mm_q4_1_q8_1_mma },
+            { " -DMMA_Q8_0", &backend_ctx->kernel_mul_mm_q8_0_q8_1_mma },
+            { " -DMMA_Q4_K", &backend_ctx->kernel_mul_mm_q4_K_q8_1_mma },
+            { " -DMMA_Q6_K", &backend_ctx->kernel_mul_mm_q6_K_q8_1_mma },
+        };
+        // arm_matrix_multiply has no public spec, so a build failure only disables these kernels
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src_quant.c_str(), compile_opts);
+        CL_CHECK((backend_ctx->kernel_quant_a_q8_1 = clCreateKernel(prog, "kernel_quant_a_q8_1", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        for (const auto & v : variants) {
+            prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + v.first, false);
+            if (prog) {
+                *v.second = clCreateKernel(prog, "kernel_mul_mm_q8_1_mma", &err);
+                if (err != CL_SUCCESS) {
+                    *v.second = nullptr;
+                }
+                if (v.second == &backend_ctx->kernel_mul_mm_q4_K_q8_1_mma) {
+                    backend_ctx->kernel_mma_q4_K_scales = clCreateKernel(prog, "kernel_mma_q4_K_scales", &err);
+                    if (err != CL_SUCCESS) {
+                        backend_ctx->kernel_mma_q4_K_scales = nullptr;
+                    }
+                }
+                if (v.second == &backend_ctx->kernel_mul_mm_q6_K_q8_1_mma) {
+                    backend_ctx->kernel_mma_q6_K_scales = clCreateKernel(prog, "kernel_mma_q6_K_scales", &err);
+                    if (err != CL_SUCCESS) {
+                        backend_ctx->kernel_mma_q6_K_scales = nullptr;
+                    }
+                }
+                CL_CHECK(clReleaseProgram(prog));
+            }
+        }
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mm_f16_f32_mma, Mali only
+    if (backend_ctx->gpu_family == MALI && backend_ctx->has_arm_matrix_multiply) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mm_f16_f32_mma.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mm_f16_f32_mma.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts, false);
+        if (prog) {
+            backend_ctx->kernel_mul_mm_f16_f32_mma = clCreateKernel(prog, "kernel_mul_mm_f16_f32_mma", &err);
+            if (err != CL_SUCCESS) {
+                backend_ctx->kernel_mul_mm_f16_f32_mma = nullptr;
+            }
+            CL_CHECK(clReleaseProgram(prog));
+        }
+        GGML_LOG_CONT(".");
+    }
+
+    // attn_decode, Mali only
+    if (backend_ctx->gpu_family == MALI) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "attn_decode.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("attn_decode.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts, false);
+        if (prog) {
+            backend_ctx->kernel_attn_decode = clCreateKernel(prog, "kernel_attn_decode", &err);
+            if (err != CL_SUCCESS) {
+                backend_ctx->kernel_attn_decode = nullptr;
+            }
+            CL_CHECK(clReleaseProgram(prog));
+        }
+        GGML_LOG_CONT(".");
+    }
+
+    // soft_max_4_wg, Mali only
+    if (backend_ctx->gpu_family == MALI) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "softmax_4_wg.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("softmax_4_wg.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts, false);
+        if (prog) {
+            backend_ctx->kernel_soft_max_4_wg = clCreateKernel(prog, "kernel_soft_max_4_wg", &err);
+            if (err != CL_SUCCESS) {
+                backend_ctx->kernel_soft_max_4_wg = nullptr;
+            }
+            CL_CHECK(clReleaseProgram(prog));
+        }
+        GGML_LOG_CONT(".");
+    }
+
     // mul_mm_q4_1_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4664,8 +4817,18 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("rope.cl");
 #endif
+        std::string rope_opts = compile_opts;
+        // the fast-math sin/cos of the Mali compiler miss the f16 rope tolerance
+        if (backend_ctx->gpu_family == MALI) {
+            for (const char * opt : { " -cl-unsafe-math-optimizations", " -cl-fast-relaxed-math" }) {
+                const size_t pos = rope_opts.find(opt);
+                if (pos != std::string::npos) {
+                    rope_opts.erase(pos, strlen(opt));
+                }
+            }
+        }
         backend_ctx->program_rope =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), rope_opts);
 
         CL_CHECK((backend_ctx->kernel_rope_norm_f32   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_norm_f32", &err), err));
         CL_CHECK((backend_ctx->kernel_rope_norm_f16   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_norm_f16", &err), err));
@@ -5449,9 +5612,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     #endif
 
         const int gdn_sizes[4] = { 16, 32, 64, 128 };
-        const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+        const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 :
+                          backend_ctx->gpu_family == GPU_FAMILY::MALI ? 16 : -1;
         if (sg_size < 0) {
-            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and Mali are supported.\n");
             exit(1);
         }
 
@@ -9825,6 +9989,36 @@ static void ggml_opencl_print_backend_info(ggml_backend_opencl_device_context * 
     }
 }
 
+// Subgroup size of a trivial kernel for a 64-wide work-group, 0 on failure.
+static size_t ggml_opencl_get_subgroup_size(ggml_backend_opencl_device_context * dev_ctx, const ggml_cl_version & opencl_c_version) {
+    size_t subgroup_size = 0;
+#if CL_TARGET_OPENCL_VERSION >= 210
+    const char * src = "kernel void kernel_probe(global int * dst) { dst[get_global_id(0)] = 0; }";
+    const std::string opts = "-cl-std=CL" + std::to_string(opencl_c_version.major) + "." + std::to_string(opencl_c_version.minor);
+    cl_int err;
+    cl_program prog = clCreateProgramWithSource(dev_ctx->context, 1, &src, nullptr, &err);
+    if (err != CL_SUCCESS) {
+        return 0;
+    }
+    if (clBuildProgram(prog, 1, &dev_ctx->device, opts.c_str(), nullptr, nullptr) == CL_SUCCESS) {
+        cl_kernel kernel = clCreateKernel(prog, "kernel_probe", &err);
+        if (err == CL_SUCCESS) {
+            const size_t local_work_size[] = { 64 };
+            if (clGetKernelSubGroupInfo(kernel, dev_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
+                    sizeof(local_work_size), local_work_size, sizeof(subgroup_size), &subgroup_size, nullptr) != CL_SUCCESS) {
+                subgroup_size = 0;
+            }
+            clReleaseKernel(kernel);
+        }
+    }
+    clReleaseProgram(prog);
+#else
+    GGML_UNUSED(dev_ctx);
+    GGML_UNUSED(opencl_c_version);
+#endif
+    return subgroup_size;
+}
+
 // check if device should be accepted
 static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
     GGML_ASSERT(dev);
@@ -9846,6 +10040,14 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         }
     } else if (strstr(dev_ctx->device_name.c_str(), "Intel")) {
         dev_ctx->gpu_family = GPU_FAMILY::INTEL;
+    } else if (strstr(dev_ctx->device_name.c_str(), "Mali")) {
+        // opt-in: on Mali the prompt runs faster than on the CPU, but generation is about half as fast
+        if (getenv("GGML_OPENCL_MALI") == nullptr) {
+            GGML_LOG_INFO("ggml_opencl: Mali GPU '%s' is opt-in, set GGML_OPENCL_MALI=1 to use it\n", dev_ctx->device_name.c_str());
+            dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
+            return false;
+        }
+        dev_ctx->gpu_family = GPU_FAMILY::MALI;
     } else {
         GGML_LOG_WARN("ggml_opencl: unsupported GPU '%s'.\n", dev_ctx->device_name.c_str());
         dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
@@ -9890,6 +10092,15 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         GGML_LOG_WARN("ggml_opencl: device does not support subgroups (cl_khr_subgroups or cl_intel_subgroups) "
             "(note that subgroups is an optional feature in OpenCL 3.0)\n");
         return false;
+    }
+
+    // Mali uses the 16-wide Intel kernel variants, Bifrost GPUs have 4 or 8-wide subgroups
+    if (dev_ctx->gpu_family == GPU_FAMILY::MALI) {
+        const size_t subgroup_size = ggml_opencl_get_subgroup_size(dev_ctx, opencl_c_version);
+        if (subgroup_size != 16) {
+            GGML_LOG_WARN("ggml_opencl: Mali GPU with subgroup size %zu is not supported, 16 is required\n", subgroup_size);
+            return false;
+        }
     }
 
     clGetDeviceInfo(dev_ctx->device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(size_t), &dev_ctx->global_mem_size, NULL);
@@ -9998,6 +10209,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // while cl_khr_integer_dot_product uses signed * signed -- we stick with khr for now
     backend_ctx->has_integer_dot =
         strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL;
+    backend_ctx->has_arm_matrix_multiply = strstr(ext_buffer.data(), "cl_arm_matrix_multiply") != NULL;
 
     cl_uint base_align_in_bits;
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(cl_uint), &base_align_in_bits, NULL));
@@ -10650,6 +10862,8 @@ struct ggml_tensor_extra_cl_q4_K {
     cl_mem d = nullptr;
     // Min
     cl_mem dm  = nullptr;
+    // Sub-block scales and mins multiplied by d and dmin, for the Mali MMA GEMM.
+    cl_mem dm_mma = nullptr;
 
     ~ggml_tensor_extra_cl_q4_K() {
         reset();
@@ -10659,6 +10873,10 @@ struct ggml_tensor_extra_cl_q4_K {
         if (q != nullptr) {
             CL_CHECK(clReleaseMemObject(q));
             q = nullptr;
+        }
+        if (dm_mma != nullptr) {
+            CL_CHECK(clReleaseMemObject(dm_mma));
+            dm_mma = nullptr;
         }
         if (s != nullptr) {
             CL_CHECK(clReleaseMemObject(s));
@@ -10984,6 +11202,9 @@ struct ggml_tensor_extra_cl_q6_K {
     // Scales for each super block.
     cl_mem d  = nullptr;
 
+    // Scales of both halves of each sub-block multiplied by d, for the Mali MMA GEMM.
+    cl_mem d_mma = nullptr;
+
     size_t size_ql = 0;
     size_t size_qh = 0;
     size_t size_s  = 0;
@@ -10997,6 +11218,10 @@ struct ggml_tensor_extra_cl_q6_K {
         if (ql != nullptr) {
             CL_CHECK(clReleaseMemObject(ql));
             ql = nullptr;
+        }
+        if (d_mma != nullptr) {
+            CL_CHECK(clReleaseMemObject(d_mma));
+            d_mma = nullptr;
         }
         if (qh != nullptr) {
             CL_CHECK(clReleaseMemObject(qh));
@@ -11988,6 +12213,7 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
     size_t sgs;
     if (backend_ctx->gpu_family == ADRENO) sgs = 64;
     else if (backend_ctx->gpu_family == INTEL) sgs = 32;
+    else if (backend_ctx->gpu_family == MALI) sgs = 16;
     else GGML_ASSERT(false && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_rms_norm_mul_add;
@@ -11997,6 +12223,8 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
     while (nth < ne00 && nth < max_workgroup_size) nth *= 2;
     nth = MIN(nth, max_workgroup_size);
     nth = MIN(nth, ne00);
+    // the kernel reduces one partial sum per subgroup with a single subgroup
+    nth = MIN(nth, (int)(sgs*sgs));
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[]  = {(size_t)nth, 1, 1};
@@ -12039,8 +12267,192 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
+// Single-token q4_0 GEMV that kernel_mul_mat_q4_0_f32_8x_flat_multi can run.
+static bool ggml_cl_is_q4_0_gemv(const ggml_tensor * t) {
+    return t->op == GGML_OP_MUL_MAT && (t->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+        t->src[0]->type == GGML_TYPE_Q4_0 && t->src[1]->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
+        t->src[1]->ne[1] == 1 && t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1 &&
+        t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 && t->src[0]->view_src == nullptr &&
+        ggml_is_contiguous(t->src[0]) && ggml_is_contiguous(t->src[1]) && ggml_is_contiguous(t);
+}
+
+// Run node i together with up to two later q4_0 GEMVs on the same src1 (the Q/K/V or gate/up projections).
+// A later GEMV is pulled forward only if no node in between reads or writes its output or writes src1.
+static bool ggml_cl_q4_0_gemv_multi(ggml_backend_t backend, ggml_cgraph * cgraph, int i, std::vector<bool> & done) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    const ggml_tensor * node = cgraph->nodes[i];
+    const ggml_tensor * src1 = node->src[1];
+
+    ggml_tensor * mats[3] = { cgraph->nodes[i], nullptr, nullptr };
+    int n = 1;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 32 && n < 3; j++) {
+        ggml_tensor * cand = cgraph->nodes[j];
+        if (done[j] || !ggml_cl_is_q4_0_gemv(cand) || cand->src[1] != src1 || cand->src[0]->ne[0] != node->src[0]->ne[0]) {
+            continue;
+        }
+        bool conflict = false;
+        for (int k = i + 1; k < j && !conflict; k++) {
+            const ggml_tensor * t = cgraph->nodes[k];
+            if (done[k]) {
+                continue;
+            }
+            conflict = ggml_cl_tensors_overlap(t, cand) || ggml_cl_tensors_overlap(t, src1);
+            for (int s = 0; s < GGML_MAX_SRC && t->src[s] && !conflict; s++) {
+                conflict = ggml_cl_tensors_overlap(t->src[s], cand);
+            }
+        }
+        if (conflict) {
+            break;
+        }
+        mats[n++] = cand;
+    }
+    if (n < 2) {
+        return false;
+    }
+
+    // N_DST = 8 rows per 16-wide subgroup and work-group, as in the single-matrix dispatch
+    int groups[3] = { 0, 0, 0 };
+    for (int m = 0; m < n; m++) {
+        groups[m] = CEIL_DIV(mats[m]->src[0]->ne[1], 8);
+    }
+    const int g1 = groups[0];
+    const int g2 = groups[0] + groups[1];
+
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const int ne00 = node->src[0]->ne[0];
+
+    cl_kernel kernel = backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi;
+    for (int m = 0; m < 3; m++) {
+        ggml_tensor * t = mats[m] ? mats[m] : mats[0];
+        ggml_tensor_extra_cl_q4_0 * extra0 = (ggml_tensor_extra_cl_q4_0 *)t->src[0]->extra;
+        ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)t->extra;
+        cl_ulong offsetd = extrad->offset + t->view_offs;
+        int ne01 = t->src[0]->ne[1];
+        CL_CHECK(clSetKernelArg(kernel, m*5 + 0, sizeof(cl_mem),   &extra0->q));
+        CL_CHECK(clSetKernelArg(kernel, m*5 + 1, sizeof(cl_mem),   &extra0->d));
+        CL_CHECK(clSetKernelArg(kernel, m*5 + 2, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kernel, m*5 + 3, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kernel, m*5 + 4, sizeof(int),      &ne01));
+    }
+    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_mem),   &extra1->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &g1));
+    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &g2));
+
+    size_t global_work_size[] = { (size_t)(groups[0] + groups[1] + groups[2])*16, 1, 1 };
+    size_t local_work_size[]  = { 16, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, mats[0]);
+
+    for (int m = 0; m < n; m++) {
+        done[std::find(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, mats[m]) - cgraph->nodes] = true;
+    }
+    return true;
+}
+
+// mul_mat(k, q) -> soft_max -> mul_mat(v, p) for a single query token, as one kernel on Mali.
+static bool ggml_cl_can_fuse_attn_decode(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
+    // the three outputs have different shapes, so check the subgraph instead of a plain op chain
+    const enum ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+    const int outputs[] = { i + 2 };
+    if (backend_ctx->kernel_attn_decode == nullptr || !ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 1)) {
+        return false;
+    }
+    const ggml_tensor * kq  = cgraph->nodes[i];
+    const ggml_tensor * sm  = cgraph->nodes[i+1];
+    const ggml_tensor * kqv = cgraph->nodes[i+2];
+    const ggml_tensor * k   = kq->src[0];
+    const ggml_tensor * q   = kq->src[1];
+    const ggml_tensor * v   = kqv->src[0];
+    const ggml_tensor * m   = sm->src[1];
+
+    float max_bias;
+    memcpy(&max_bias, sm->op_params + 1, sizeof(float));
+
+    const int64_t D    = k->ne[0];
+    const int64_t n_kv = k->ne[1];
+    return sm->src[0] == kq && kqv->src[1] == sm && sm->src[2] == nullptr && max_bias == 0.0f &&
+        k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && q->type == GGML_TYPE_F32 &&
+        kq->type == GGML_TYPE_F32 && sm->type == GGML_TYPE_F32 && kqv->type == GGML_TYPE_F32 &&
+        q->ne[1] == 1 && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
+        q->ne[0] == D && D % 8 == 0 && D <= 256 && n_kv <= 4096 &&
+        k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 &&
+        v->ne[0] == n_kv && v->ne[1] == D && v->ne[2] == k->ne[2] &&
+        k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) && q->nb[0] == sizeof(float) &&
+        kqv->ne[0] == D && kqv->ne[1] == 1 && kqv->ne[2] == q->ne[2] && kqv->nb[0] == sizeof(float) &&
+        (m == nullptr || ((m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_F32) && m->ne[0] == n_kv && m->ne[2] == 1 && m->ne[3] == 1));
+}
+
+static void ggml_cl_attn_decode_fused(ggml_backend_t backend, const ggml_tensor * kq, const ggml_tensor * sm, ggml_tensor * kqv) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    const ggml_tensor * k = kq->src[0];
+    const ggml_tensor * q = kq->src[1];
+    const ggml_tensor * v = kqv->src[0];
+    const ggml_tensor * m = sm->src[1];
+
+    ggml_tensor_extra_cl * extra_k = (ggml_tensor_extra_cl *)k->extra;
+    ggml_tensor_extra_cl * extra_q = (ggml_tensor_extra_cl *)q->extra;
+    ggml_tensor_extra_cl * extra_v = (ggml_tensor_extra_cl *)v->extra;
+    ggml_tensor_extra_cl * extra_d = (ggml_tensor_extra_cl *)kqv->extra;
+    ggml_tensor_extra_cl * extra_m = m ? (ggml_tensor_extra_cl *)m->extra : nullptr;
+
+    cl_ulong offset_k = extra_k->offset + k->view_offs;
+    cl_ulong offset_q = extra_q->offset + q->view_offs;
+    cl_ulong offset_v = extra_v->offset + v->view_offs;
+    cl_ulong offset_d = extra_d->offset + kqv->view_offs;
+    cl_ulong offset_m = extra_m ? extra_m->offset + m->view_offs : 0;
+    cl_mem   mem_m    = extra_m ? extra_m->data_device : nullptr;
+
+    float scale;
+    memcpy(&scale, sm->op_params + 0, sizeof(float));
+
+    const int D        = k->ne[0];
+    const int n_kv     = k->ne[1];
+    const int n_head   = q->ne[2];
+    const int r2       = n_head / k->ne[2];
+    const int mask_f16 = m && m->type == GGML_TYPE_F16;
+
+    cl_kernel kernel = backend_ctx->kernel_attn_decode;
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra_k->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset_k));
+    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_ulong), &k->nb[1]));
+    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &k->nb[2]));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra_q->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset_q));
+    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_ulong), &q->nb[2]));
+    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_mem),   &mem_m));
+    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &offset_m));
+    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &mask_f16));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_mem),   &extra_v->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &offset_v));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &v->nb[1]));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &v->nb[2]));
+    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_mem),   &extra_d->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &offset_d));
+    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &kqv->nb[2]));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &D));
+    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &n_kv));
+    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &r2));
+    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(float),    &scale));
+
+    const size_t nth = 128;
+    size_t global_work_size[] = { (size_t)n_head*nth, 1, 1 };
+    size_t local_work_size[]  = { nth, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, kqv);
+}
+
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    // Mali starts the queue only on a flush, so submit work while the rest of the graph is enqueued
+    const int flush_every = backend_ctx->gpu_family == MALI ? 64 : 0;
+
+    std::vector<bool> done;
+    if (backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi != nullptr && !backend_ctx->disable_fusion) {
+        done.assign(cgraph->n_nodes, false);
+    }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -12049,6 +12461,19 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         //       backends/devices which don't compute 'cgraph's
         //       dependencies.
         sync_with_other_backends(backend);
+
+        if (flush_every > 0 && i > 0 && i % flush_every == 0) {
+            CL_CHECK(clFlush(backend_ctx->queue));
+        }
+
+        if (!done.empty()) {
+            if (done[i]) {
+                continue;
+            }
+            if (ggml_cl_is_q4_0_gemv(node) && ggml_cl_q4_0_gemv_multi(backend, cgraph, i, done)) {
+                continue;
+            }
+        }
 
         if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
             continue;
@@ -12102,6 +12527,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                 i += 2 * (int)node->ne[1] - 1;   // skip the k VIEWs + (k-1) ADDs
                 continue;
             }
+        }
+
+        if (!backend_ctx->disable_fusion && ggml_cl_can_fuse_attn_decode(backend_ctx, cgraph, i)) {
+            ggml_cl_attn_decode_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            i += 2;
+            continue;
         }
 
         // Fuse rms_norm + mul(weight) + add(residual). Checked before the
@@ -12737,6 +13168,18 @@ static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * bac
            ggml_is_contiguous_rows(b) && ggml_is_contiguous(op) && ggml_are_same_shape(b, op);
 }
 
+// Largest power of two work-group size for kernel_cumsum_blk. One subgroup scans the subgroup partials, so with 16-wide subgroups a work-group can have at most 16 of them.
+static int ggml_cl_cumsum_max_nth(const ggml_backend_opencl_context * backend_ctx, size_t max_workgroup_size) {
+    if (backend_ctx->gpu_family == MALI) {
+        max_workgroup_size = std::min<size_t>(max_workgroup_size, 16*16);
+    }
+    int nth = 1;
+    while (2*(size_t)nth <= max_workgroup_size) {
+        nth *= 2;
+    }
+    return nth;
+}
+
 static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
@@ -13209,7 +13652,17 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
         }
         case GGML_OP_SUM_ROWS:
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_CUMSUM:
+            if (backend_ctx->gpu_family == MALI) {
+                // ggml_cl_cumsum handles rows of up to nth*nth elements
+                const size_t max_wg = backend_ctx->kernels_loaded ?
+                    backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_cumsum_blk) : backend_ctx->max_workgroup_size;
+                const int64_t nth = ggml_cl_cumsum_max_nth(backend_ctx, max_wg);
+                if (op->src[0]->ne[0] > nth*nth) {
+                    return false;
+                }
+            }
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -13233,6 +13686,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
 #endif
             // Some E17 compilers crash while building FA kernels.
             if (adreno_e17_compiler_quirks(backend_ctx)) {
+                return false;
+            }
+            // The FA kernels keep a full DV accumulator per work-item, which spills on Mali; mul_mat + soft_max is 2x faster.
+            if (backend_ctx->gpu_family == MALI) {
                 return false;
             }
             const ggml_tensor * q = op->src[0];
@@ -14298,6 +14755,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14382,6 +14840,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14469,6 +14928,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14546,6 +15006,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14619,6 +15080,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14692,6 +15154,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14777,6 +15240,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14854,6 +15318,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -14927,6 +15392,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -15002,6 +15468,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -15071,6 +15538,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -15221,6 +15689,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -15374,6 +15843,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -15550,6 +16020,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -15701,6 +16172,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -15793,6 +16265,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[3] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -15871,6 +16344,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -15982,6 +16456,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -16058,6 +16533,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[]  = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -16238,9 +16714,27 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
+
+        if (backend_ctx->kernel_mma_q4_K_scales != nullptr) {
+            cl_ulong n_blk = ggml_nelements(tensor)/ggml_blck_size(tensor->type);
+            CL_CHECK((extra->dm_mma = clCreateBuffer(context, CL_MEM_READ_WRITE, n_blk*8*2*sizeof(cl_half), NULL, &err), err));
+
+            cl_kernel kernel_scales = backend_ctx->kernel_mma_q4_K_scales;
+            CL_CHECK(clSetKernelArg(kernel_scales, 0, sizeof(cl_mem),   &extra->s));
+            CL_CHECK(clSetKernelArg(kernel_scales, 1, sizeof(cl_mem),   &extra->d));
+            CL_CHECK(clSetKernelArg(kernel_scales, 2, sizeof(cl_mem),   &extra->dm));
+            CL_CHECK(clSetKernelArg(kernel_scales, 3, sizeof(cl_mem),   &extra->dm_mma));
+            CL_CHECK(clSetKernelArg(kernel_scales, 4, sizeof(cl_ulong), &n_blk));
+
+            size_t global_work_size_scales[] = {(size_t)CEIL_DIV(n_blk, 64)*64, 1, 1};
+            size_t local_work_size_scales[]  = {64, 1, 1};
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel_scales, 3, NULL, global_work_size_scales, local_work_size_scales, 0, NULL, NULL));
+            CL_CHECK(clFinish(queue));
+        }
 
         tensor->extra  = extra;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -16439,6 +16933,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -16670,9 +17165,23 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
+
+        if (backend_ctx->kernel_mma_q6_K_scales != nullptr) {
+            CL_CHECK((extra->d_mma = clCreateBuffer(context, CL_MEM_READ_WRITE, n_blk*8*2*sizeof(cl_half), NULL, &err), err));
+
+            cl_kernel kernel_scales = backend_ctx->kernel_mma_q6_K_scales;
+            CL_CHECK(clSetKernelArg(kernel_scales, 0, sizeof(cl_mem),   &extra->s));
+            CL_CHECK(clSetKernelArg(kernel_scales, 1, sizeof(cl_mem),   &extra->d));
+            CL_CHECK(clSetKernelArg(kernel_scales, 2, sizeof(cl_mem),   &extra->d_mma));
+            CL_CHECK(clSetKernelArg(kernel_scales, 3, sizeof(cl_ulong), &n_blk));
+
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel_scales, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clFinish(queue));
+        }
 
         extra->size_ql = size_ql;
         extra->size_qh = size_qh;
@@ -16754,6 +17263,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -17298,6 +17808,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset, size, data, 0, NULL, NULL));
@@ -18514,6 +19025,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
@@ -18714,6 +19226,24 @@ static void ggml_backend_opencl_device_get_memory(ggml_backend_dev_t dev, size_t
     // Improved safety: Reduce by a 1GiB extra margin for common --fit
     *total = dev_ctx->global_mem_size;
     *free  = *total > opencl_extra_margin ? *total - opencl_extra_margin : 0;
+
+#if defined(__linux__)
+    // Mali allocates from system RAM and reports most of it as global memory, so cap free memory by MemAvailable.
+    if (dev_ctx->gpu_family == GPU_FAMILY::MALI) {
+        if (FILE * f = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            unsigned long long kb = 0;
+            while (fgets(line, sizeof(line), f)) {
+                if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    const unsigned long long avail = kb * 1024;
+                    *free = (size_t) std::min<unsigned long long>(*free, avail > opencl_extra_margin ? avail - opencl_extra_margin : 0);
+                    break;
+                }
+            }
+            fclose(f);
+        }
+    }
+#endif
 }
 
 static enum ggml_backend_dev_type ggml_backend_opencl_device_get_type(ggml_backend_dev_t dev) {
@@ -20975,6 +21505,8 @@ static void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, c
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -21062,6 +21594,8 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * 
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -21075,6 +21609,8 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * 
     }
     nth = MIN(nth, max_workgroup_size);
     nth = MIN(nth, ne00);
+    // the kernel reduces one partial sum per subgroup with a single subgroup
+    nth = MIN(nth, (int)(sgs*sgs));
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};
@@ -21142,6 +21678,7 @@ static void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm
     size_t sgs;
     if (backend_ctx->gpu_family == ADRENO) sgs = 64;
     else if (backend_ctx->gpu_family == INTEL) sgs = 32;
+    else if (backend_ctx->gpu_family == MALI) sgs = 16;
     else GGML_ASSERT(false && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_norm_mul_add;
@@ -21274,6 +21811,8 @@ static void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0,
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -21319,6 +21858,8 @@ static void ggml_cl_l2_norm(ggml_backend_t backend, const ggml_tensor * src0, co
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -33106,6 +33647,123 @@ static bool ggml_cl_mcr_wide_enough(int ne00, int ne01) {
     return CEIL_DIV((size_t) ne01, rows_per_wg) >= 256;
 }
 
+// Quantize the activations to q8_1, then run an int8 GEMM with arm_matrix_multiply on q4_0, q4_1, q8_0, q4_K or q6_K weights.
+static bool ggml_cl_mul_mat_q8_1_mma(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#ifdef GGML_OPENCL_SOA_Q
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+
+    cl_kernel gemm = nullptr;
+    cl_mem q  = nullptr;
+    cl_mem qh = nullptr;
+    cl_mem d  = nullptr;
+    cl_mem m  = nullptr;
+    cl_mem s  = nullptr;
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0: {
+            ggml_tensor_extra_cl_q4_0 * extra0 = (ggml_tensor_extra_cl_q4_0 *)src0->extra;
+            gemm = backend_ctx->kernel_mul_mm_q4_0_q8_1_mma;
+            q = extra0->q;
+            d = m = extra0->d;
+            break;
+        }
+        case GGML_TYPE_Q4_1: {
+            ggml_tensor_extra_cl_q4_1 * extra0 = (ggml_tensor_extra_cl_q4_1 *)src0->extra;
+            gemm = backend_ctx->kernel_mul_mm_q4_1_q8_1_mma;
+            q = extra0->q;
+            d = extra0->d;
+            m = extra0->m;
+            break;
+        }
+        case GGML_TYPE_Q8_0: {
+            ggml_tensor_extra_cl_q8_0 * extra0 = (ggml_tensor_extra_cl_q8_0 *)src0->extra;
+            gemm = backend_ctx->kernel_mul_mm_q8_0_q8_1_mma;
+            q = extra0->q;
+            d = m = extra0->d;
+            break;
+        }
+        case GGML_TYPE_Q4_K: {
+            ggml_tensor_extra_cl_q4_K * extra0 = (ggml_tensor_extra_cl_q4_K *)src0->extra;
+            gemm = extra0->dm_mma ? backend_ctx->kernel_mul_mm_q4_K_q8_1_mma : nullptr;
+            q = extra0->q;
+            s = extra0->dm_mma;
+            d = extra0->d;
+            m = extra0->dm;
+            break;
+        }
+        case GGML_TYPE_Q6_K: {
+            ggml_tensor_extra_cl_q6_K * extra0 = (ggml_tensor_extra_cl_q6_K *)src0->extra;
+            gemm = extra0->d_mma ? backend_ctx->kernel_mul_mm_q6_K_q8_1_mma : nullptr;
+            q  = extra0->ql;
+            qh = extra0->qh;
+            s  = extra0->d_mma;
+            d  = m = extra0->d;
+            break;
+        }
+        default:
+            return false;
+    }
+
+    cl_ulong offset1 = extra1->offset + src1->view_offs;
+    cl_ulong offsetd = extrad->offset + dst->view_offs;
+    const int m_rows = src0->ne[1];
+    const int n = src1->ne[1];
+    const int k = src0->ne[0];
+
+    if (!gemm || ggml_prec_get_src(dst, 1) == GGML_PREC_F16 || src0->ne[2]*src0->ne[3] != 1 || src1->ne[2]*src1->ne[3] != 1 ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || offset1 % backend_ctx->alignment != 0) {
+        return false;
+    }
+
+    cl_int err;
+    cl_buffer_region region = { (size_t)offset1, (size_t)k*n*sizeof(float) };
+    cl_mem activation = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    CL_CHECK(err);
+    const size_t n_blocks = (size_t)n*(k/32);
+    backend_ctx->prealloc_moe_qa.allocate(backend_ctx->context, (size_t)n*k);
+    backend_ctx->prealloc_moe_da.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
+    backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
+
+    cl_int nb = n_blocks;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
+    CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
+    CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
+    CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
+    CL_CHECK(clSetKernelArg(quant, 3, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
+    CL_CHECK(clSetKernelArg(quant, 4, sizeof(cl_int), &nb));
+    size_t q_global[] = { CEIL_DIV(n_blocks, 64)*64 };
+    size_t q_local[] = { 64 };
+    backend_ctx->enqueue_ndrange_kernel(quant, 1, q_global, q_local, dst);
+
+    CL_CHECK(clSetKernelArg(gemm,  0, sizeof(cl_mem),   &q));
+    CL_CHECK(clSetKernelArg(gemm,  1, sizeof(cl_mem),   qh ? &qh : &q));
+    CL_CHECK(clSetKernelArg(gemm,  2, sizeof(cl_mem),   &d));
+    CL_CHECK(clSetKernelArg(gemm,  3, sizeof(cl_mem),   &m));
+    CL_CHECK(clSetKernelArg(gemm,  4, sizeof(cl_mem),   s ? &s : &q));
+    CL_CHECK(clSetKernelArg(gemm,  5, sizeof(cl_mem),   &backend_ctx->prealloc_moe_qa.buffer));
+    CL_CHECK(clSetKernelArg(gemm,  6, sizeof(cl_mem),   &backend_ctx->prealloc_moe_da.buffer));
+    CL_CHECK(clSetKernelArg(gemm,  7, sizeof(cl_mem),   &backend_ctx->prealloc_moe_sa.buffer));
+    CL_CHECK(clSetKernelArg(gemm,  8, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(gemm,  9, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(gemm, 10, sizeof(int),      &k));
+    CL_CHECK(clSetKernelArg(gemm, 11, sizeof(int),      &m_rows));
+    CL_CHECK(clSetKernelArg(gemm, 12, sizeof(int),      &n));
+    // one subgroup computes 32 rows x 16 columns, 4 subgroups share the same rows
+    size_t local[] = { 16, 4, 1 };
+    size_t global[] = { (size_t)CEIL_DIV(m_rows, 32)*16, (size_t)CEIL_DIV(n, 16*4)*4, 1 };
+    backend_ctx->enqueue_ndrange_kernel(gemm, 3, global, local, dst);
+    CL_CHECK(clReleaseMemObject(activation));
+    return true;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -33856,6 +34514,11 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 const bool use_narrow_n = (mm_narrow_n_env == nullptr || mm_narrow_n_env[0] != '0') && ne11 >= 2 && ne11 <= 8;
                 kernel = use_narrow_n ? backend_ctx->kernel_mul_mm_f16_f32_l4_lm_n8 : backend_ctx->kernel_mul_mm_f16_f32_l4_lm;
                 nth0 = 128; // calculated as (BM*BN)/(TM*TN)
+                // same arguments as l4_lm, one 16-wide subgroup computes 32 x 16 outputs
+                const bool use_mma = backend_ctx->kernel_mul_mm_f16_f32_mma != nullptr && !use_narrow_n;
+                if (use_mma) {
+                    kernel = backend_ctx->kernel_mul_mm_f16_f32_mma;
+                }
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -33917,6 +34580,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 const int bn = use_narrow_n ? 8 : 64;
                 size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, bn)), (size_t)ne12*ne13};
                 size_t local_work_size[] = {(size_t)nth0, 1, 1};
+                if (use_mma) {
+                    global_work_size[0] = (size_t)CEIL_DIV(ne01, 32)*16;
+                    global_work_size[1] = (size_t)CEIL_DIV(ne11, 16*4)*4;
+                    local_work_size[0]  = 16;
+                    local_work_size[1]  = 4;
+                }
 
                 backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
                 return;
@@ -33972,7 +34641,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_q2_0_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34012,6 +34681,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
                 if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
                     break;
+                }
+                if (ggml_cl_mul_mat_q8_1_mma(backend, src0, src1, dst)) {
+                    return;
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_q4_0_f32_l4_lm;
@@ -34054,6 +34726,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
                 if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
                     break;
+                }
+                if (ggml_cl_mul_mat_q8_1_mma(backend, src0, src1, dst)) {
+                    return;
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_q4_1_f32_l4_lm;
@@ -34185,6 +34860,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
                     break;
                 }
+                if (ggml_cl_mul_mat_q8_1_mma(backend, src0, src1, dst)) {
+                    return;
+                }
 
                 kernel = backend_ctx->kernel_mul_mm_q8_0_f32_l4_lm;
                 nth0 = 128; // calculated as (BM*BN)/(TM*TN)
@@ -34271,7 +34949,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq4_xs_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34316,7 +34994,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_q2_k_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34360,7 +35038,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_q3_k_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34405,7 +35083,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq3_s_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34451,7 +35129,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq3_xxs_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34495,7 +35173,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq1_m_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34539,7 +35217,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq1_s_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34583,7 +35261,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq2_s_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34629,7 +35307,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq2_xs_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34673,7 +35351,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_iq2_xxs_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
                 offset0 = src0->view_offs;
 
                 int batch_stride_a = ne00*ne01;
@@ -34715,10 +35393,13 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
                     break;
                 }
+                if (ggml_cl_mul_mat_q8_1_mma(backend, src0, src1, dst)) {
+                    return;
+                }
 
                 kernel = backend_ctx->kernel_mul_mm_q4_k_f32_l4_lm;
                 // (BM*BN)/(TM*TN): Intel uses an 8x8 microtile (WG=64), others 4x8 (WG=128)
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128;
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -34762,7 +35443,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_q5_k_f32_l4_lm;
-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128; // Intel 8x8 microtile
+                nth0 = use_intel_kernels(backend_ctx) ? 64 : 128; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -34804,6 +35485,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 }
                 if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
                     break;
+                }
+                if (ggml_cl_mul_mat_q8_1_mma(backend, src0, src1, dst)) {
+                    return;
                 }
 
                 kernel = backend_ctx->kernel_mul_mm_q6_k_f32_l4_lm;
@@ -34872,7 +35556,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 GGML_ASSERT(ne11 == ne1);
                 GGML_ASSERT(ne01 == ne0);
 
-                if (backend_ctx->gpu_family == INTEL) {
+                if (use_intel_kernels(backend_ctx)) {
                     nth0 = 16;
                     nth1 = 1;
 
@@ -34911,7 +35595,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             size_t global_work_size[] = {(size_t)(ne01 + 7)/8*nth0, (size_t)ne11*nth1, (size_t)ne12*ne13};
             size_t local_work_size[] = {(size_t)nth0, (size_t)nth1, 1};
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 // Set global size for Intel. It uses 16x output values.
                 global_work_size[0] = (size_t)(ne01 + 15)/16*nth0;
                 global_work_size[1] = (size_t)ne11*nth1;
@@ -34938,7 +35622,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 kernel = backend_ctx->kernel_mul_mv_f32_f32_r2;
             }
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 32;
                 nth1 = 1;
             } else if (backend_ctx->gpu_family == ADRENO) {
@@ -34975,7 +35659,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         case GGML_TYPE_F16:
             //GGML_ASSERT(ne02 == ne12);
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 32;
                 nth1 = 1;
             } else if (backend_ctx->gpu_family == ADRENO) {
@@ -35003,7 +35687,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                     // staged once in __local. ne00<=8192 bounds the LDS. The mrow WG
                     // is 64 x MROW = 1024 work-items (> Intel's 512 max) and reduces
                     // within a 64-wide subgroup, so skip on Intel.
-                    if (backend_ctx->f16_mrow && backend_ctx->gpu_family != INTEL &&
+                    if (backend_ctx->f16_mrow && !use_intel_kernels(backend_ctx) &&
                         backend_ctx->kernel_mul_mat_f16_f32_mrow != nullptr &&
                         ne00 >= 128 && ne01 >= 8 && ne00 % 4 == 0 && ne00 <= 8192) {
                         // The register-blocked / half8 variants cast the src0 row pointer to
@@ -35046,7 +35730,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                     // multi-output decode variants when Q is a single row
                     static const char * mm_force_l4_env = getenv("GGML_OPENCL_MM_F16_FORCE_L4");
                     static const bool mm_force_l4_on = (mm_force_l4_env != nullptr && mm_force_l4_env[0] != '0');
-                    const bool can_multi_out = !mm_force_l4_on && ne11 == 1 && ne01 >= 64 && ne01 % 8 == 0;
+                    // the x8/y8 variants stage src1 with one load per lane of a 64-wide subgroup
+                    const bool can_multi_out = !mm_force_l4_on && ne11 == 1 && ne01 >= 64 && ne01 % 8 == 0 &&
+                                               backend_ctx->gpu_family != MALI;
                     // paired-K-row variant that doubles per-wave-cycle
                     static const char * mm_kq_pair_env = getenv("GGML_OPENCL_MM_KQ_PAIR");
                     static const bool mm_kq_pair_on = (mm_kq_pair_env != nullptr && mm_kq_pair_env[0] != '0');
@@ -35146,7 +35832,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             // nth0 - subgroup size
             // nth1 - number of subgroups per workgroup
             // ndst - number of output values per workgroup = output per subgroup * number of subgroups
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
@@ -35180,7 +35866,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #else
             kernel = backend_ctx->kernel_mul_mv_q1_0_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
@@ -35215,7 +35901,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_Q2_0: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35282,7 +35968,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             GGML_ASSERT(ne01 == ne0);
 
 #ifdef GGML_OPENCL_SOA_Q
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
 
@@ -35314,7 +36000,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &r3));
 #else // GGML_OPENCL_SOA_Q
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 // Use 1D local size. Each workgroup is a SIMD group. Each SIMD
                 // group produces N_DST (4 for Q4_0 kernel) values in the result.
                 // The number of workgroups on dim 0 (the leading dimension) is
@@ -35353,7 +36039,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         case GGML_TYPE_Q4_1: {
 #ifdef GGML_OPENCL_SOA_Q
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35384,7 +36070,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &r3));
 #else
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35418,7 +36104,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
         }
         case GGML_TYPE_Q5_0: {
 #ifdef GGML_OPENCL_SOA_Q
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35449,7 +36135,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &r3));
 #else
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35483,7 +36169,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
         }
         case GGML_TYPE_Q5_1: {
 #ifdef GGML_OPENCL_SOA_Q
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35515,7 +36201,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &r3));
 #else
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35554,7 +36240,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             // nth0 - subgroup size
             // nth1 - number of subgroups per workgroup
             // ndst - number of output values per workgroup = output per subgroup * number of subgroups
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
@@ -35591,7 +36277,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             // nth0 - subgroup size
             // nth1 - number of subgroups per workgroup
             // ndst - number of output values per workgroup = output per subgroup * number of subgroups
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
@@ -35629,7 +36315,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #ifdef GGML_OPENCL_SOA_Q
             kernel = backend_ctx->kernel_mul_mv_iq4_nl_f32_flat;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 8;
@@ -35659,7 +36345,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #else
             kernel = backend_ctx->kernel_mul_mv_iq4_nl_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35690,7 +36376,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ4_XS: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35754,7 +36440,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_Q2_K: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35817,7 +36503,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_Q3_K: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 2;
@@ -35881,7 +36567,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ3_XXS: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -35944,7 +36630,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ3_S: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36009,7 +36695,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ1_M: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36072,7 +36758,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ1_S: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36135,7 +36821,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ2_S: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36200,7 +36886,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ2_XS: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36263,7 +36949,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             break;
         }
         case GGML_TYPE_IQ2_XXS: {
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36329,7 +37015,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #ifdef GGML_OPENCL_SOA_Q
             kernel = backend_ctx->kernel_mul_mv_q4_K_f32_flat;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 16; // 8->16 rows per subgroup — matches N_DST in mul_mv_q4_k_f32_flat.cl (32 spills)
@@ -36365,7 +37051,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #else
             kernel = backend_ctx->kernel_mul_mv_q4_K_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36403,7 +37089,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #ifdef GGML_OPENCL_SOA_Q
                 kernel = backend_ctx->kernel_mul_mv_q5_K_f32_flat;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 8; // 4->8 rows per subgroup (2x activation reuse)
@@ -36440,7 +37126,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #else
             kernel = backend_ctx->kernel_mul_mv_q5_K_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
@@ -36478,7 +37164,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #ifdef GGML_OPENCL_SOA_Q
             kernel = backend_ctx->kernel_mul_mv_q6_K_f32_flat;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = 4;
@@ -36516,7 +37202,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #else
             kernel = backend_ctx->kernel_mul_mv_q6_K_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = 1;
@@ -36550,7 +37236,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             kernel = backend_ctx->kernel_mul_mv_mxfp4_f32_flat;
 
             cl_mem q;
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*2;
@@ -36587,7 +37273,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 #else
             kernel = backend_ctx->kernel_mul_mv_mxfp4_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*2;
@@ -37410,7 +38096,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
             kernel = backend_ctx->kernel_mul_mv_id_q4_0_f32_8x_flat;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 sgs  = 16;
                 nsg  = 1;
                 ndst = 8;
@@ -38366,7 +39052,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 #ifdef GGML_OPENCL_SOA_Q
             kernel = backend_ctx->kernel_mul_mv_id_q8_0_f32_flat;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 sgs  = 16;
                 nsg  = 2;
                 ndst = 4;
@@ -38402,7 +39088,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 #else
             kernel = backend_ctx->kernel_mul_mv_id_q8_0_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 sgs  = 16;
                 nsg  = 2;
                 ndst = 4;
@@ -39699,7 +40385,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
             kernel = backend_ctx->kernel_mul_mv_id_mxfp4_f32_flat;
 
             cl_mem q;
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 sgs  = 16;
                 nsg  = 2;
                 ndst = 2;
@@ -39742,7 +40428,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 #else // GGML_OPENCL_SOA_Q
             kernel = backend_ctx->kernel_mul_mv_id_mxfp4_f32;
 
-            if (backend_ctx->gpu_family == INTEL) {
+            if (use_intel_kernels(backend_ctx)) {
                 sgs  = 16;
                 nsg  = 2;
                 ndst = 2;
@@ -40203,6 +40889,8 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
     }
     else if (backend_ctx->gpu_family == ADRENO) {
         nth = 64;
+    } else if (backend_ctx->gpu_family == MALI) {
+        nth = MIN(16, ne00);
     } else {
         GGML_ASSERT(false && "TODO: Unknown GPU");
     }
@@ -40220,6 +40908,19 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
             kernel = backend_ctx->kernel_soft_max_f16;
         } else {
             kernel = backend_ctx->kernel_soft_max;
+        }
+    }
+
+    // prefill: a work-group keeps the row in registers, up to 8 float4 per work-item (SOFT_MAX_WG_N4)
+    bool use_wg = false;
+    if (backend_ctx->kernel_soft_max_4_wg != nullptr && ne00 % 4 == 0 && ne01 > 1) {
+        const int n4     = ne00/4;
+        const int max_wg = (int)backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_soft_max_4_wg);
+        const int nth_wg = MIN(MIN(256, max_wg), (CEIL_DIV(n4, 8) + 15)/16*16);
+        if (n4 <= nth_wg*8) {
+            kernel = backend_ctx->kernel_soft_max_4_wg;
+            nth    = nth_wg;
+            use_wg = true;
         }
     }
 
@@ -40248,6 +40949,10 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
     CL_CHECK(clSetKernelArg(kernel, 22, sizeof(float),    &m0));
     CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),    &m1));
     CL_CHECK(clSetKernelArg(kernel, 24, sizeof(int),      &n_head_log2));
+    if (use_wg) {
+        const int mask_f16 = use_f16;
+        CL_CHECK(clSetKernelArg(kernel, 25, sizeof(int),  &mask_f16));
+    }
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};
@@ -41262,9 +41967,9 @@ static void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, con
 
     cl_kernel kernel = backend_ctx->kernel_cumsum_blk;
 
-    int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
+    const int max_nth = ggml_cl_cumsum_max_nth(backend_ctx, backend_ctx->get_kernel_workgroup_size(kernel));
     int nth = 1;
-    while (nth < ne00 && 2*nth <= max_workgroup_size) {
+    while (nth < ne00 && 2*nth <= max_nth) {
         nth *= 2;
     }
 
@@ -41662,10 +42367,11 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     }
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &K));
 
-    // Subgroup size is 64 for Adreno and 32 for Intel
-    const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+    // Subgroup size is 64 for Adreno, 32 for Intel and 16 for Mali
+    const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 :
+                          backend_ctx->gpu_family == GPU_FAMILY::MALI ? 16 : -1;
     if (sg_size < 0) {
-        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and Mali are supported.\n");
         exit(1);
     }
 
