@@ -291,6 +291,80 @@ void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 #endif
 }
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+template <int blck_size_interleave>
+static void ggml_quantize_mat_q8_K_4xn(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(QK_K == 256);
+    assert(k % QK_K == 0);
+    const int nb = k / QK_K;
+
+    block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
+
+    for (int i = 0; i < nb; i++) {
+        float iscales[4];
+        bool  finite = true;
+        for (int r = 0; r < 4; r++) {
+            bool finite_r;
+            iscales[r] = ggml_q8_K_iscale_neon(x + r * k + i * QK_K, QK_K, &finite_r);
+            finite = finite && finite_r;
+        }
+
+        if (!finite) {
+            // NaN or infinite values: the generic function on a copy of this block of the four rows, for the same result
+            float tmp[4 * QK_K];
+            for (int r = 0; r < 4; r++) {
+                memcpy(tmp + r * QK_K, x + r * k + i * QK_K, QK_K * sizeof(float));
+            }
+            if (blck_size_interleave == 8) {
+                ggml_quantize_mat_q8_K_4x8_generic(tmp, y + i, QK_K);
+            } else {
+                ggml_quantize_mat_q8_K_4x4_generic(tmp, y + i, QK_K);
+            }
+            continue;
+        }
+
+        for (int r = 0; r < 4; r++) {
+            const float * xr = x + r * k + i * QK_K;
+            const float iscale = iscales[r];
+
+            y[i].d[r] = iscale ? 1.0f / iscale : 0.0f;
+
+            for (int j = 0; j < QK_K / 16; j++) {
+                const int8x16_t q = ggml_q8_K_quantize16_neon(xr + 16 * j, iscale);
+                int8_t * dst = y[i].qs + (16 * j / blck_size_interleave) * 4 * blck_size_interleave + r * blck_size_interleave;
+                if (blck_size_interleave == 8) {
+                    vst1_s8(dst, vget_low_s8(q));
+                    vst1_s8(dst + 4 * blck_size_interleave, vget_high_s8(q));
+                } else {
+                    const int32x4_t q32 = vreinterpretq_s32_s8(q);
+                    vst1q_lane_s32((int32_t *) (dst + 0 * 4 * blck_size_interleave), q32, 0);
+                    vst1q_lane_s32((int32_t *) (dst + 1 * 4 * blck_size_interleave), q32, 1);
+                    vst1q_lane_s32((int32_t *) (dst + 2 * 4 * blck_size_interleave), q32, 2);
+                    vst1q_lane_s32((int32_t *) (dst + 3 * 4 * blck_size_interleave), q32, 3);
+                }
+                y[i].bsums[16 * (j / 4) + 4 * r + (j % 4)] = vaddlvq_s8(q);
+            }
+        }
+    }
+}
+#endif
+
+void ggml_quantize_mat_q8_K_4x4(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_quantize_mat_q8_K_4xn<4>(x, vy, k);
+#else
+    ggml_quantize_mat_q8_K_4x4_generic(x, vy, k);
+#endif
+}
+
+void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_quantize_mat_q8_K_4xn<8>(x, vy, k);
+#else
+    ggml_quantize_mat_q8_K_4x8_generic(x, vy, k);
+#endif
+}
+
 void ggml_gemv_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk = QK8_0;
     const int nb = n / qk;

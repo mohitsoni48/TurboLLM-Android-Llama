@@ -132,9 +132,35 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_q8_K_ref(x, y, k);
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_K * GGML_RESTRICT y = vy;
+
+    for (int64_t i = 0; i < nb; i++) {
+        bool finite;
+        const float iscale = ggml_q8_K_iscale_neon(x, QK_K, &finite);
+
+        if (!finite) {
+            quantize_row_q8_K_ref(x, y + i, QK_K);
+            x += QK_K;
+            continue;
+        }
+
+        y[i].d = iscale ? 1.0f / iscale : 0.0f;
+
+        for (int j = 0; j < QK_K/16; j++) {
+            const int8x16_t q = ggml_q8_K_quantize16_neon(x + 16*j, iscale);
+            vst1q_s8(y[i].qs + 16*j, q);
+            y[i].bsums[j] = vaddlvq_s8(q);
+        }
+        x += QK_K;
+    }
+#else
+    quantize_row_q8_K_ref(x, (block_q8_K *) vy, k);
+#endif
 }
 
 //===================================== Dot products =================================
