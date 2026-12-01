@@ -36,6 +36,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <inttypes.h>
 #include <string.h>
 
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +60,30 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #define CEIL_DIV(M, N) (((M) + (N)-1) / (N))
 
 #define UNUSED(x) (void)(x)
+
+//------------------------------------------------------------------------------
+// Kernels on demand
+//------------------------------------------------------------------------------
+// The backend has several hundred kernels and a model uses a few dozen of them. Creating a kernel is not free: on Arm Mali
+// the memory of the driver grows by more than 200 MB when all of them exist. So a program that must compile (the default
+// of build_program_from_source) is only recorded when the backend starts. It is built, together with the kernel asked
+// for, the first time one of its kernels is used. Until then the backend holds placeholders in place of the cl_program
+// and the cl_kernel. Every OpenCL call of this file that takes a kernel or a program goes through the wrappers below,
+// which put the real object in. GGML_OPENCL_EAGER_KERNELS=1 builds everything at start, as before.
+static cl_kernel ggml_cl_kernel_real(cl_kernel k);
+static cl_kernel ggml_cl_lazy_create_kernel(cl_program p, const char * name, cl_int * err);
+static cl_int    ggml_cl_lazy_release_kernel(cl_kernel k);
+static cl_int    ggml_cl_lazy_release_program(cl_program p);
+
+// a name in parentheses is not expanded again, so these reach the functions of the driver
+#define clSetKernelArg(k, ...)            (clSetKernelArg)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#define clEnqueueNDRangeKernel(q, k, ...) (clEnqueueNDRangeKernel)(q, ggml_cl_kernel_real(k), __VA_ARGS__)
+#define clGetKernelWorkGroupInfo(k, ...)  (clGetKernelWorkGroupInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#define clGetKernelSubGroupInfo(k, ...)   (clGetKernelSubGroupInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#define clGetKernelInfo(k, ...)           (clGetKernelInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#define clCreateKernel(p, name, err)      ggml_cl_lazy_create_kernel(p, name, err)
+#define clReleaseKernel(k)                ggml_cl_lazy_release_kernel(k)
+#define clReleaseProgram(p)               ggml_cl_lazy_release_program(p)
 
 #define CL_CHECK(err)                                               \
     do {                                                            \
@@ -1761,7 +1786,7 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
     return NULL;
 }
 
-static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal = true) {
+static cl_program build_program_from_source_now(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal) {
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
 
@@ -1780,6 +1805,158 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
         cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
     }
     return p;
+}
+
+// Placeholders of the programs and kernels that are built on demand (see "Kernels on demand" at the top).
+// They live in two fixed arrays, so a handle is recognized by its address.
+struct ggml_cl_lazy_program {
+    ggml_backend_opencl_context * backend_ctx = nullptr;
+    std::string src;
+    std::string opts;
+    cl_program  real          = nullptr;
+    int         n_unresolved  = 0;      // kernel placeholders of this program that have no kernel yet
+    bool        user_released = false;  // the backend released its reference: the program goes when its kernels exist
+};
+
+struct ggml_cl_lazy_kernel {
+    ggml_cl_lazy_program * prog = nullptr;
+    char                   name[96];
+    std::atomic<cl_kernel> real { nullptr };
+};
+
+#define GGML_CL_MAX_LAZY_PROGRAMS 1024
+#define GGML_CL_MAX_LAZY_KERNELS  4096
+
+static ggml_cl_lazy_program g_cl_lazy_programs[GGML_CL_MAX_LAZY_PROGRAMS];
+static ggml_cl_lazy_kernel  g_cl_lazy_kernels[GGML_CL_MAX_LAZY_KERNELS];
+static int                  g_cl_n_lazy_programs = 0;
+static int                  g_cl_n_lazy_kernels  = 0;
+static std::recursive_mutex g_cl_lazy_mutex;
+
+static inline bool ggml_cl_is_lazy_program(cl_program p) {
+    const uintptr_t a = (uintptr_t) p;
+    return a >= (uintptr_t) &g_cl_lazy_programs[0] && a < (uintptr_t) &g_cl_lazy_programs[GGML_CL_MAX_LAZY_PROGRAMS];
+}
+
+static inline bool ggml_cl_is_lazy_kernel(cl_kernel k) {
+    const uintptr_t a = (uintptr_t) k;
+    return a >= (uintptr_t) &g_cl_lazy_kernels[0] && a < (uintptr_t) &g_cl_lazy_kernels[GGML_CL_MAX_LAZY_KERNELS];
+}
+
+static bool ggml_cl_lazy_enabled() {
+    static const bool enabled = getenv("GGML_OPENCL_EAGER_KERNELS") == nullptr;
+    return enabled;
+}
+
+// with g_cl_lazy_mutex held
+static cl_program ggml_cl_lazy_program_real(ggml_cl_lazy_program * lp) {
+    if (lp->real == nullptr) {
+        lp->real = build_program_from_source_now(lp->backend_ctx, lp->src.c_str(), lp->opts, true);
+    }
+    return lp->real;
+}
+
+// with g_cl_lazy_mutex held
+static void ggml_cl_lazy_program_kernel_done(ggml_cl_lazy_program * lp) {
+    lp->n_unresolved--;
+    if (lp->n_unresolved == 0 && lp->user_released && lp->real != nullptr) {
+        (clReleaseProgram)(lp->real);
+        lp->real = nullptr;
+    }
+}
+
+static cl_kernel ggml_cl_kernel_real(cl_kernel k) {
+    if (!ggml_cl_is_lazy_kernel(k)) {
+        return k;
+    }
+    ggml_cl_lazy_kernel * lk = (ggml_cl_lazy_kernel *) k;
+    cl_kernel real = lk->real.load(std::memory_order_acquire);
+    if (real != nullptr) {
+        return real;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(g_cl_lazy_mutex);
+    real = lk->real.load(std::memory_order_relaxed);
+    if (real == nullptr) {
+        cl_int err = CL_SUCCESS;
+        real = (clCreateKernel)(ggml_cl_lazy_program_real(lk->prog), lk->name, &err);
+        if (err != CL_SUCCESS || real == nullptr) {
+            GGML_LOG_ERROR("ggml_opencl: failed to create kernel %s on first use (error %d)\n", lk->name, err);
+            GGML_ASSERT(0);
+        }
+        lk->real.store(real, std::memory_order_release);
+        ggml_cl_lazy_program_kernel_done(lk->prog);
+    }
+    return real;
+}
+
+static cl_kernel ggml_cl_lazy_create_kernel(cl_program p, const char * name, cl_int * err) {
+    if (!ggml_cl_is_lazy_program(p)) {
+        return (clCreateKernel)(p, name, err);
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(g_cl_lazy_mutex);
+    ggml_cl_lazy_program * lp = (ggml_cl_lazy_program *) p;
+    if (g_cl_n_lazy_kernels >= GGML_CL_MAX_LAZY_KERNELS || strlen(name) >= sizeof(g_cl_lazy_kernels[0].name)) {
+        // no placeholder left: the kernel is created now
+        return (clCreateKernel)(ggml_cl_lazy_program_real(lp), name, err);
+    }
+
+    ggml_cl_lazy_kernel * lk = &g_cl_lazy_kernels[g_cl_n_lazy_kernels++];
+    lk->prog = lp;
+    strcpy(lk->name, name);
+    lp->n_unresolved++;
+    if (err != nullptr) {
+        *err = CL_SUCCESS;
+    }
+    return (cl_kernel) lk;
+}
+
+static cl_int ggml_cl_lazy_release_kernel(cl_kernel k) {
+    if (!ggml_cl_is_lazy_kernel(k)) {
+        return (clReleaseKernel)(k);
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(g_cl_lazy_mutex);
+    ggml_cl_lazy_kernel * lk = (ggml_cl_lazy_kernel *) k;
+    cl_kernel real = lk->real.exchange(nullptr, std::memory_order_acq_rel);
+    if (real != nullptr) {
+        // a use after this would create the kernel again, so count it as open
+        lk->prog->n_unresolved++;
+        return (clReleaseKernel)(real);
+    }
+    return CL_SUCCESS;
+}
+
+static cl_int ggml_cl_lazy_release_program(cl_program p) {
+    if (!ggml_cl_is_lazy_program(p)) {
+        return (clReleaseProgram)(p);
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(g_cl_lazy_mutex);
+    ggml_cl_lazy_program * lp = (ggml_cl_lazy_program *) p;
+    lp->user_released = true;
+    if (lp->n_unresolved == 0 && lp->real != nullptr) {
+        (clReleaseProgram)(lp->real);
+        lp->real = nullptr;
+    }
+    return CL_SUCCESS;
+}
+
+// A program that must compile is built when one of its kernels is first used. A program that may fail (fatal == false)
+// is built now, because the caller decides by the result which path the backend takes.
+static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal = true) {
+    if (fatal && ggml_cl_lazy_enabled()) {
+        std::lock_guard<std::recursive_mutex> lock(g_cl_lazy_mutex);
+        if (g_cl_n_lazy_programs < GGML_CL_MAX_LAZY_PROGRAMS) {
+            ggml_cl_lazy_program * lp = &g_cl_lazy_programs[g_cl_n_lazy_programs++];
+            lp->backend_ctx = backend_ctx;
+            lp->src         = program_buffer;
+            lp->opts        = compile_opts;
+            return (cl_program) lp;
+        }
+    }
+    return build_program_from_source_now(backend_ctx, program_buffer, compile_opts, fatal);
 }
 
 static cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, size_t bin_size = 0) {
@@ -19644,6 +19821,7 @@ static void ggml_cl_copy_to_contiguous(ggml_backend_t backend, const ggml_tensor
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, src);
 }
 
+        cl_int err = CL_SUCCESS;
 static void ggml_cl_nop(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     UNUSED(backend);
     UNUSED(src0);
