@@ -58,6 +58,9 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // drop the resident pages of a range that stays mapped (they are read again from the file when touched)
+    void drop_fragment(size_t first, size_t last);
+
     static const bool SUPPORTED;
 
 private:

@@ -140,6 +140,8 @@ struct llama_model_loader {
     std::vector<std::pair<size_t, size_t>> mmaps_used;
     // the mapped tensors of each file, to release what lies between them
     std::vector<std::vector<std::pair<size_t, size_t>>> mmaps_used_ranges;
+    // per file: ranges that were read through the mapping to copy a tensor to another buffer
+    std::vector<std::vector<std::pair<size_t, size_t>>> mmaps_copied_ranges;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {

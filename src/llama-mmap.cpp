@@ -766,6 +766,17 @@ struct llama_mmap::impl {
         }
     }
 
+    void drop_fragment(size_t first, size_t last) {
+        int page_size = sysconf(_SC_PAGESIZE);
+        align_range(&first, &last, page_size);
+        if (last > first) {
+            // the mapping is a read-only view of the file, so nothing is lost
+            if (madvise((uint8_t *) addr + first, last - first, MADV_DONTNEED)) {
+                LLAMA_LOG_DEBUG("madvise(MADV_DONTNEED) failed: %s\n", strerror(errno));
+            }
+        }
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
@@ -861,6 +872,11 @@ struct llama_mmap::impl {
         }
     }
 
+    void drop_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -890,6 +906,11 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
+    void drop_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -910,6 +931,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::drop_fragment(size_t first, size_t last) { pimpl->drop_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

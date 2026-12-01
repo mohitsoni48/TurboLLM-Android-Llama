@@ -1843,7 +1843,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
-    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
+    // Upstream gives up the mapping when a device does not support mmap (integrated GPUs), because the mapped file would stay
+    // resident next to the copy on the device. Here the loader releases every range it has copied (see load_all_data), so the
+    // file stays mapped where that is possible: the weights that remain on the CPU, such as the token embeddings, then cost
+    // only the pages that are used, instead of being read into anonymous memory.
+#if defined(__linux__)
+    const bool mapping_releases_copied_ranges = true;
+#else
+    const bool mapping_releases_copied_ranges = false;
+#endif
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && n_gpu_layers > 0 && !mapping_releases_copied_ranges) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);

@@ -1594,6 +1594,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         mmaps_used_ranges.resize(files.size());
+        mmaps_copied_ranges.resize(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
             const auto & file = files[idx];
 
@@ -1918,6 +1919,11 @@ bool llama_model_loader::load_all_data(
                 mmaps_used_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                mmaps_copied_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
+                // the copy is done: let go of the file pages it read (the range is unmapped at the end unless a mapped tensor shares it)
+                if (!lmlocks) {
+                    mappings.at(weight->idx)->drop_fragment(weight->offs, weight->offs + n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2061,6 +2067,19 @@ bool llama_model_loader::load_all_data(
                         mapping->unmap_fragment(pos, range.first);
                     }
                     pos = std::max(pos, range.second);
+                }
+                // a weight that is both mapped and copied (an embedding matrix that is also the repacked output matrix) was read
+                // in full for the copy: drop those pages, the mapped tensor reads back only what it uses
+                if (!lmlocks) {
+                    for (const auto & copied : mmaps_copied_ranges.at(idx)) {
+                        for (const auto & range : used) {
+                            const size_t first = std::max(copied.first,  range.first);
+                            const size_t last  = std::min(copied.second, range.second);
+                            if (first < last) {
+                                mapping->drop_fragment(first, last);
+                            }
+                        }
+                    }
                 }
             }
         }
