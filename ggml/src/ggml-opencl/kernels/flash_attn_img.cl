@@ -1,0 +1,643 @@
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+// Flash attention on the fp16 GEMM of mul_mm_f16_img.cl, for the cache layout of flash attention (rows of n_embd_gqa per
+// token). Per query tile: scores = K x Q by the GEMM, softmax into fp16 probabilities, P x V by the GEMM.
+// The K and V rows of the active length are first copied into the weight layout of that GEMM:
+// [row / (4*F16_OB)][input / 4][F16_OB][4 inputs][4 outputs] as half4 (rows are the outputs), one block per head.
+// The rows of the GEMM are (kv head, query token, query head of that kv head), in that order, Nt rows per kv head.
+
+#ifndef TB_SCORES
+#define TB_SCORES 2
+#endif
+#ifndef TB_PV
+#define TB_PV 4
+#endif
+#define F16_OB 4
+
+// largest magnitude kept in fp16 without scaling the row
+#define F16_ACT_MAX 4096.0f
+
+#define FA_DEC_CHUNK 128
+#define FA_DEC_D     256
+
+#ifndef FA_DECODE_ONLY
+__constant sampler_t smp_fa = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
+
+// Q rows of the tile to the activation image, a power-of-two scale per row as kernel_f16_act_to_image
+kernel void kernel_fa_q_to_image(
+        global const char * q,
+        ulong offset,
+        ulong nb1,
+        ulong nb2,
+        int K,
+        int gqa,
+        int Nt,
+        int N,
+        int q0,
+        write_only image2d_t img,
+        global float * tscale
+) {
+    const int r  = get_group_id(0);
+    const int rr = r % Nt;
+    if (rr >= N) {
+        return;
+    }
+    const int t = q0 + rr/gqa;
+    const int h = (r/Nt)*gqa + rr%gqa;
+    global const float * x = (global const float *)(q + offset + t*nb1 + h*nb2);
+    const int tid = get_local_id(0);
+    const int nth = get_local_size(0);
+
+    float amax = 0.0f;
+    for (int s = tid; s < K/4; s += nth) {
+        const float4 v = fabs(vload4(s, x));
+        amax = fmax(amax, fmax(fmax(v.s0, v.s1), fmax(v.s2, v.s3)));
+    }
+    amax = work_group_reduce_max(amax);
+
+    int e = 0;
+    if (amax > F16_ACT_MAX) {
+        e = (int)ceil(log2(amax / F16_ACT_MAX));
+    }
+    const float scale = ldexp(1.0f, -e);
+    for (int s = tid; s < K/4; s += nth) {
+        write_imageh(img, (int2)(r, s), convert_half4(vload4(s, x) * scale));
+    }
+    if (tid == 0) {
+        tscale[r] = ldexp(1.0f, e);
+    }
+}
+
+// 4 values of a K or V row starting at value 4*i4: the row is f16, or q8_0 blocks (the scale as half, then 32 int8)
+inline half4 fa_kv_load4(global const char * row, int i4, int q8) {
+    if (q8) {
+        global const char * blk = row + (i4/8)*34;
+        const float d = vload_half(0, (global const half *)blk);
+        return convert_half4(d*convert_float4(vload4(0, blk + 2 + 4*(i4%8))));
+    }
+    return vload4(i4, (global const half *)row);
+}
+
+// K rows [0, n_kv) of every kv head to the weight layout, rows up to n_rows16*16 are zero
+kernel void kernel_fa_k_to_weights(
+        global const char * k,
+        ulong offset,
+        ulong nb1,
+        ulong nb2,
+        global half4 * dst,
+        int n_kv,
+        int K4,
+        int n_rows16,
+        int q8
+) {
+    const int s = get_global_id(0);
+    const int G = get_global_id(1);
+    const int h = get_global_id(2);
+    if (s >= K4 || G >= n_rows16) {
+        return;
+    }
+    half4 v[16];
+    for (int r = 0; r < 16; r++) {
+        const int row = 16*G + r;
+        v[r] = row < n_kv ? fa_kv_load4(k + offset + row*nb1 + h*nb2, s, q8) : (half4)(0);
+    }
+    global half4 * out = dst + ((size_t)h*n_rows16*K4 + (size_t)G*K4 + s)*16;
+    for (int jq = 0; jq < 4; jq++) {
+        out[jq*4 + 0] = (half4)(v[4*jq + 0].s0, v[4*jq + 1].s0, v[4*jq + 2].s0, v[4*jq + 3].s0);
+        out[jq*4 + 1] = (half4)(v[4*jq + 0].s1, v[4*jq + 1].s1, v[4*jq + 2].s1, v[4*jq + 3].s1);
+        out[jq*4 + 2] = (half4)(v[4*jq + 0].s2, v[4*jq + 1].s2, v[4*jq + 2].s2, v[4*jq + 3].s2);
+        out[jq*4 + 3] = (half4)(v[4*jq + 0].s3, v[4*jq + 1].s3, v[4*jq + 2].s3, v[4*jq + 3].s3);
+    }
+}
+
+// V rows [0, n_kv) of every kv head, as the inputs of the P x V GEMM (the outputs are the dv columns), inputs up to
+// 4*K4 and outputs up to n_cols16*16 are zero
+kernel void kernel_fa_v_to_weights(
+        global const char * v,
+        ulong offset,
+        ulong nb1,
+        ulong nb2,
+        global half4 * dst,
+        int n_kv,
+        int dv,
+        int K4,
+        int n_cols16,
+        int q8
+) {
+    const int s = get_global_id(0);
+    const int G = get_global_id(1);
+    const int h = get_global_id(2);
+    if (s >= K4 || G >= n_cols16) {
+        return;
+    }
+    half4 val[4][4];
+    for (int i = 0; i < 4; i++) {
+        const int row = 4*s + i;
+        for (int jq = 0; jq < 4; jq++) {
+            const int col = 16*G + 4*jq;
+            val[i][jq] = (row < n_kv && col < dv) ? fa_kv_load4(v + offset + row*nb1 + h*nb2, col/4, q8) : (half4)(0);
+        }
+    }
+    global half4 * out = dst + ((size_t)h*n_cols16*K4 + (size_t)G*K4 + s)*16;
+    for (int jq = 0; jq < 4; jq++) {
+        for (int i = 0; i < 4; i++) {
+            out[jq*4 + i] = val[i][jq];
+        }
+    }
+}
+
+// The GEMM loops of kernel_mul_mm_f16_img for the row x output tile of one work-item over the groups of 4 inputs [s0, s1):
+// acc[i][j] = sum over inputs of w[o0*4 + 4*j + (0..3)] * activation row (x0 + i). The activations of the scores come from
+// an image (x = row, y = group of 4 inputs), those of P x V from a buffer of half4 ordered [group of 4 inputs][row].
+#define FA_GEMM_ACC(TB, wp, a, acc)                                                 \
+    for (int j = 0; j < F16_OB; j++) {                                              \
+        const half4 w0 = wp[4*j + 0];                                               \
+        const half4 w1 = wp[4*j + 1];                                               \
+        const half4 w2 = wp[4*j + 2];                                               \
+        const half4 w3 = wp[4*j + 3];                                               \
+        for (int i = 0; i < TB; i++) {                                              \
+            acc[i][j] += w0*a[i].s0;                                                \
+            acc[i][j] += w1*a[i].s1;                                                \
+            acc[i][j] += w2*a[i].s2;                                                \
+            acc[i][j] += w3*a[i].s3;                                                \
+        }                                                                           \
+    }                                                                               \
+    wp += 4*F16_OB;
+
+#define FA_ZERO(TB, acc)                                                            \
+    for (int i = 0; i < TB; i++) {                                                  \
+        for (int j = 0; j < F16_OB; j++) {                                          \
+            acc[i][j] = 0;                                                          \
+        }                                                                           \
+    }
+
+// Number of kv columns that can be visible to the queries [q0, q1): the last column of those rows whose mask is not -inf,
+// plus one; n_kv without a mask. One work-group per tile.
+kernel void kernel_fa_bounds(
+        global const char * mask,
+        ulong mask_off,
+        ulong mask_nb1,
+        int mask_type,
+        int n_q,
+        int tq,
+        int n_kv,
+        global int * bounds
+) {
+    const int tile = get_group_id(0);
+    const int q0 = tile*tq;
+    const int q1 = min(q0 + tq, n_q);
+    int last = 0;
+    if (mask_type == 0) {
+        last = n_kv;
+    } else {
+        for (int q = q0; q < q1; q++) {
+            global const char * row = mask + mask_off + q*mask_nb1;
+            for (int j = get_local_id(0); j < n_kv; j += get_local_size(0)) {
+                const float x = mask_type == 1 ? vload_half(j, (global const half *)row) : ((global const float *)row)[j];
+                if (x != -INFINITY) {
+                    last = max(last, j + 1);
+                }
+            }
+        }
+    }
+    last = work_group_reduce_max(last);
+    if (get_local_id(0) == 0) {
+        bounds[tile] = last;
+    }
+}
+
+// scores = scale * (K x Q) + mask, in fp32, and the max of every run of 16 columns (pmax[row][column / 16]); columns from
+// n_kv on are -inf. Column runs from the bound of the tile on are not computed. Global id 1 is the kv head.
+kernel void kernel_fa_scores(
+        read_only image2d_t img,
+        global const half4 * w,
+        global const float * tscale,
+        global float * dst,
+        global float * pmax,
+        global const char * mask,
+        ulong mask_off,
+        ulong mask_nb1,
+        int mask_type,
+        float scale,
+        int ldd,
+        int K4,
+        int M4,
+        int N,
+        int Nt,
+        int gqa,
+        int q0,
+        int n_kv,
+        ulong w_stride,
+        global const int * bound,
+        int tile
+) {
+    const int t0 = get_global_id(0)*TB_SCORES;
+    const int o0 = get_global_id(2)*F16_OB;
+    const int bnd = bound[tile];
+    if (o0 >= M4 || t0 >= N || 4*o0 >= bnd) {
+        return;
+    }
+    const int head = get_global_id(1);
+
+    half4 acc[TB_SCORES][F16_OB];
+    global const half4 * wp = w + head*w_stride + (size_t)o0*K4*4;
+    FA_ZERO(TB_SCORES, acc)
+    for (int s = 0; s < K4; s++) {
+        half4 a[TB_SCORES];
+        for (int i = 0; i < TB_SCORES; i++) {
+            a[i] = read_imageh(img, smp_fa, (int2)(head*Nt + t0 + i, s));
+        }
+        FA_GEMM_ACC(TB_SCORES, wp, a, acc)
+    }
+
+    // the 16 columns of the work-item are one aligned run of 64 bytes in the scores and 32 in the mask
+    for (int i = 0; i < TB_SCORES; i++) {
+        const int t = t0 + i;
+        if (t < N) {
+            const float sc = tscale[head*Nt + t]*scale;
+            const int row = head*Nt + t;
+            global const char * mrow = mask + mask_off + (q0 + t/gqa)*mask_nb1;
+            float16 x = (float16)(convert_float4(acc[i][0]), convert_float4(acc[i][1]), convert_float4(acc[i][2]), convert_float4(acc[i][3]))*sc;
+            if (4*o0 + 16 <= n_kv) {
+                if (mask_type == 1) {
+                    x += vload_half16(o0/4, (global const half *)mrow);
+                } else if (mask_type == 2) {
+                    x += vload16(o0/4, (global const float *)mrow);
+                }
+            } else {
+                float xs[16] = { x.s0, x.s1, x.s2, x.s3, x.s4, x.s5, x.s6, x.s7, x.s8, x.s9, x.sa, x.sb, x.sc, x.sd, x.se, x.sf };
+                for (int c = 0; c < 16; c++) {
+                    if (4*o0 + c >= n_kv) {
+                        xs[c] = -INFINITY;
+                    } else if (mask_type == 1) {
+                        xs[c] += vload_half(4*o0 + c, (global const half *)mrow);
+                    } else if (mask_type == 2) {
+                        xs[c] += ((global const float *)mrow)[4*o0 + c];
+                    }
+                }
+                x = (float16)(xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]);
+            }
+            vstore16(x, o0/4, dst + (size_t)row*ldd);
+            const float8 m8 = fmax(x.lo, x.hi);
+            const float4 m4 = fmax(m8.lo, m8.hi);
+            pmax[(size_t)row*(M4/4) + o0/4] = fmax(fmax(m4.s0, m4.s1), fmax(m4.s2, m4.s3));
+        }
+    }
+}
+
+// kernel_mul_mm_f16_img over the kv heads and over ranges of s_chunk groups of 4 inputs (global id 1 is kv head * n_split +
+// split), for P x V: dst[(split*n_head_kv + head)*Nt + t][o] is the sum over the range of the head's weights times the
+// probabilities of row head*Nt + t, summed in half within the range. Inputs from the bound of the tile on are not read.
+kernel void kernel_fa_pv(
+        global const half4 * p,
+        global const half4 * w,
+        global float * dst,
+        int ldd,
+        int K4,
+        int M4,
+        int N,
+        int Nt,
+        int stride,
+        int n_head_kv,
+        int n_split,
+        int s_chunk,
+        ulong w_stride,
+        global const int * bound,
+        int tile
+) {
+    const int t0 = get_global_id(0)*TB_PV;
+    const int o0 = get_global_id(2)*F16_OB;
+    if (o0 >= M4 || t0 >= N) {
+        return;
+    }
+    const int head  = get_global_id(1)/n_split;
+    const int split = get_global_id(1)%n_split;
+    const int s0 = split*s_chunk;
+    const int s1 = min(min(s0 + s_chunk, K4), (bound[tile] + 3)/4);
+
+    half4 acc[TB_PV][F16_OB];
+    global const half4 * wp = w + head*w_stride + ((size_t)o0*K4 + s0*F16_OB)*4;
+    global const half4 * pp = p + (size_t)s0*stride + head*Nt + t0;
+    FA_ZERO(TB_PV, acc)
+    for (int s = s0; s < s1; s++) {
+        half4 a[TB_PV];
+        for (int i = 0; i < TB_PV; i++) {
+            a[i] = pp[i];
+        }
+        pp += stride;
+        FA_GEMM_ACC(TB_PV, wp, a, acc)
+    }
+
+    for (int i = 0; i < TB_PV; i++) {
+        const int t = t0 + i;
+        if (t < N) {
+            global float * d = dst + ((size_t)(split*n_head_kv + head)*Nt + t)*ldd;
+            for (int j = 0; j < F16_OB; j++) {
+                vstore4(convert_float4(acc[i][j]), o0 + j, d);
+            }
+        }
+    }
+}
+
+// exp(score - max) into the probability buffer p[group of 4 columns][row] (unnormalized, at most 1) and the row sums. A
+// work-group takes 16 rows, 16 work-items per row, the 16 work-items of a subgroup take 16 consecutive rows so that the
+// writes are contiguous.
+kernel void kernel_fa_softmax(
+        global const float * sc,
+        global const float * pmax,
+        int ldd,
+        int nz,
+        int Nt,
+        int N,
+        int n_rows,
+        int stride,
+        global half4 * p,
+        global float * sums,
+        global const int * bound,
+        int tile
+) {
+    local float part[256];
+    const int lid  = get_local_id(0);
+    const int row  = lid & 15;
+    const int slot = lid >> 4;
+    const int r    = get_group_id(0)*16 + row;
+    const bool valid = r < n_rows && r % Nt < N;
+    const int bnd = bound[tile];
+    const int n4 = (bnd + 3)/4;
+
+    float mx = -INFINITY;
+    if (valid) {
+        for (int z = slot; z < (bnd + 15)/16; z += 16) {
+            mx = fmax(mx, pmax[(size_t)r*nz + z]);
+        }
+    }
+    part[lid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    mx = -INFINITY;
+    for (int i = 0; i < 16; i++) {
+        mx = fmax(mx, part[row + 16*i]);
+    }
+    if (mx == -INFINITY) {
+        mx = 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float sum = 0.0f;
+    if (valid) {
+        global const float * srow = sc + (size_t)r*ldd;
+        for (int s = slot; s < n4; s += 16) {
+            const float4 e = exp(vload4(s, srow) - mx);
+            sum += e.s0 + e.s1 + e.s2 + e.s3;
+            p[(size_t)s*stride + r] = convert_half4(e);
+        }
+    }
+    part[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (valid && slot == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            total += part[row + 16*i];
+        }
+        sums[r] = total;
+    }
+}
+
+// the partial results of the P x V GEMM added up, divided by the row sums, in the layout of the op
+kernel void kernel_fa_finish(
+        global const float * part,
+        global const float * sums,
+        global char * dst,
+        ulong offset,
+        ulong nb1,
+        ulong nb2,
+        int dv,
+        int dv_pad,
+        int gqa,
+        int Nt,
+        int N,
+        int q0,
+        int n_head_kv,
+        int n_split
+) {
+    const int d4 = get_global_id(0);
+    const int r  = get_global_id(1);
+    const int rr = r % Nt;
+    if (4*d4 >= dv || rr >= N) {
+        return;
+    }
+    float4 acc = 0.0f;
+    for (int sp = 0; sp < n_split; sp++) {
+        acc += vload4(d4, part + ((size_t)sp*n_head_kv*Nt + r)*dv_pad);
+    }
+    const float sum = sums[r];
+    acc *= sum > 0.0f ? 1.0f/sum : 0.0f;
+    const int t = q0 + rr/gqa;
+    const int h = (r/Nt)*gqa + rr%gqa;
+    vstore4(acc, d4, (global float *)(dst + offset + t*nb2 + h*nb1));
+}
+
+#endif
+
+// Single token. One work-group per (kv head, group of FA_HPW query heads of it, chunk of FA_DEC_CHUNK keys): for every head
+// the max, the sum of exp(score - max) and the exp-weighted sum of the V rows of the chunk go to part[head][chunk] as (max,
+// sum, DV values); kernel_fa_decode_merge joins the chunks. Needs FA_DEC_CHUNK work-items, D % 8 == 0, D and DV <= 256, DV
+// even. ng = FA_DEC_CHUNK/(DV/2) groups of work-items sum different keys of the chunk for the same pair of V columns.
+// Group ids: 0 kv head, 1 group of heads, 2 chunk.
+#ifdef FA_HPW
+kernel void kernel_fa_decode_split(
+        global const char * q,
+        ulong q_off,
+        ulong q_nb2,
+        global const char * k,
+        ulong k_off,
+        ulong k_nb1,
+        ulong k_nb2,
+        global const char * v,
+        ulong v_off,
+        ulong v_nb1,
+        ulong v_nb2,
+        global const char * mask,
+        ulong mask_off,
+        int mask_type,
+        global float * part,
+        int D,
+        int DV,
+        int n_kv,
+        int gqa,
+        int ng,
+        float scale,
+        int k_q8,
+        int v_q8
+) {
+    local float q_loc[FA_HPW*FA_DEC_D];
+    local float p_loc[FA_HPW*FA_DEC_CHUNK];
+    local float2 acc_loc[FA_HPW*FA_DEC_CHUNK];
+
+    const int hk  = get_group_id(0);
+    const int h0  = hk*gqa + get_group_id(1)*FA_HPW;
+    const int c   = get_group_id(2);
+    const int tid = get_local_id(0);
+
+    for (int i = tid; i < FA_HPW*D; i += FA_DEC_CHUNK) {
+        const int g = i >= 3*D ? 3 : i >= 2*D ? 2 : i >= D ? 1 : 0;
+        q_loc[i] = ((global const float *)(q + q_off + (h0 + g)*q_nb2))[i - g*D];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int key = c*FA_DEC_CHUNK + tid;
+    float sc[FA_HPW];
+    for (int g = 0; g < FA_HPW; g++) {
+        sc[g] = -INFINITY;
+    }
+    if (key < n_kv) {
+        global const char * kr = k + k_off + key*k_nb1 + hk*k_nb2;
+        float acc[FA_HPW];
+        for (int g = 0; g < FA_HPW; g++) {
+            acc[g] = 0.0f;
+        }
+        for (int i = 0; i < D; i += 8) {
+            float8 kv;
+            if (k_q8) {
+                // q8_0 blocks: the scale as half, then 32 int8
+                global const char * blk = kr + (i/32)*34;
+                kv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + i%32));
+            } else {
+                kv = convert_float8(vload8(0, (global const half *)kr + i));
+            }
+            for (int g = 0; g < FA_HPW; g++) {
+                acc[g] += dot(kv.lo, vload4(0, q_loc + g*D + i)) + dot(kv.hi, vload4(0, q_loc + g*D + i + 4));
+            }
+        }
+        float bias = 0.0f;
+        if (mask_type == 1) {
+            bias = vload_half(key, (global const half *)(mask + mask_off));
+        } else if (mask_type == 2) {
+            bias = ((global const float *)(mask + mask_off))[key];
+        }
+        for (int g = 0; g < FA_HPW; g++) {
+            sc[g] = acc[g]*scale + bias;
+        }
+    }
+
+    // max and sum over the chunk, by trees in local memory (work_group_reduce_* are slower here)
+    const int n_split = get_num_groups(2);
+    for (int g = 0; g < FA_HPW; g++) {
+        p_loc[g*FA_DEC_CHUNK + tid] = sc[g];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int st = FA_DEC_CHUNK/2; st > 0; st >>= 1) {
+        if (tid < st) {
+            for (int g = 0; g < FA_HPW; g++) {
+                p_loc[g*FA_DEC_CHUNK + tid] = fmax(p_loc[g*FA_DEC_CHUNK + tid], p_loc[g*FA_DEC_CHUNK + tid + st]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float m[FA_HPW];
+    for (int g = 0; g < FA_HPW; g++) {
+        m[g] = p_loc[g*FA_DEC_CHUNK];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float pe[FA_HPW];
+    for (int g = 0; g < FA_HPW; g++) {
+        pe[g] = m[g] == -INFINITY ? 0.0f : exp(sc[g] - m[g]);
+        p_loc[g*FA_DEC_CHUNK + tid] = pe[g];
+        acc_loc[g*FA_DEC_CHUNK + tid] = (float2)(pe[g], 0.0f);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int st = FA_DEC_CHUNK/2; st > 0; st >>= 1) {
+        if (tid < st) {
+            for (int g = 0; g < FA_HPW; g++) {
+                acc_loc[g*FA_DEC_CHUNK + tid].x += acc_loc[g*FA_DEC_CHUNK + tid + st].x;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) {
+        for (int g = 0; g < FA_HPW; g++) {
+            global float * o = part + ((size_t)(h0 + g)*n_split + c)*(DV + 2);
+            o[0] = m[g];
+            o[1] = acc_loc[g*FA_DEC_CHUNK].x;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int np = DV/2;
+    int gk = 0;
+    for (int i = 1; i < ng; i++) {
+        gk += tid >= i*np;
+    }
+    if (tid >= ng*np) {
+        gk = ng;
+    }
+    const int u = tid - gk*np;
+    const int n = min(FA_DEC_CHUNK, n_kv - c*FA_DEC_CHUNK);
+    float2 acc[FA_HPW];
+    for (int g = 0; g < FA_HPW; g++) {
+        acc[g] = 0.0f;
+    }
+    if (gk < ng) {
+        for (int j = gk; j < n; j += ng) {
+            global const char * vr = v + v_off + (c*FA_DEC_CHUNK + j)*v_nb1 + hk*v_nb2;
+            float2 vv;
+            if (v_q8) {
+                global const char * blk = vr + (u/16)*34;
+                vv = vload_half(0, (global const half *)blk)*convert_float2(vload2(0, blk + 2 + 2*(u%16)));
+            } else {
+                vv = vload_half2(u, (global const half *)vr);
+            }
+            for (int g = 0; g < FA_HPW; g++) {
+                acc[g] += p_loc[g*FA_DEC_CHUNK + j]*vv;
+            }
+        }
+        if (gk > 0) {
+            for (int g = 0; g < FA_HPW; g++) {
+                acc_loc[g*FA_DEC_CHUNK + tid] = acc[g];
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (gk == 0) {
+        for (int g = 0; g < FA_HPW; g++) {
+            for (int i = 1; i < ng; i++) {
+                acc[g] += acc_loc[g*FA_DEC_CHUNK + u + i*np];
+            }
+            vstore2(acc[g], u, part + ((size_t)(h0 + g)*n_split + c)*(DV + 2) + 2);
+        }
+    }
+}
+#endif
+
+kernel void kernel_fa_decode_merge(
+        global const float * part,
+        global char * dst,
+        ulong offset,
+        ulong nb1,
+        int DV,
+        int n_split
+) {
+    const int h   = get_group_id(0);
+    const int tid = get_local_id(0);
+    const int nth = get_local_size(0);
+    const int ps  = DV + 2;
+    global const float * p = part + (size_t)h*n_split*ps;
+
+    float mt = -INFINITY;
+    for (int c = 0; c < n_split; c++) {
+        mt = fmax(mt, p[c*ps]);
+    }
+    float lt = 0.0f;
+    for (int c = 0; c < n_split; c++) {
+        lt += p[c*ps] == -INFINITY ? 0.0f : exp(p[c*ps] - mt)*p[c*ps + 1];
+    }
+    global float * out = (global float *)(dst + offset + h*nb1);
+    for (int d = tid; d < DV; d += nth) {
+        float a = 0.0f;
+        for (int c = 0; c < n_split; c++) {
+            if (p[c*ps] != -INFINITY) {
+                a += exp(p[c*ps] - mt)*p[c*ps + 2 + d];
+            }
+        }
+        out[d] = lt > 0.0f ? a/lt : 0.0f;
+    }
+}

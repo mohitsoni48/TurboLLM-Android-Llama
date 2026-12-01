@@ -383,6 +383,7 @@ set(GGML_OPENCL_KERNELS
     set_rows_vt
     rms_norm_rows
     qk_norm_rope
+    flash_attn_img
     sigmoid
     silu
     softmax_4_f32
