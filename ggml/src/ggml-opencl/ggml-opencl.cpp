@@ -17100,23 +17100,6 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
-        if (backend_ctx->kernel_mma_q4_K_scales != nullptr) {
-            cl_ulong n_blk = ggml_nelements(tensor)/ggml_blck_size(tensor->type);
-            CL_CHECK((extra->dm_mma = clCreateBuffer(context, CL_MEM_READ_WRITE, n_blk*8*2*sizeof(cl_half), NULL, &err), err));
-
-            cl_kernel kernel_scales = backend_ctx->kernel_mma_q4_K_scales;
-            CL_CHECK(clSetKernelArg(kernel_scales, 0, sizeof(cl_mem),   &extra->s));
-            CL_CHECK(clSetKernelArg(kernel_scales, 1, sizeof(cl_mem),   &extra->d));
-            CL_CHECK(clSetKernelArg(kernel_scales, 2, sizeof(cl_mem),   &extra->dm));
-            CL_CHECK(clSetKernelArg(kernel_scales, 3, sizeof(cl_mem),   &extra->dm_mma));
-            CL_CHECK(clSetKernelArg(kernel_scales, 4, sizeof(cl_ulong), &n_blk));
-
-            size_t global_work_size_scales[] = {(size_t)CEIL_DIV(n_blk, 64)*64, 1, 1};
-            size_t local_work_size_scales[]  = {64, 1, 1};
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel_scales, 3, NULL, global_work_size_scales, local_work_size_scales, 0, NULL, NULL));
-            CL_CHECK(clFinish(queue));
-        }
-
         tensor->extra  = extra;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         if (use_adreno_kernels(backend_ctx, tensor) && !use_flat_gemv_for_large_m_q4_K(backend_ctx, tensor)) {
@@ -17550,19 +17533,6 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
-
-        if (backend_ctx->kernel_mma_q6_K_scales != nullptr) {
-            CL_CHECK((extra->d_mma = clCreateBuffer(context, CL_MEM_READ_WRITE, n_blk*8*2*sizeof(cl_half), NULL, &err), err));
-
-            cl_kernel kernel_scales = backend_ctx->kernel_mma_q6_K_scales;
-            CL_CHECK(clSetKernelArg(kernel_scales, 0, sizeof(cl_mem),   &extra->s));
-            CL_CHECK(clSetKernelArg(kernel_scales, 1, sizeof(cl_mem),   &extra->d));
-            CL_CHECK(clSetKernelArg(kernel_scales, 2, sizeof(cl_mem),   &extra->d_mma));
-            CL_CHECK(clSetKernelArg(kernel_scales, 3, sizeof(cl_ulong), &n_blk));
-
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel_scales, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
-            CL_CHECK(clFinish(queue));
-        }
 
         extra->size_ql = size_ql;
         extra->size_qh = size_qh;
@@ -35398,6 +35368,44 @@ static bool ggml_cl_mcr_wide_enough(int ne00, int ne01) {
 // Quantize the activations to q8_1, then run an int8 GEMM with arm_matrix_multiply on q4_0, q4_1, q8_0, q4_K or q6_K weights.
 // Prefill weight GEMM in fp16 (Mali): the activations go to an fp16 image with a power-of-two scale per token,
 // the weights are expanded to fp16 into a reused buffer, then kernel_mul_mm_f16_img runs over them.
+// The half-precision scale tables of the k-quants are read by the prompt matmuls only, so a weight gets its table when one of them first takes it.
+static cl_mem ggml_cl_mma_scales_q4_K(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
+    ggml_tensor_extra_cl_q4_K * extra = (ggml_tensor_extra_cl_q4_K *)t->extra;
+    cl_kernel kernel = backend_ctx->kernel_mma_q4_K_scales;
+    if (extra->dm_mma == nullptr && kernel != nullptr) {
+        cl_int err;
+        cl_ulong n_blk = ggml_nelements(t)/ggml_blck_size(t->type);
+        CL_CHECK((extra->dm_mma = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, n_blk*8*2*sizeof(cl_half), NULL, &err), err));
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra->s));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra->d));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra->dm));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extra->dm_mma));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &n_blk));
+        size_t global[] = { (size_t)CEIL_DIV(n_blk, 64)*64, 1, 1 };
+        size_t local[]  = { 64, 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global, local, t);
+    }
+    return extra->dm_mma;
+}
+
+static cl_mem ggml_cl_mma_scales_q6_K(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
+    ggml_tensor_extra_cl_q6_K * extra = (ggml_tensor_extra_cl_q6_K *)t->extra;
+    cl_kernel kernel = backend_ctx->kernel_mma_q6_K_scales;
+    if (extra->d_mma == nullptr && kernel != nullptr) {
+        cl_int err;
+        cl_ulong n_blk = ggml_nelements(t)/ggml_blck_size(t->type);
+        CL_CHECK((extra->d_mma = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, n_blk*8*2*sizeof(cl_half), NULL, &err), err));
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra->s));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra->d));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra->d_mma));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &n_blk));
+        size_t global[] = { (size_t)CEIL_DIV(n_blk, 64)*64, 1, 1 };
+        size_t local[]  = { 64, 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global, local, t);
+    }
+    return extra->d_mma;
+}
+
 static cl_kernel ggml_cl_f16_dequant_args(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, cl_mem args[5]) {
     for (int i = 0; i < 5; i++) {
         args[i] = nullptr;
@@ -35425,10 +35433,17 @@ static cl_kernel ggml_cl_f16_dequant_args(ggml_backend_opencl_context * backend_
         case GGML_TYPE_Q4_K: {
             ggml_tensor_extra_cl_q4_K * extra0 = (ggml_tensor_extra_cl_q4_K *)src0->extra;
             args[0] = extra0->q;
+            args[4] = ggml_cl_mma_scales_q4_K(backend_ctx, src0);
+            return args[4] ? backend_ctx->kernel_f16_dequant_q4_K : nullptr;
+        }
         case GGML_TYPE_Q6_K: {
             ggml_tensor_extra_cl_q6_K * extra0 = (ggml_tensor_extra_cl_q6_K *)src0->extra;
             args[0] = extra0->ql;
             args[1] = extra0->qh;
+            args[4] = ggml_cl_mma_scales_q6_K(backend_ctx, src0);
+            return args[4] ? backend_ctx->kernel_f16_dequant_q6_K : nullptr;
+        }
+        default:
             return nullptr;
     }
 }
@@ -35694,19 +35709,17 @@ static bool ggml_cl_mul_mat_q8_1_mma(ggml_backend_t backend, const ggml_tensor *
         }
         case GGML_TYPE_Q4_K: {
             ggml_tensor_extra_cl_q4_K * extra0 = (ggml_tensor_extra_cl_q4_K *)src0->extra;
-            gemm = extra0->dm_mma ? backend_ctx->kernel_mul_mm_q4_K_q8_1_mma : nullptr;
+            gemm = backend_ctx->kernel_mma_q4_K_scales ? backend_ctx->kernel_mul_mm_q4_K_q8_1_mma : nullptr;
             q = extra0->q;
-            s = extra0->dm_mma;
             d = extra0->d;
             m = extra0->dm;
             break;
         }
         case GGML_TYPE_Q6_K: {
             ggml_tensor_extra_cl_q6_K * extra0 = (ggml_tensor_extra_cl_q6_K *)src0->extra;
-            gemm = extra0->d_mma ? backend_ctx->kernel_mul_mm_q6_K_q8_1_mma : nullptr;
+            gemm = backend_ctx->kernel_mma_q6_K_scales ? backend_ctx->kernel_mul_mm_q6_K_q8_1_mma : nullptr;
             q  = extra0->ql;
             qh = extra0->qh;
-            s  = extra0->d_mma;
             d  = m = extra0->d;
             break;
         }
@@ -35723,6 +35736,11 @@ static bool ggml_cl_mul_mat_q8_1_mma(ggml_backend_t backend, const ggml_tensor *
     if (!gemm || ggml_prec_get_src(dst, 1) == GGML_PREC_F16 || src0->ne[2]*src0->ne[3] != 1 || src1->ne[2]*src1->ne[3] != 1 ||
         !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || offset1 % backend_ctx->alignment != 0) {
         return false;
+    }
+    if (src0->type == GGML_TYPE_Q4_K) {
+        s = ggml_cl_mma_scales_q4_K(backend_ctx, src0);
+    } else if (src0->type == GGML_TYPE_Q6_K) {
+        s = ggml_cl_mma_scales_q6_K(backend_ctx, src0);
     }
 
     cl_int err;
