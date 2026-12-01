@@ -642,6 +642,22 @@ void ggml_threadpool_chunk_nb_done(struct ggml_threadpool * tp, int nth) {
     }
 }
 
+static bool ggml_cpu_env_is_set(const char * name) {
+    const char * env = getenv(name);
+    return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+enum ggml_cpu_math ggml_cpu_math_mode(void) {
+    static atomic_int state = -1; // not read yet
+    int s = atomic_load_explicit(&state, memory_order_relaxed);
+    if (s < 0) {
+        s = ggml_cpu_env_is_set("GGML_CPU_EXACT") ? GGML_CPU_MATH_EXACT :
+            ggml_cpu_env_is_set("GGML_CPU_FAST")  ? GGML_CPU_MATH_FAST  : GGML_CPU_MATH_DEFAULT;
+        atomic_store_explicit(&state, s, memory_order_relaxed);
+    }
+    return (enum ggml_cpu_math) s;
+}
+
 #if defined(__gnu_linux__)
 static cpu_set_t ggml_get_numa_affinity(void) {
     cpu_set_t cpuset;
@@ -3175,6 +3191,14 @@ struct ggml_cplan ggml_graph_plan(
                         size_t chunk_kv = (nek1 + n_chunks - 1)/n_chunks;
                         size_t batched  = sizeof(float)*n_tasks*(MAX((size_t) (2*neq2 + 1)*chunk_kv, (size_t) (2*(2+DV) + 5*nek1)) + CACHE_LINE_SIZE_F32);
                         decode += batched;
+
+                        // Kernel of the Q8_0 cache and of GGML_CPU_FAST: four chunks per thread, per thread the ALiBi slopes,
+                        // the unmasked keys, the KQ values of one chunk and Q as Q8_0 for a Q8_0 K
+                        size_t fast_chunks = 4*n_tasks;
+                        size_t fast_kv     = (nek1 + fast_chunks - 1)/fast_chunks;
+                        size_t q_q8_0      = node->src[1]->type == GGML_TYPE_Q8_0 ? (neq2*ggml_row_size(GGML_TYPE_Q8_0, DK) + sizeof(float) - 1)/sizeof(float) : 0;
+                        size_t decode_fast = sizeof(float)*(neq2*fast_chunks*(2+DV) + n_tasks*(DK + 2*DV + neq2 + (neq2 + 1)*fast_kv + q_q8_0 + 2*CACHE_LINE_SIZE_F32));
+                        decode = MAX(decode, decode_fast);
 
                         cur += MAX(prefill, decode);
                     } break;
