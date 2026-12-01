@@ -20,7 +20,15 @@ inline float wg_sum_ordered(float x, local float * part) {
     return s;
 }
 
-kernel void kernel_soft_max_4_wg(
+// With SOFT_MAX_OUT_F16 the row is stored as f16 at the start of the f32 row of dst, for kernel_mul_mm_f16_f16_mma:
+// the values are rounded the way kernel_mul_mm_f16_f32_mma rounds the f32 values it reads.
+#ifdef SOFT_MAX_OUT_F16
+#define SOFT_MAX_4_WG kernel_soft_max_4_wg_f16
+#else
+#define SOFT_MAX_4_WG kernel_soft_max_4_wg
+#endif
+
+kernel void SOFT_MAX_4_WG(
         global char * src0,
         ulong offset0,
         global char * src1,
@@ -117,7 +125,11 @@ kernel void kernel_soft_max_4_wg(
     for (int k = 0; k < SOFT_MAX_WG_N4; k++) {
         const int i00 = tid + k*nth;
         if (i00 < n4) {
+#ifdef SOFT_MAX_OUT_F16
+            vstore4(convert_half4(clamp(v[k]*inv_sum, -65504.0f, 65504.0f)), i00, (global half *)pdst4);
+#else
             pdst4[i00] = v[k]*inv_sum;
+#endif
         }
     }
 }

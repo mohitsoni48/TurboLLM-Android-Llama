@@ -380,6 +380,9 @@ set(GGML_OPENCL_KERNELS
     rope
     scale
     set_rows
+    set_rows_vt
+    rms_norm_rows
+    qk_norm_rope
     sigmoid
     silu
     softmax_4_f32

@@ -11,10 +11,22 @@
 #define RT 4
 #define CT 2
 
-kernel void kernel_mul_mm_f16_f32_mma(
+// With MMA_SRC1_F16 src1 already holds f16 values (kernel_soft_max_4_wg_f16), with strides in f16 elements.
+#ifdef MMA_SRC1_F16
+#define MMA_KERNEL     kernel_mul_mm_f16_f16_mma
+#define MMA_SRC1_T     half
+#define MMA_LOAD_B(p)  vload4(0, p)
+#else
+#define MMA_KERNEL     kernel_mul_mm_f16_f32_mma
+#define MMA_SRC1_T     float
+// src1 keeps f16 precision, values beyond the f16 range are clamped to +-65504
+#define MMA_LOAD_B(p)  convert_half4(clamp(vload4(0, p), -65504.0f, 65504.0f))
+#endif
+
+kernel void MMA_KERNEL(
     global half  * src0,
     ulong offset0,
-    global float * src1,
+    global MMA_SRC1_T * src1,
     ulong offset1,
     global float * dst,
     ulong offsetd,
@@ -44,7 +56,7 @@ kernel void kernel_mul_mm_f16_f32_mma(
     const int i02 = i12 / r2;
 
     src0 = (global half  *)((global char *)src0 + offset0) + (i03 * ne02 + i02) * batch_stride_a;
-    src1 = (global float *)((global char *)src1 + offset1) + batch_idx * batch_stride_b;
+    src1 = (global MMA_SRC1_T *)((global char *)src1 + offset1) + batch_idx * batch_stride_b;
     dst  = (global float *)((global char *)dst  + offsetd) + batch_idx * batch_stride_d;
 
     const int l  = get_sub_group_local_id();
@@ -84,9 +96,8 @@ kernel void kernel_mul_mm_f16_f32_mma(
             vstore8(vload8(0, src0 + ra[i] + k0), 0, a[i]);
         }
         for (int j = 0; j < CT; j++) {
-            // src1 keeps f16 precision, values beyond the f16 range are clamped to +-65504
-            vstore4(convert_half4(clamp(vload4(0, src1 + cb[j][0] + k0), -65504.0f, 65504.0f)), 0, b0[j]);
-            vstore4(convert_half4(clamp(vload4(0, src1 + cb[j][1] + k0), -65504.0f, 65504.0f)), 0, b1[j]);
+            vstore4(MMA_LOAD_B(src1 + cb[j][0] + k0), 0, b0[j]);
+            vstore4(MMA_LOAD_B(src1 + cb[j][1] + k0), 0, b1[j]);
         }
 
         #pragma unroll
