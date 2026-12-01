@@ -582,7 +582,7 @@ llama_context::llama_context(
             if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty() && !devices_unused) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 const auto & dev = model.devices[0];
-                auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
+                auto * host_buft = model.dev_host_buffer_type(dev.dev);
                 if (host_buft) {
                     buft = host_buft;
                 }
@@ -2743,7 +2743,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         auto * buft = ggml_backend_cpu_buffer_type();
         // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
         auto * output_dev = model.dev_output();
-        auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+        auto * output_dev_host_buft = output_dev ? model.dev_host_buffer_type(output_dev) : nullptr;
         if (output_dev_host_buft) {
             buft = output_dev_host_buft;
         }

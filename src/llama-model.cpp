@@ -1330,7 +1330,7 @@ llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op
 }
 
 // CPU: ACCEL -> GPU host -> CPU extra -> CPU
-static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host) {
+static buft_list_t make_cpu_buft_list(const llama_model & model, const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host) {
     buft_list_t buft_list;
 
     // add ACCEL buffer types
@@ -1353,7 +1353,7 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     // function of the device to determine if it would benefit from being stored in a host buffer
     if (!no_host) {
         for (const auto & dev : devices) {
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
+            ggml_backend_buffer_type_t buft = model.dev_host_buffer_type(dev.dev);
             if (buft) {
                 buft_list.emplace_back(dev.dev, buft);
                 break;
@@ -1883,7 +1883,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(*this, devices, params.use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -1894,6 +1894,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (cpu_dev == nullptr) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+    }
+
+    // with no layer on the GPU, a GPU that reads the CPU's repacked weights only in its own host memory gets them allocated there,
+    // so that offloaded prompt matmuls use the one copy the CPU uses
+    ggml_backend_buffer_type_t repack_host_buft = nullptr;
+    {
+        ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+        auto set_repack_host_buft = (void (*)(ggml_backend_buffer_type_t)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_set_host_buffer_type");
+        auto get_repack_buft      = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_type");
+        if (n_gpu_layers == 0 && !devices.empty() && params.use_extra_bufts && !params.no_host && get_repack_buft) {
+            ggml_backend_dev_t gpu = devices[0].dev;
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu);
+            auto host_alloc = reg ? (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_host_alloc") : nullptr;
+            auto borrows    = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
+            ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(gpu);
+            if (host_alloc && borrows && host_buft && host_alloc(gpu) && borrows(gpu, get_repack_buft())) {
+                repack_host_buft = host_buft;
+                LLAMA_LOG_INFO("%s: repacked weights in %s memory, read in place by offloaded matmuls\n", __func__, ggml_backend_buft_name(host_buft));
+            }
+        }
+        if (set_repack_host_buft) {
+            set_repack_host_buft(repack_host_buft);
+        }
     }
 
     // calculate the split points
@@ -2007,7 +2030,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // device host memory is committed when it is allocated: reading the whole file in first would hold both at once
+    ml.init_mappings(repack_host_buft == nullptr, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2603,6 +2627,18 @@ const float * llama_model::tensor_split() const {
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+}
+
+ggml_backend_buffer_type_t llama_model::dev_host_buffer_type(ggml_backend_dev_t dev) const {
+    // a device that reads borrowed buffers only in its own host memory offers it for the hybrid with no layer on the GPU
+    if (n_gpu_layers() > 0) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto host_alloc = reg ? (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_host_alloc") : nullptr;
+        if (host_alloc && host_alloc(dev)) {
+            return nullptr;
+        }
+    }
+    return ggml_backend_dev_host_buffer_type(dev);
 }
 
 llama_split_mode llama_model::split_mode() const {
