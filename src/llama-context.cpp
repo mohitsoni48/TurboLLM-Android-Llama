@@ -473,9 +473,17 @@ llama_context::llama_context(
         }
     }
 
+    // A device that holds no layer can only take work through op_offload. Without it the context has no use for the
+    // device, and initialising its backend costs memory and time (the OpenCL backend loads all of its kernels).
+    bool devices_unused = model.n_gpu_layers() == 0 && !cparams.op_offload && !model.has_tensor_overrides() && cparams.ctx_other == nullptr;
+
     if (!hparams.vocab_only) {
         // GPU backends
         for (const auto & dev : model.devices) {
+            if (devices_unused) {
+                LLAMA_LOG_INFO("%s: not initialising %s: no layer is assigned to it and op_offload is off\n", __func__, ggml_backend_dev_name(dev.dev));
+                continue;
+            }
             ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
@@ -570,7 +578,7 @@ llama_context::llama_context(
             auto * buft = ggml_backend_get_default_buffer_type(backend.get());
             auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
 
-            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
+            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty() && !devices_unused) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 const auto & dev = model.devices[0];
                 auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
