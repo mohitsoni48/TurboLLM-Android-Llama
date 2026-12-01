@@ -1438,8 +1438,11 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                         }
                     }
                 }
-                // with borrowing, the small weight of an elementwise op (e.g. a norm) does not decide where it runs, its neighbors do
-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && (tensor->op == GGML_OP_MUL || tensor->op == GGML_OP_ADD) && ggml_backend_sched_borrowing(sched)) {
+                // with borrowing, the small weight of an elementwise op (e.g. a norm) and the constant matrix of a rotation
+                // (the ones around a quantized KV cache) do not decide where the op runs, its neighbors do
+                const bool small_weight = tensor->op == GGML_OP_MUL || tensor->op == GGML_OP_ADD ||
+                                          (tensor->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(tensor, 1) == GGML_HINT_SRC0_IS_HADAMARD);
+                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && small_weight && ggml_backend_sched_borrowing(sched)) {
                     continue;
                 }
                 SET_CAUSE(tensor, "1.wgt%d", i);
