@@ -10177,8 +10177,10 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // (Adreno 740) and is fixed by E031.45 (Adreno 619). Gate on the compiler so parts
     // that do not need the workarounds do not pay for them. The explicit type check is
     // required: newer_than_or_same() is false for every non-E031 compiler, so negating it
-    // alone would enable the workarounds on E17/DX.
+    // alone would enable the workarounds on E17/DX. The parsed version of a driver that is
+    // not Adreno's is all zeros with type E031, so the family has to be checked as well.
     backend_ctx->q6_k_flat_old_compiler =
+        backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
         backend_ctx->adreno_cl_compiler_version.type == E031 &&
         !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 45, 0, 0);
 
