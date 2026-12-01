@@ -634,7 +634,29 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        const bool flash_attn_was_auto = cparams.auto_fa;
+
         sched_reserve();
+
+        // "auto" assumed flash attention when the cache was created. If the device then turned out not to support it, the graph
+        // without flash attention wants V stored transposed and would copy the transposed view of V in every layer otherwise.
+        // Create the cache again in the layout of the resolved setting.
+        if (flash_attn_was_auto && !cparams.flash_attn && memory && cparams.ctx_other == nullptr) {
+            llama_memory_params params_mem = {
+                /*.type_k    =*/ params.type_k,
+                /*.type_v    =*/ params.type_v,
+                /*.swa_full  =*/ params.swa_full,
+                /*.ctx_type  =*/ cparams.ctx_type,
+                /*.mem_other =*/ nullptr,
+                /*.no_alloc  =*/ model.no_alloc(),
+            };
+
+            memory.reset();
+            memory.reset(model.create_memory(params_mem, cparams));
+
+            sched_need_reserve = true;
+            sched_reserve();
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
