@@ -114,11 +114,11 @@ inline void mul_vec_q_n_f32_8x_flat(
         int ne0,
         int ne1,
         int r2,
-        int r3,
-        int r0
+        int r3
 ) {
     const ulong nb = ne00/QK4_0;
 
+    int r0 = get_group_id(0);
     int r1 = get_group_id(1);
     int im = get_group_id(2);
 
@@ -268,32 +268,5 @@ kernel void kernel_mul_mat_q4_0_f32_8x_flat(
     src1 = (global float*)((global char*)src1 + offset1);
     dst = (global float*)((global char*)dst + offsetd);
 
-    mul_vec_q_n_f32_8x_flat(src0_q, src0_d, src1, dst, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3, get_group_id(0));
-}
-
-// Up to three single-token GEMVs that share src1, e.g. the Q, K and V projections, in one launch.
-// Work-groups [0, g1) compute matrix 0, [g1, g2) matrix 1 and [g2, ...) matrix 2.
-kernel void kernel_mul_mat_q4_0_f32_8x_flat_multi(
-        global uchar * q0, global half * d0, global float * dst0, ulong offsetd0, int ne01_0,
-        global uchar * q1, global half * d1, global float * dst1, ulong offsetd1, int ne01_1,
-        global uchar * q2, global half * d2, global float * dst2, ulong offsetd2, int ne01_2,
-        global float * src1,
-        ulong offset1,
-        int ne00,
-        int g1,
-        int g2
-) {
-    src1 = (global float*)((global char*)src1 + offset1);
-
-    const int g = get_group_id(0);
-    if (g < g1) {
-        dst0 = (global float*)((global char*)dst0 + offsetd0);
-        mul_vec_q_n_f32_8x_flat(q0, d0, src1, dst0, ne00, ne01_0, 1, ne00, 1, ne01_0, 1, 1, 1, g);
-    } else if (g < g2) {
-        dst1 = (global float*)((global char*)dst1 + offsetd1);
-        mul_vec_q_n_f32_8x_flat(q1, d1, src1, dst1, ne00, ne01_1, 1, ne00, 1, ne01_1, 1, 1, 1, g - g1);
-    } else {
-        dst2 = (global float*)((global char*)dst2 + offsetd2);
-        mul_vec_q_n_f32_8x_flat(q2, d2, src1, dst2, ne00, ne01_2, 1, ne00, 1, ne01_2, 1, 1, 1, g - g2);
-    }
+    mul_vec_q_n_f32_8x_flat(src0_q, src0_d, src1, dst, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3);
 }
