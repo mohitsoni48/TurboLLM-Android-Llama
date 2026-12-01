@@ -161,6 +161,35 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// The share of the layers' weight matmuls, by the size of the weights, that a device would take from the CPU for a batch of
+// n_batch tokens (see ggml_backend_dev_offload_op).
+static float op_offload_share(const llama_model & model, ggml_backend_dev_t dev, uint32_t n_batch) {
+    size_t total = 0;
+    size_t taken = 0;
+    for (const auto & [name, w] : model.tensors_by_name) {
+        if (name.rfind("blk.", 0) != 0 || ggml_n_dims(w) != 2 || w->buffer == nullptr) {
+            continue;
+        }
+        ggml_tensor x = {};
+        x.type = GGML_TYPE_F32;
+        x.ne[0] = w->ne[0]; x.ne[1] = n_batch; x.ne[2] = 1; x.ne[3] = 1;
+        x.nb[0] = sizeof(float); x.nb[1] = x.nb[0] * x.ne[0]; x.nb[2] = x.nb[1] * x.ne[1]; x.nb[3] = x.nb[2];
+        ggml_tensor mm = x;
+        mm.op = GGML_OP_MUL_MAT;
+        mm.ne[0] = w->ne[1];
+        mm.nb[1] = mm.nb[0] * mm.ne[0]; mm.nb[2] = mm.nb[1] * mm.ne[1]; mm.nb[3] = mm.nb[2];
+        mm.src[0] = w;
+        mm.src[1] = &x;
+
+        const size_t size = ggml_nbytes(w);
+        total += size;
+        if (ggml_backend_dev_supports_op(dev, &mm) && ggml_backend_dev_offload_op(dev, &mm)) {
+            taken += size;
+        }
+    }
+    return total > 0 ? (float) taken / total : 0.0f;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -490,6 +519,31 @@ llama_context::llama_context(
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
             backends.emplace_back(backend);
+        }
+
+        // With the layers on the CPU, a device that reads CPU buffers in place takes the weight matmuls of a prompt batch and
+        // with them the rest of the layer (op_offload). If it reads only a part of the model's weights (other types or
+        // layouts), or if the model has recurrent layers, whose ops stay on the CPU, every layer goes back and forth between
+        // the two, which is slower than the CPU alone: the device is then not used.
+        if (cparams.op_offload && model.n_gpu_layers() == 0 && !backends.empty() && !model.has_tensor_overrides() && cparams.ctx_other == nullptr) {
+            ggml_backend_dev_t gpu = model.devices[0].dev;
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu);
+            auto borrows = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
+            if (borrows && borrows(gpu, nullptr)) {
+                const bool  plain = !llm_arch_is_recurrent(model.arch) && !llm_arch_is_hybrid(model.arch);
+                const float share = plain ? op_offload_share(model, gpu, cparams.n_ubatch) : 0.0f;
+                if (share < 0.9f) {
+                    if (plain) {
+                        LLAMA_LOG_INFO("%s: op_offload is not used: %s would take %.0f%% of the weight matmuls of a batch of %u tokens\n",
+                                __func__, ggml_backend_dev_name(gpu), 100.0f*share, cparams.n_ubatch);
+                    } else {
+                        LLAMA_LOG_INFO("%s: op_offload is not used: the recurrent layers of the model stay on the CPU\n", __func__);
+                    }
+                    cparams.op_offload = false;
+                    devices_unused     = true;
+                    backends.clear();
+                }
+            }
         }
 
         // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
