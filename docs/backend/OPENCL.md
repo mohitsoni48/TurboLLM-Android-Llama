@@ -56,6 +56,80 @@ The llama.cpp OpenCL backend is designed to enable llama.cpp on **Qualcomm Adren
 > A6x GPUs with a recent driver and compiler are supported; they are usually found in IoT platforms.
 However, A6x GPUs in phones are likely not supported due to the outdated driver and compiler.
 
+### Mali and other GPUs
+
+GPUs other than Adreno and Intel (Mali, and any other GPU with OpenCL 2.0+, `cl_khr_fp16` and 16-wide subgroups) run the
+generic kernels. They are opt-in, because on the phones measured so far (Mali-G715) the prompt runs faster than on the CPU
+but token generation is slower: set `GGML_OPENCL_ALLOW_ALL_GPUS=1` (`GGML_OPENCL_MALI=1` also works on Mali). Only
+Mali-G715 has been tested.
+
+| Mali GPU                         | Status  |
+|:--------------------------------:|:-------:|
+| Mali-G715 (Tensor G4, Pixel 9a)  | Support |
+
+### Generic paths and their switches
+
+At backend start the paths below run once on a small problem and are compared with a CPU computation; a path that does
+not build, does not run or does not match is disabled for the session with a log line. The fp16 weight matmul is also
+timed against the kernel it would replace (1024x1024 weights, 256 tokens) per weight type and only used where it is
+faster; the result is stored next to the program binary cache (see below), keyed by device and driver.
+
+The five prompt attention rows of the table (from `rms_norm_rows.cl` to the f16 soft_max output) are checked against
+the kernels they replace instead: the results must be equal bit for bit, except for the norm + RoPE kernel, which must
+be equal to rounding. `GGML_OPENCL_DISABLE_FUSION=1` turns these five off as well. `GGML_OPENCL_ATTN_SINGLE_TOKEN=1`
+also takes the two norm rows for single-token graphs (off by default), `GGML_OPENCL_ATTN_DEBUG=1` prints the first
+uses of the five rows.
+
+Programs and kernels are built when a graph first uses them, which keeps start-up short and avoids the memory of kernels a model
+never runs. `GGML_OPENCL_EAGER_KERNELS=1` builds everything when the backend starts, as before. The half-precision scale tables
+of q4_K and q6_K weights are likewise made when a prompt matmul first takes the weight.
+
+| Path | GPUs | Switch |
+|:-----|:-----|:-------|
+| Prompt weight matmul in fp16 with image activations (`mul_mm_f16_img.cl`): weights expanded to fp16 per matmul, fp16 sums over at most 512 inputs, a power-of-two scale per token row against fp16 overflow; Q/K/V and gate/up that share an input run as one matmul | all with image support (Adreno: not for weights kept in the Adreno layouts) | `GGML_OPENCL_DISABLE_F16_MATMUL=1` turns it off, `GGML_OPENCL_FORCE_F16_MATMUL=1` skips the timing |
+| int8 weight matmul with `arm_matrix_multiply` (`mul_mm_q8_1_mma.cl`), where the fp16 path does not run | Mali with `cl_arm_matrix_multiply` | - |
+| fp16 attention matmuls with `arm_matrix_multiply` (`mul_mm_f16_f32_mma.cl`) | Mali with `cl_arm_matrix_multiply` | - |
+| Single-token attention as one kernel (`attn_decode.cl`); up to three single-token q4_0 matmuls on one input in one launch (`mul_mv_q4_0_f32_8x_flat_multi.cl`) | all (the batched matmuls not with the Adreno q4_0 layouts) | `GGML_OPENCL_DISABLE_FUSION=1` |
+| Prompt soft_max with the row in registers (`softmax_4_wg.cl`) | all | - |
+| `rms_norm` + `mul` of per-head rows of several tokens, with several rows per work-group (`rms_norm_rows.cl`) | all | `GGML_OPENCL_DISABLE_NORM_ROWS=1` |
+| Per-head `rms_norm` + `mul` + RoPE of several tokens (all values of the head rotated, normal or neox pairs, no frequency factors) as one kernel (`qk_norm_rope.cl`); results can differ from the separate kernels in the last bits | all | `GGML_OPENCL_DISABLE_QK_NORM_ROPE=1` |
+| K/V cache writes: the kernel above writes the f16 K cache rows itself; the transposed f16 V cache is written in 16x16 tiles, with the index layout tested on the device (`set_rows_vt.cl`) | all | `GGML_OPENCL_DISABLE_KV_WRITE_FUSION=1`; `GGML_OPENCL_DISABLE_QKV_POST_FUSION=1` turns this and the row above off |
+| Prompt attention matmuls read the K/V cache views and the permuted Q in place, and write the attention output in the layout of the following `CONT` (no copy kernels) | Mali with `cl_arm_matrix_multiply` | `GGML_OPENCL_DISABLE_ATTN_STRIDED=1` |
+| Prompt soft_max stores f16 probabilities for the matmul that reads them (that matmul rounds them to f16 in any case) | Mali with `cl_arm_matrix_multiply` | `GGML_OPENCL_DISABLE_SOFTMAX_F16=1` |
+| `FLASH_ATTN_EXT` (f32 Q, f16 K and V in the flash attention cache layout, or K and V in plain q8_0 blocks, f16 mask, no sinks, ALiBi or soft cap): a prompt runs in tiles of queries on the fp16 image GEMM above, with K and V of the active rows copied into its weight layout and the scores and probabilities of one tile kept in scratch (`GGML_OPENCL_FA_TILE_MB`, 32 MB by default, half of it while the cache has at most 2048 rows), so no tensor of n_kv x n_q x n_head floats is needed; a single token runs as split-KV kernels in fp32 (`flash_attn_img.cl`). Results differ from the separate matmuls and soft_max in half precision rounding | GPUs without their own flash attention kernels here (Mali and other GPUs); needs the fp16 image GEMM | `GGML_OPENCL_DISABLE_FLASH_ATTN=1` reports the op as unsupported again, so the graph with separate matmuls runs; also off with `GGML_OPENCL_DISABLE_FUSION=1` or `GGML_OPENCL_DISABLE_F16_MATMUL=1` |
+| A `clFlush` every 64 graph nodes | all | - |
+
+### Hybrid with the CPU: one copy of the weights and of the cache
+
+With no layer on the GPU (`n_gpu_layers = 0`) and `op_offload` on (`-ngl 0 -nopo 0` in `llama-bench`), prompt batches run on
+the GPU and single tokens on the CPU, with one model and one context:
+
+- The device offers a host buffer type: `CL_MEM_ALLOC_HOST_PTR` buffers that the CPU uses through a mapping. When the model has no
+  layer on the GPU, the CPU backend allocates its repacked Q4_0, Q8_0, Q4_K and Q6_K weights there; the context puts the cache
+  and the CPU's compute buffer there.
+- A matmul of at least 128 tokens (`GGML_OP_OFFLOAD_MIN_BATCH=<n>` changes this; on Mali-G715 the GPU is slower than the CPU below
+  that) on such a weight is offloaded, and the scheduler then gives the whole layer chain of a prompt batch to the GPU. The fp16
+  weight matmul reads the weights in the CPU's layouts (`kernel_f16_dequant_cpu` in `mul_mm_f16_img.cl`: q4_0 and q8_0 in groups
+  of 4 rows, q4_K and q6_K in groups of 8, all with 8 byte chunks, and plain q4_1) and expands them to the same fp16 values as
+  from the OpenCL layouts. Single-token graphs stay on the CPU.
+- llama.cpp uses the device this way only for a model whose layer weights it reads nearly all (90% by size); otherwise the
+  layers would be cut between the CPU and the GPU.
+- The host buffers a graph uses are unmapped while it runs and mapped again when it ends, as the OpenCL specification requires
+  (on Mali a buffer that stays mapped while kernels write it gives the CPU stale data); weights stay mapped for reading only, which
+  kernels may read. Such a graph returns when it has finished.
+- The self-check runs this matmul once per weight type on a small weight, next to the same weight in the OpenCL layout; a type whose
+  result is not equal to the CPU's within the check limit, or not bit for bit equal to that of the OpenCL layout, stays on the CPU.
+- Host buffers are committed when they are created, CPU memory only when it is touched. The cache of a context therefore starts
+  small and grows (see `docs/android-fork-guide.md`, section 4.6). A buffer larger than the free memory stays in CPU memory; the
+  GPU then gets copies of what it reads, which is slower.
+- The attention of a prompt batch runs on the GPU as `FLASH_ATTN_EXT` (table above), on the cache in place. An 8-bit cache
+  (`type_k`, `type_v` `GGML_TYPE_Q8_0`) is written by the `SET_ROWS` kernels in plain blocks and expanded to fp16 when the keys
+  and values are copied into the weight layout; the rotations that llama.cpp puts around a quantized cache run on the GPU with
+  the rest of the layer. Single tokens are computed by the CPU.
+
+`GGML_OPENCL_DISABLE_HOST_BUFFER=1` turns the mode off; the device then behaves as without it. It is off on Adreno and Intel
+GPUs, where it has not been measured.
+
 ## DataType Supports
 
 | DataType               | Status                     |

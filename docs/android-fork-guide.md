@@ -8,10 +8,13 @@ upstream are in [android.md](android.md).
 
 **Same results as upstream by default.** For the same model, prompt, thread count and build options the fork computes the same bytes
 as upstream. The faster CPU kernels do the operations of the code they replace in the same order and only regroup the work.
+The one exception is the optional 8-bit cache, which has its own kernels (section 3); `GGML_CPU_EXACT=1` in the environment gives
+upstream's bytes there too.
 Checked on a Tensor G4 phone against an upstream build of the same commit:
 
 - logits of 13 model files (Q4_0, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ4_XS; Qwen3, Llama 3.2, Gemma 3, Granite 4, LFM2, SmolLM2) for prompts
-  of 300 to 2100 tokens followed by single-token steps, with 2, 3, 4 and 8 threads, with the f16 and the q8_0 cache: identical;
+  of 300 to 2100 tokens followed by single-token steps, with 2, 3, 4 and 8 threads, with the f16 cache, and with the q8_0 cache under
+  `GGML_CPU_EXACT=1`: identical;
 - randomized attention and matrix multiplication cases (all quantization types, repacked and plain weights, masks, sinks, NaN and
   infinity in the activations) for each CPU variant an app build can load (armv8.0, armv8.2 with and without fp16, armv8.6, armv9.0):
   identical;
@@ -59,12 +62,18 @@ Environment variables named on this page must be set before the backends are loa
   batches (the default `n_batch` of 2048 with `n_ubatch` 512 is fine), not token by token.
 - **Long contexts.** Every generated token reads the whole cache of every layer, so generation slows down as the context fills, on
   any backend. What helps: a context no larger than needed, and the 8-bit cache (`type_k = type_v = GGML_TYPE_Q8_0`, `-ctk q8_0
-  -ctv q8_0`), which halves that memory traffic. The 8-bit cache changes results (it is a quantization of the cache, as upstream)
-  and currently runs upstream's code at upstream's speed.
+  -ctv q8_0`), which halves that memory traffic. The 8-bit cache changes results (it is a quantization of the cache, as upstream).
+  The fork has its own kernels for it. On prompts they multiply the stored 8-bit keys with the unrounded query, where upstream
+  also rounds the query to 8 bits, so the results differ from upstream's and are closer to what the stored values give in exact
+  arithmetic; single-token steps round the query as upstream does and differ from it in the last bits.
 - **Fixed prompts.** Keep the state of a system prompt with `llama_state_seq_get_data` / `llama_state_seq_set_data` (or a session
   file) instead of evaluating it at every start.
 - **Memory.** Weights that are copied into another buffer (repacked for the CPU kernels, or offloaded) are unmapped from the model
-  file mapping, and a cleared cache takes memory only where it has been written. Nothing to configure.
+  file mapping, and a cleared cache takes memory only where it has been written. A context does not start the GPU backends it
+  cannot use (no layer offloaded and `op_offload` off). Nothing to configure for these. One setting is the app's: the context
+  reserves an output row for every token of a batch unless told otherwise, so an app that only samples the next token sets
+  `n_outputs_max = 1` in `llama_context_params` (on a GPU the reserve is real memory from the start: about 190 MB for a
+  vocabulary of 150 thousand tokens).
 
 ## 4. Using the GPU
 
@@ -86,39 +95,102 @@ With the Arm proprietary driver, which keeps no shader cache on disk, compiled p
 or `$HOME/.cache/llama.cpp/vk-cache`. An app should set `GGML_VK_PIPELINE_CACHE_DIR` to a directory inside its own cache directory;
 `GGML_VK_PIPELINE_CACHE_DIR=off` disables the cache. The cache does not change results.
 
-### 4.2 Hybrid: layers on the CPU, large prompt matmuls on the GPU
+### 4.2 Hybrid: layers on the CPU, prompt batches on the GPU
 
 This is `op_offload` (`--op-offload` on the command line, `llama_context_params.op_offload = true` in code, `--no-op-offload 0` in
-`llama-bench`). Upstream has it on by default; on Android this fork has it off, because the offloaded matrix products quantize the
-activations differently from the CPU kernels, so the results change, and because the GPU shares memory, bus and heat with the CPU.
+`llama-bench`) with `n_gpu_layers = 0`. Upstream has `op_offload` on by default; on Android this fork has it off, because the GPU
+computes with other precisions than the CPU kernels, so the results change, and because the GPU shares memory, bus and heat with
+the CPU.
 
-What it does when it is on, with layers on the CPU (`n_gpu_layers = 0`) and a Vulkan device on unified memory that can import host
-memory (Arm Mali): the GPU reads the repacked Q4_0, Q4_K and Q6_K weights and the cache of the CPU layers in place, without copying
-them for every graph, and takes the matmuls of prompt batches of 32 tokens or more on weights with both dimensions of at least 1024.
-Generation stays on the CPU.
+The idea: a long prompt is fastest on the GPU and single tokens are fastest on the CPU. With the model's layers on the CPU and a
+GPU on unified memory that reads the CPU's buffers in place, one model and one context do both. There is one copy of the weights
+and one cache; nothing is handed over.
 
-What to expect: the work of long prompts moves from the CPU cores to the GPU, at the price of more memory in use and of different
-results. It is not necessarily faster than the CPU alone. Measure with your model on your target phones before enabling it.
+**OpenCL on Arm Mali** (`GGML_OPENCL_MALI=1`, section 4.3; give the model the OpenCL device, e.g. `-dev GPUOpenCL`, when the build
+also has Vulkan). The CPU's repacked Q4_0, Q8_0, Q4_K and Q6_K weights, the cache and the CPU's compute buffer are allocated in
+memory that OpenCL owns and the CPU uses through a mapping. A batch of at least 128 tokens runs on the GPU as one chain of layers,
+attention included; smaller batches and single tokens run on the CPU, as without a GPU. Flash attention stays on (the default).
+It needs a CPU with the int8 matrix multiply extension (armv8.6, Cortex-X2 / A710 / A510 and later): on others the CPU keeps its
+weights in other layouts, which the GPU does not read.
+The 8-bit cache (`type_k = type_v = GGML_TYPE_Q8_0`) works in this mode: the GPU writes and reads the 8-bit blocks in place.
+The results of a prompt are those of the OpenCL backend (section 4.3), the results of the tokens generated after it are computed
+by the CPU kernels from the cache the GPU wrote. `GGML_OPENCL_DISABLE_HOST_BUFFER=1` turns the shared memory off; the details are
+in [backend/OPENCL.md](backend/OPENCL.md).
 
+**Vulkan on Arm Mali.** The GPU imports the repacked Q4_0, Q4_K and Q6_K weights and the cache of the CPU layers and takes the
+matmuls of batches of 32 tokens or more on weights with both dimensions of at least 1024, and with them the rest of the layers.
 `GGML_VK_DISABLE_HOST_IMPORT=1` turns the in-place reading off. Then nothing is offloaded on Arm GPUs unless
 `GGML_OP_OFFLOAD_MIN_BATCH=<n>` is set, because copying the weights for every graph costs more than it saves there.
+
+A context uses the GPU this way only if it can take at least 90% of the weight matmuls of the model's layers (by size). With
+weights of other types, for example Q5_K, IQ4_XS, or the Q5_0 that a K-quant file holds for tensors whose rows are not a multiple
+of 256 wide, every layer would go back and forth between the CPU and the GPU, which is slower than the CPU alone; the same holds
+for models with recurrent layers (Mamba, the convolution layers of LFM2), whose operations stay on the CPU. The log then says
+that `op_offload` is not used, and the context runs on the CPU.
+
+What to expect: the work of long prompts moves from the CPU cores to the GPU, at the price of more memory in use than a CPU-only
+context and of different results. On the test phone the OpenCL mode processes prompts about twice as fast as the CPU and the
+Vulkan mode a little faster than the CPU; generation is the CPU's in both. Measure with your model on your target phones before
+enabling it.
 
 ### 4.3 OpenCL on Arm Mali
 
 Upstream's OpenCL backend does not accept Mali. With `GGML_OPENCL_MALI=1` this fork does; without it the GPU is refused and the log
-says how to enable it. It is another implementation than the CPU path (8-bit activations in the matrix products, fp16 in parts of the
-attention), so its results are close to those of the CPU but not the same. On the test phone it is the fastest way to process long
-prompts and slower than the CPU for generation. The paths used on Adreno and Intel GPUs are not meant to change; that was reviewed
-in the source but not run on such a device.
+says how to enable it. It is another implementation than the CPU path (half precision weights and activations in the prompt
+matmuls and in the attention of prompts), so its results are close to those of the CPU but not the same. On the test phone it is
+the fastest way to process long prompts, and slower than the CPU for generation when the layers are on the GPU: use it through
+the hybrid of section 4.2 unless the CPU cores must stay free.
 
-### 4.4 Which one
+Flash attention runs on the GPU on Mali (prompts in query tiles on the half precision matmul kernel, single tokens with their own
+kernel). `GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back. The paths used on Adreno and Intel GPUs
+are not meant to change; that was reviewed in the source but not run on such a device.
+
+### 4.4 Two contexts: prompt on the GPU, generation on the CPU
+
+Where the hybrid of section 4.2 is not available (a GPU or driver that cannot share memory with the CPU), an app can still have a
+GPU prompt and CPU generation by loading the model twice, once with `n_gpu_layers` set and once with `n_gpu_layers = 0`, and
+handing the cache of a sequence from one context to the other:
+
+```c
+// 1. evaluate the prompt on ctx_gpu, in large batches
+// 2. hand the sequence over
+const size_t n = llama_state_seq_get_size(ctx_gpu, 0);
+std::vector<uint8_t> state(n);
+llama_state_seq_get_data(ctx_gpu, state.data(), n, 0);
+llama_state_seq_set_data(ctx_cpu, state.data(), n, 0);
+// 3. sample the first token from the logits of ctx_gpu, then evaluate token by token on ctx_cpu,
+//    which continues at the next position of the sequence
+```
+
+The two contexts need the same cache types (`type_k`, `type_v`) and enough context for the sequence. They do not need the same
+flash attention setting: a context without flash attention stores the value cache transposed, and the fork converts between the
+two layouts while the state is loaded (upstream refuses such a state). The hand-over copies the used part of the cache once, so
+its time grows with the prompt. The price is memory: the weights exist twice (on the GPU and for the CPU) and so does the cache.
+Free the GPU context and model when no further long prompt is expected.
+
+### 4.5 Which one
 
 | goal | choice |
 |---|---|
 | results exactly as upstream, lowest memory | CPU (default) |
-| long prompts faster on Mali, results may differ slightly | Vulkan with `n_gpu_layers`, or OpenCL with `GGML_OPENCL_MALI=1` |
-| prompt work on the GPU while generation stays on the CPU | CPU with `--op-offload` (Vulkan) |
-| everything on the GPU | Vulkan with `n_gpu_layers` |
+| fastest prompts with generation as fast as the CPU, one copy of the weights (Mali) | OpenCL hybrid: `GGML_OPENCL_MALI=1`, `n_gpu_layers = 0`, `op_offload` |
+| the same with less memory for long contexts and faster generation in them | the OpenCL hybrid with the 8-bit cache |
+| CPU cores free during prompts and generation | OpenCL (`GGML_OPENCL_MALI=1`) or Vulkan with `n_gpu_layers` |
+| a GPU that cannot share memory with the CPU | two contexts (section 4.4) |
+
+### 4.6 Memory of a context on the GPU
+
+GPU drivers on phones take the memory of a buffer when it is created, not when it is first written. Three things follow from that
+in this fork:
+
+- A cache on the GPU, or in memory that a GPU shares with the CPU (section 4.2), starts with 256 cells and gets more when a batch
+  does not fit (half as much again each time, up to `n_ctx`), so a large `n_ctx` costs nothing until it is used. Growing copies
+  the cache once; `llama_memory_clear` gives the memory back. Applies on Android to the plain cache of one sequence or a unified
+  cache; caches of other kinds have their full size from the start. While the cache is moved, the old and the new one are both
+  held for a moment: the Mali driver returns released memory about half a second later. `LLAMA_KV_GROW=0` gives the cache its
+  full size at once instead.
+- OpenCL kernels are built when they are first used, not all at start.
+- Set `n_outputs_max = 1` if the app reads the logits of one token per step (section 3).
 
 ## 5. Switches added by this fork
 
@@ -129,4 +201,10 @@ in the source but not run on such a device.
 | `GGML_VK_DISABLE_HOST_IMPORT=1` | unset | no in-place reading of CPU buffers by Vulkan | only together with `op_offload` |
 | `GGML_VK_PIPELINE_CACHE_DIR=<dir>` or `off` | per-user cache directory with the Arm driver | where compiled Vulkan pipelines are kept | no |
 | `GGML_OPENCL_MALI=1` | unset | accept an Arm Mali GPU in the OpenCL backend | it is another backend |
+| `GGML_OPENCL_DISABLE_HOST_BUFFER=1` | unset | no memory shared between OpenCL and the CPU (section 4.2); CPU memory as without OpenCL | only together with `op_offload` |
+| `GGML_OPENCL_DISABLE_FLASH_ATTN=1` | unset | no flash attention in the OpenCL backend on Mali (section 4.3) | yes, in the last digits |
+| `GGML_OPENCL_EAGER_KERNELS=1` | unset | build every OpenCL kernel at start instead of when it is first used (slower start, more memory) | no |
+| `LLAMA_KV_GROW=0` / `1` | unset | section 4.6: `0` gives a cache on a GPU its full size at once, `1` lets a cache in CPU memory grow too | no |
+| `GGML_CPU_EXACT=1` | unset | upstream's code also for the 8-bit cache | yes, back to upstream's with the 8-bit cache |
+| `GGML_CPU_FAST=1` | unset | attention kernels for the f16 and f32 cache that sum in another order and take exp from a polynomial | yes, in the last bits |
 | `-t`, `n_threads` | section 3 | | no |
