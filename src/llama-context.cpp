@@ -180,6 +180,8 @@ static float op_offload_share(const llama_model & model, ggml_backend_dev_t dev,
         mm.nb[1] = mm.nb[0] * mm.ne[0]; mm.nb[2] = mm.nb[1] * mm.ne[1]; mm.nb[3] = mm.nb[2];
         mm.src[0] = w;
         mm.src[1] = &x;
+        // the graph gives the matmul the scale of the weight, if the model has one
+        mm.src[2] = model.w_scales.get(w);
 
         const size_t size = ggml_nbytes(w);
         total += size;

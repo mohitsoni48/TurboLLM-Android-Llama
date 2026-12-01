@@ -17790,6 +17790,10 @@ static bool ggml_vk_mul_mat_cpu_repack_supported(vk_device & device, const ggml_
     if (type_a == GGML_TYPE_COUNT || !ggml_vk_hybrid_mul_mat_worth(src0)) {
         return false;
     }
+    // a matmul with a weight scale stays on the CPU
+    if (ggml_get_src_scale(op, 0) != nullptr) {
+        return false;
+    }
     // never bind a misaligned offset, the import starts at a page boundary
     if ((uintptr_t) src0->data % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
         return false;

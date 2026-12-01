@@ -12802,6 +12802,7 @@ static bool ggml_cl_is_q4_0_gemv(const ggml_tensor * t) {
         t->src[0]->type == GGML_TYPE_Q4_0 && t->src[1]->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
         t->src[1]->ne[1] == 1 && t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1 &&
         t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 && t->src[0]->view_src == nullptr &&
+        ggml_get_src_scale(t, 0) == nullptr &&
         ggml_is_contiguous(t->src[0]) && ggml_is_contiguous(t->src[1]) && ggml_is_contiguous(t);
 }
 
@@ -36664,7 +36665,9 @@ static bool ggml_cl_f16_img_shape_ok(ggml_backend_opencl_context * backend_ctx, 
 
 // a matmul on a weight in a layout of the CPU backend, which only the fp16 matmul reads: it must not fall back (see ggml_cl_mul_mat)
 static bool ggml_cl_f16_img_cpu_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    // a matmul with a weight scale on such a weight stays on the CPU
     return !backend_ctx->disable_f16_matmul && !backend_ctx->self_check_failed && ggml_cl_f16_img_shape_ok(backend_ctx, dst) &&
+        ggml_get_src_scale(dst, 0) == nullptr &&
         ggml_cl_f16_dequant_cpu_kernel(backend_ctx, dst->src[0]) != nullptr &&
         (size_t) dst->src[1]->ne[1] <= backend_ctx->image2d_max_width && (size_t) dst->src[1]->ne[0]/4 <= backend_ctx->image2d_max_height;
 }
@@ -36863,7 +36866,8 @@ static bool ggml_cl_mul_mat_f16_img(ggml_backend_opencl_context * backend_ctx, g
 // A later one is pulled forward only if no node in between reads or writes its output or writes src1.
 static bool ggml_cl_mul_mat_f16_img_multi(ggml_backend_opencl_context * backend_ctx, ggml_cgraph * cgraph, int i, std::vector<bool> & done) {
     ggml_tensor * node = cgraph->nodes[i];
-    if (!ggml_cl_f16_img_supported(backend_ctx, node)) {
+    // a matmul with a weight scale runs alone, through ggml_cl_mul_mat_ext, which applies the scale
+    if (ggml_get_src_scale(node, 0) != nullptr || !ggml_cl_f16_img_supported(backend_ctx, node)) {
         return false;
     }
     const ggml_tensor * src1 = node->src[1];
@@ -36874,7 +36878,8 @@ static bool ggml_cl_mul_mat_f16_img_multi(ggml_backend_opencl_context * backend_
     size_t rows = node->src[0]->ne[1];
     for (int j = i + 1; j < cgraph->n_nodes && j <= i + 32 && n_mats < 3; j++) {
         ggml_tensor * cand = cgraph->nodes[j];
-        if (done[j] || cand->op != GGML_OP_MUL_MAT || cand->src[1] != src1 || !ggml_cl_f16_img_supported(backend_ctx, cand)) {
+        if (done[j] || cand->op != GGML_OP_MUL_MAT || cand->src[1] != src1 || ggml_get_src_scale(cand, 0) != nullptr ||
+            !ggml_cl_f16_img_supported(backend_ctx, cand)) {
             continue;
         }
         bool conflict = false;
