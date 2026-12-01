@@ -2638,6 +2638,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         // When v is transposed, we also need the element size and get the element ranges from each row
         const uint32_t kv_size = cells.size();
 
+        std::vector<uint8_t> v_host;
+
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 
@@ -2659,6 +2661,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             // Write GQA embedding size
             io.write(&n_embd_v_gqa, sizeof(n_embd_v_gqa));
 
+            // on a device every read is a round trip: read the tensor once instead of once per element row
+            const bool read_once = io.copies_to_host() && v->buffer && !ggml_backend_buffer_is_host(v->buffer);
+            if (read_once) {
+                v_host.resize((size_t) n_embd_v_gqa * kv_size * v_size_el);
+                ggml_backend_tensor_get(v, v_host.data(), 0, v_host.size());
+            }
+
             // For each row, we get the element values of each cell
             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                 // Read each range of cells of v_size_el length and write out
@@ -2666,7 +2675,11 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
                     const size_t range_size = range.second - range.first;
                     const size_t src_offset = (range.first + j * kv_size) * v_size_el;
                     const size_t buf_size = range_size * v_size_el;
-                    io.write_tensor(v, src_offset, buf_size);
+                    if (read_once) {
+                        io.write(v_host.data() + src_offset, buf_size);
+                    } else {
+                        io.write_tensor(v, src_offset, buf_size);
+                    }
                 }
             }
         }
@@ -2892,10 +2905,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
-    if (this->v_trans != (bool) v_trans) {
-        LLAMA_LOG_ERROR("%s: incompatible V transposition\n", __func__);
-        return false;
-    }
+    // a state written with the other V layout (a context with and one without flash attention) is converted while it is read
+    const bool v_trans_ref = (bool) v_trans;
 
     if (n_rot_k_ref != n_rot_k) {
         LLAMA_LOG_ERROR("%s: incompatible key rotation (%u instead of %u)\n", __func__, n_rot_k_ref, n_rot_k);
@@ -2938,7 +2949,110 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
-    if (!this->v_trans) {
+    if (this->v_trans != v_trans_ref) {
+        // the two layouts hold the same elements in another order: one row per cell, or element j of every cell together
+        std::vector<uint8_t> src;
+        std::vector<uint8_t> dst;
+
+        for (const auto & layer : layers) {
+            const uint32_t il = layer.il;
+
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+
+            auto * v = layer.v_stream[strm];
+            if (!v) {
+                continue;
+            }
+
+            int32_t v_type_i_ref;
+            io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+            const int32_t v_type_i = (int32_t) v->type;
+            if (v_type_i != v_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+                return false;
+            }
+
+            // only types with one element per value can change layout
+            const size_t v_size_el = ggml_type_size(v->type);
+            if (ggml_is_quantized(v->type) || ggml_blck_size(v->type) != 1 || (v_size_el != 2 && v_size_el != 4)) {
+                LLAMA_LOG_ERROR("%s: incompatible V transposition for value type %s\n", __func__, ggml_type_name(v->type));
+                return false;
+            }
+            const size_t v_size_row = v_size_el * n_embd_v_gqa;
+
+            if (v_trans_ref) {
+                uint32_t v_size_el_ref;
+                io.read(&v_size_el_ref, sizeof(v_size_el_ref));
+                uint32_t n_embd_v_gqa_ref;
+                io.read(&n_embd_v_gqa_ref, sizeof(n_embd_v_gqa_ref));
+                if (v_size_el != v_size_el_ref || n_embd_v_gqa != n_embd_v_gqa_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched value element size or GQA embedding size (layer %d)\n", __func__, il);
+                    return false;
+                }
+            } else {
+                uint64_t v_size_row_ref;
+                io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+                if (v_size_row != v_size_row_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
+                    return false;
+                }
+            }
+
+            const size_t n_cells = cell_count;
+            const size_t n_vals  = n_embd_v_gqa;
+            src.resize(n_cells * v_size_row);
+            dst.resize(n_cells * v_size_row);
+            io.read(src.data(), src.size());
+
+            // rows of the source become columns of the destination, in tiles so both sides stay in the cache
+            const size_t n_src_rows = v_trans_ref ? n_vals : n_cells;
+            const size_t n_src_cols = v_trans_ref ? n_cells : n_vals;
+            const size_t tile = 32;
+            for (size_t r0 = 0; r0 < n_src_rows; r0 += tile) {
+                const size_t r1 = std::min(r0 + tile, n_src_rows);
+                for (size_t c0 = 0; c0 < n_src_cols; c0 += tile) {
+                    const size_t c1 = std::min(c0 + tile, n_src_cols);
+                    if (v_size_el == 2) {
+                        const uint16_t * a = (const uint16_t *) src.data();
+                        uint16_t       * b = (uint16_t *) dst.data();
+                        for (size_t r = r0; r < r1; ++r) {
+                            for (size_t c = c0; c < c1; ++c) {
+                                b[c*n_src_rows + r] = a[r*n_src_cols + c];
+                            }
+                        }
+                    } else {
+                        const uint32_t * a = (const uint32_t *) src.data();
+                        uint32_t       * b = (uint32_t *) dst.data();
+                        for (size_t r = r0; r < r1; ++r) {
+                            for (size_t c = c0; c < c1; ++c) {
+                                b[c*n_src_rows + r] = a[r*n_src_cols + c];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!this->v_trans) {
+                // dst holds one row per cell, in the order of the stream
+                size_t c = 0;
+                for (const auto & r : runs) {
+                    const size_t n = r.to - r.from;
+                    ggml_backend_tensor_set(v, dst.data() + c * v_size_row, (size_t) r.from * v_size_row, n * v_size_row);
+                    c += n;
+                }
+            } else {
+                // dst holds element j of every cell together
+                for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                    size_t c = 0;
+                    for (const auto & r : runs) {
+                        const size_t n = r.to - r.from;
+                        ggml_backend_tensor_set(v, dst.data() + (j * n_cells + c) * v_size_el, ((size_t) r.from + j * cells.size()) * v_size_el, n * v_size_el);
+                        c += n;
+                    }
+                }
+            }
+        }
+    } else if (!this->v_trans) {
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 

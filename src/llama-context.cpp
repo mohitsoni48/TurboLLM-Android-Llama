@@ -3372,6 +3372,10 @@ public:
         buf_size -= size;
     }
 
+    bool copies_to_host() const override {
+        return true;
+    }
+
     size_t n_bytes() override {
         return size_written;
     }
@@ -3478,6 +3482,10 @@ public:
         temp_buffer.resize(size);
         ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
         write(temp_buffer.data(), temp_buffer.size());
+    }
+
+    bool copies_to_host() const override {
+        return true;
     }
 
     size_t n_bytes() override {
