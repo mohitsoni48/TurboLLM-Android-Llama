@@ -686,6 +686,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_repack_supports") == 0) {
         return (void *)ggml_backend_cpu_repack_supports;
     }
+    if (strcmp(name, "ggml_backend_cpu_repack_set_host_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_repack_set_host_buffer_type;
+    }
 #endif
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cpu_set_abort_callback;

@@ -11,6 +11,7 @@
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
 bool ggml_backend_cpu_repack_supports(const struct ggml_tensor * t);
 bool ggml_backend_cpu_repack_get_layout(const struct ggml_tensor * t, int64_t * nrows, int64_t * interleave);
+void ggml_backend_cpu_repack_set_host_buffer_type(ggml_backend_buffer_type_t buft);
 
 template <int K> constexpr int QK_0() {
     if constexpr (K == 1) {

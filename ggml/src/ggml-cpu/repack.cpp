@@ -5195,8 +5195,22 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
+// host buffer type of a device on unified memory that reads the repacked weights in place, nullptr for plain CPU memory
+static ggml_backend_buffer_type_t ggml_repack_host_buft = nullptr;
+
+void ggml_backend_cpu_repack_set_host_buffer_type(ggml_backend_buffer_type_t buft) {
+    GGML_ASSERT(buft == nullptr || ggml_backend_buft_is_host(buft));
+    ggml_repack_host_buft = buft;
+}
+
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    ggml_backend_buffer_t buffer = nullptr;
+    if (ggml_repack_host_buft != nullptr && size <= ggml_backend_buft_get_max_size(ggml_repack_host_buft)) {
+        buffer = ggml_backend_buft_alloc_buffer(ggml_repack_host_buft, size);
+    }
+    if (buffer == nullptr) {
+        buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
 
     if (buffer == nullptr) {
         return nullptr;
