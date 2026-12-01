@@ -220,6 +220,125 @@ kernel void kernel_f16_dequant(
 }
 #endif
 
+#if defined(DQ_Q4_0) || defined(DQ_Q4_1) || defined(DQ_Q8_0) || defined(DQ_Q4_K) || defined(DQ_Q6_K)
+// The same expansion from the layouts the CPU backend keeps, read in place (src + src_off): its repacked weights, q4_0 and
+// q8_0 in groups of 4 rows (block_q4_0x4, block_q8_0x4: the 4 scales, then 8 byte chunks of the 4 rows in turn, the nibbles
+// of q4_0 xor 8), q4_K and q6_K in groups of 8 rows (block_q4_Kx8, block_q6_Kx8), and the plain block_q4_1, which it does
+// not repack. The k-quant scales are rounded to f16 as kernel_mma_q4_K_scales and kernel_mma_q6_K_scales round them, so the
+// weights equal those of kernel_f16_dequant.
+kernel void kernel_f16_dequant_cpu(
+        global const uchar * src,
+        ulong src_off,
+        global half4 * dst,
+        ulong dst_off,
+        int K,
+        int row0,
+        int n_rows
+) {
+    const int r4 = get_global_id(0);
+    const int ib = get_global_id(1);
+    const int nb = K / 32;
+    if (4*r4 >= n_rows || ib >= nb) {
+        return;
+    }
+    src += src_off;
+    const int row = row0 + 4*r4;
+
+#if defined(DQ_Q4_0) || defined(DQ_Q8_0)
+#if defined(DQ_Q4_0)
+    global const uchar * blk = src + ((size_t)(row/4)*nb + ib)*72;
+#else
+    global const uchar * blk = src + ((size_t)(row/4)*nb + ib)*136;
+#endif
+    float sc[4];
+    for (int i = 0; i < 4; i++) {
+        sc[i] = vload_half(i, (global const half *)blk);
+    }
+#elif defined(DQ_Q4_1)
+    global const uchar * blk[4];
+    float2 sc[4];
+    for (int i = 0; i < 4; i++) {
+        blk[i] = src + ((size_t)(row + i)*nb + ib)*20;
+        sc[i] = (float2)(vload_half(0, (global const half *)blk[i]), vload_half(1, (global const half *)blk[i]));
+    }
+#else
+    const int sb = ib % 8;
+    float2 sc[4];
+#if defined(DQ_Q4_K)
+    global const uchar * blk = src + ((size_t)(row/8)*(nb/8) + ib/8)*1152;
+    // the 12 scale bytes of sub-block sb hold the 8 rows in the q4_K packing, row r in the place of sub-block r
+    global const uchar * g = blk + 32 + sb*12;
+    for (int i = 0; i < 4; i++) {
+        const int r = row % 8 + i;
+        uchar sc_d;
+        uchar sc_m;
+        if (r < 4) {
+            sc_d = g[r] & 63;
+            sc_m = g[r + 4] & 63;
+        } else {
+            sc_d = (g[r + 4] & 0xF) | ((g[r - 4] >> 6) << 4);
+            sc_m = (g[r + 4] >> 4) | ((g[r] >> 6) << 4);
+        }
+        const float d    = vload_half(r, (global const half *)blk);
+        const float dmin = vload_half(8 + r, (global const half *)blk);
+        sc[i] = convert_float2(convert_half2_rte((float2)(d * sc_d, -dmin * sc_m)));
+    }
+#else
+    global const uchar * blk = src + ((size_t)(row/8)*(nb/8) + ib/8)*1680;
+    const int h  = sb / 4;
+    const int qt = sb % 4;
+    const int is = h*8 + qt*2;
+    global const char * s = (global const char *)(blk + 16);
+    for (int i = 0; i < 4; i++) {
+        const int r = row % 8 + i;
+        const float d = vload_half(r, (global const half *)blk);
+        sc[i] = convert_float2(convert_half2_rte((float2)(d * s[is*8 + r], d * s[(is + 1)*8 + r])));
+    }
+#endif
+#endif
+
+    // byte j of a row's plain block is byte j % 8 of the chunk (j / 8)*R + r of the repacked one, R rows per group
+    const int K4 = K / 4;
+    global half4 * out = dst + dst_off + (((size_t)(r4 / F16_OB)*K4 + ib*8)*F16_OB + r4 % F16_OB)*4;
+    for (int gr = 0; gr < 8; gr++) {
+        float4 v[4];
+        for (int i = 0; i < 4; i++) {
+#if defined(DQ_Q4_0)
+            const int r = row % 4 + i;
+            const int j = 4*(gr % 4);
+            const uchar4 b = as_uchar4(*(global const uint *)(blk + 8 + ((j/8)*4 + r)*8 + j%8) ^ 0x88888888u);
+            const float4 n = convert_float4(gr < 4 ? (b & (uchar4)0xF) : (b >> (uchar4)4));
+            v[i] = sc[i]*(n - 8.0f);
+#elif defined(DQ_Q8_0)
+            const int r = row % 4 + i;
+            const int j = 4*gr;
+            v[i] = sc[i]*convert_float4(as_char4(*(global const uint *)(blk + 8 + ((j/8)*4 + r)*8 + j%8)));
+#elif defined(DQ_Q4_1)
+            const uchar4 b = as_uchar4(*(global const uint *)(blk[i] + 4 + 4*(gr % 4)));
+            v[i] = sc[i].x*convert_float4(gr < 4 ? (b & (uchar4)0xF) : (b >> (uchar4)4)) + sc[i].y;
+#elif defined(DQ_Q4_K)
+            const int r = row % 8 + i;
+            const int j = 32*(sb/2) + 4*gr;
+            const uchar4 b = as_uchar4(*(global const uint *)(blk + 128 + ((j/8)*8 + r)*8 + j%8));
+            v[i] = sc[i].x*convert_float4((sb & 1) ? (b >> (uchar4)4) : (b & (uchar4)0xF)) + sc[i].y;
+#else
+            const int r  = row % 8 + i;
+            const int jl = 64*h + 32*(qt & 1) + 4*gr;
+            const int jh = 32*h + 4*gr;
+            const uchar4 lo = as_uchar4(*(global const uint *)(blk + 144  + ((jl/8)*8 + r)*8 + jl%8));
+            const uchar4 hi = as_uchar4(*(global const uint *)(blk + 1168 + ((jh/8)*8 + r)*8 + jh%8));
+            const int4 n = convert_int4(((lo >> (uchar4)((qt/2)*4)) & (uchar4)0xF) | (((hi >> (uchar4)(qt*2)) & (uchar4)3) << (uchar4)4)) - 32;
+            v[i] = (gr < 4 ? sc[i].x : sc[i].y)*convert_float4(n);
+#endif
+        }
+        out[gr*F16_OB*4 + 0] = convert_half4((float4)(v[0].s0, v[1].s0, v[2].s0, v[3].s0));
+        out[gr*F16_OB*4 + 1] = convert_half4((float4)(v[0].s1, v[1].s1, v[2].s1, v[3].s1));
+        out[gr*F16_OB*4 + 2] = convert_half4((float4)(v[0].s2, v[1].s2, v[2].s2, v[3].s2));
+        out[gr*F16_OB*4 + 3] = convert_half4((float4)(v[0].s3, v[1].s3, v[2].s3, v[3].s3));
+    }
+}
+#endif
+
 #ifdef DQ_Q4_K
 // For each q4_K sub-block, store (d * scale, -dmin * min) as f16 so the GEMMs do not decode the 6-bit scales
 // (kernel_f16_dequant here and kernel_mul_mm_q8_1_mma).

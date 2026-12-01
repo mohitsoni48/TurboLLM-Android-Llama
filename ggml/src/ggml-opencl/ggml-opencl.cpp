@@ -119,6 +119,11 @@ static void load_cl_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx
 static bool ggml_cl_fa_img_supported(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
 static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst);
 static void ggml_cl_self_check_fa(ggml_backend_t backend);
+static const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer_type_t buffer_type);
+static const char * ggml_backend_opencl_host_buffer_type_get_name(ggml_backend_buffer_type_t buft);
+static bool ggml_cl_f16_img_cpu_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
+static bool ggml_cl_f16_img_supported(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
+static bool ggml_backend_opencl_device_borrows_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool is_kq);
 #endif
@@ -175,12 +180,25 @@ static inline bool ggml_cl_sg16_family(GPU_FAMILY gpu_family) {
 //   it uses the Mali geometry.
 // - Intel and other GPUs: unmeasured; fp16 image GEMM on like Mali, activations as image2d as ML Drift does for every
 //   mobile GPU (ml_drift/cl/environment.cc, GetFastestStorageType), FA kept on.
+// - The host buffer type (hybrid with the CPU, see ggml_cl_host_alloc) is measured on Mali only; on Adreno and Intel it
+//   would move the CPU's buffers into ALLOC_HOST_PTR memory with an unmeasured cost, so it stays off there.
 struct ggml_cl_vendor_params {
     bool f16_img_gemm;  // prefill weight matmul in fp16 FMA with image activations (kernel_mul_mm_f16_img)
     bool soft_max_wg;   // prefill soft_max with the row in registers (kernel_soft_max_4_wg)
     bool flash_attn;    // report FLASH_ATTN_EXT as supported
+    bool host_buffer;   // offer the host buffer type on unified memory
+};
+
 static ggml_cl_vendor_params ggml_cl_vendor_params_for(GPU_FAMILY gpu_family) {
     switch (gpu_family) {
+        case GPU_FAMILY::MALI:    return { true,  true,  false, true  };
+        case GPU_FAMILY::ADRENO:  return { true,  true,  true,  false };
+        case GPU_FAMILY::INTEL:   return { true,  true,  true,  false };
+        case GPU_FAMILY::GENERIC: return { true,  true,  false, true  };
+        default:                  return { false, false, true,  false };
+    }
+}
+
 // Mali rejects a local size larger than the global size. The clamp gives the single partial work-group that non-uniform work-groups give elsewhere.
 static void ggml_cl_clamp_local_size(GPU_FAMILY gpu_family, cl_uint work_dim, const size_t * global_work_size, size_t * local_work_size) {
     if (gpu_family != GPU_FAMILY::MALI || local_work_size == nullptr) {
@@ -752,6 +770,10 @@ struct ggml_backend_opencl_context {
     bool f16_matmul_type[GGML_TYPE_COUNT];  // weight types the fp16 matmul passed its self-check and timing for
     bool self_checked      = false;
     bool self_check_failed = false;  // the generic kernels gave wrong results: the backend takes no operations
+    bool host_buffer    = false;     // the host buffer type is offered (unified memory, GGML_OPENCL_DISABLE_HOST_BUFFER not set)
+    bool host_offloaded = false;     // a matmul on weights in host memory was offloaded: host buffers are read in place from then on
+    bool f16_cpu_type[GGML_TYPE_COUNT] = {};  // weight types whose CPU layout passed the self-check of the fp16 matmul
+    bool cpu_layouts_checked = false;
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
@@ -1370,6 +1392,11 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_f16_dequant_q8_0 = nullptr;
     cl_kernel kernel_f16_dequant_q4_K = nullptr;
     cl_kernel kernel_f16_dequant_q6_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q4_0 = nullptr;  // the same from the CPU backend's layouts
+    cl_kernel kernel_f16_dequant_cpu_q4_1 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q8_0 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q4_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q6_K = nullptr;
     cl_mem    f16_act_image = nullptr;
     const ggml_tensor * f16_act_src = nullptr;  // src1 whose fp16 copy is in f16_act_image, set only inside a graph
     int       f16_act_image_w = 0;
@@ -4753,6 +4780,18 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                 if (err != CL_SUCCESS) {
                     *k = nullptr;
                 }
+            }
+            cl_kernel * cpu = v.second == &backend_ctx->kernel_f16_dequant_q4_0 ? &backend_ctx->kernel_f16_dequant_cpu_q4_0 :
+                              v.second == &backend_ctx->kernel_f16_dequant_q4_1 ? &backend_ctx->kernel_f16_dequant_cpu_q4_1 :
+                              v.second == &backend_ctx->kernel_f16_dequant_q8_0 ? &backend_ctx->kernel_f16_dequant_cpu_q8_0 :
+                              v.second == &backend_ctx->kernel_f16_dequant_q4_K ? &backend_ctx->kernel_f16_dequant_cpu_q4_K :
+                              v.second == &backend_ctx->kernel_f16_dequant_q6_K ? &backend_ctx->kernel_f16_dequant_cpu_q6_K : nullptr;
+            if (cpu && backend_ctx->host_buffer) {
+                *cpu = clCreateKernel(prog, "kernel_f16_dequant_cpu", &err);
+                if (err != CL_SUCCESS) {
+                    *cpu = nullptr;
+                }
+            }
             if (backend_ctx->kernel_mul_mm_f16_img == nullptr) {
                 backend_ctx->kernel_mul_mm_f16_img = clCreateKernel(prog, "kernel_mul_mm_f16_img", &err);
                 if (err != CL_SUCCESS) {
@@ -10726,6 +10765,8 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FA_TILE_MB")) {
         backend_ctx->fai_tile_bytes = (size_t)std::max(1, atoi(env)) << 20;
     }
+    backend_ctx->host_buffer = dev_ctx->host_unified_memory && ggml_cl_vendor_params_for(backend_ctx->gpu_family).host_buffer &&
+                               backend_ctx->image_support && getenv("GGML_OPENCL_DISABLE_HOST_BUFFER") == nullptr;
     std::fill(std::begin(backend_ctx->f16_matmul_type), std::end(backend_ctx->f16_matmul_type), true);
     if (const char * env = getenv("GGML_OPENCL_FUSE_MM_GLU")) {
         backend_ctx->fuse_mm_glu = atoi(env) != 0;
@@ -10861,6 +10902,96 @@ struct ggml_tensor_extra_cl {
         actual_size = 0;
     }
 };
+
+// Memory of the host buffer type: a CL_MEM_ALLOC_HOST_PTR buffer that the CPU uses through a mapping, which is undone
+// while a graph uses it (ggml_cl_host_unmap_graph, ggml_cl_host_map). The CPU backend can allocate its repacked weights
+// there (ggml_backend_cpu_repack_set_host_buffer_type), so that the prompt matmuls read the one copy of the weights.
+struct ggml_cl_host_alloc {
+    cl_mem                mem    = nullptr;
+    cl_command_queue      queue  = nullptr;
+    uint8_t *             base   = nullptr;
+    size_t                size   = 0;
+    bool                  mapped = false;
+    bool                  read_only = false;  // weights, mapped for reading only: kernels may read them while they are mapped
+    ggml_backend_buffer_t buffer = nullptr;
+    // extras of the tensors in it, so that the kernels address them as tensors of OpenCL buffers
+    std::vector<std::unique_ptr<ggml_tensor_extra_cl>> extras;
+    size_t                n_extras = 0;
+};
+
+static std::vector<ggml_cl_host_alloc *> g_cl_host_allocs;
+
+static ggml_cl_host_alloc * ggml_cl_host_find(const void * p) {
+    for (ggml_cl_host_alloc * a : g_cl_host_allocs) {
+        if ((const uint8_t *) p >= a->base && (const uint8_t *) p < a->base + a->size) {
+            return a;
+        }
+    }
+    return nullptr;
+}
+
+// the host allocation a tensor of a CPU-side buffer is in, nullptr otherwise
+static ggml_cl_host_alloc * ggml_cl_host_alloc_of(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    if (g_cl_host_allocs.empty() || buffer == nullptr || t->data == nullptr ||
+        buffer->buft->iface.get_name == ggml_backend_opencl_buffer_type_get_name) {
+        return nullptr;
+    }
+    return ggml_cl_host_find(t->data);
+}
+
+// where the data of a tensor of an OpenCL buffer or of a host allocation is: the buffer object and the offset in it
+static void ggml_cl_tensor_mem(const ggml_tensor * t, cl_mem * mem, cl_ulong * offset) {
+    if (const ggml_cl_host_alloc * a = ggml_cl_host_alloc_of(t)) {
+        *mem    = a->mem;
+        *offset = (const uint8_t *) t->data - a->base;
+        return;
+    }
+    const ggml_tensor_extra_cl * extra = (const ggml_tensor_extra_cl *) t->extra;
+    *mem    = extra->data_device;
+    *offset = extra->offset + t->view_offs;
+}
+
+// the repack buffer type of the CPU backend and the layout of a weight in it
+struct ggml_cl_cpu_repack_api {
+    ggml_backend_buffer_type_t buft = nullptr;
+    bool (*get_layout)(const ggml_tensor * t, int64_t * nrows, int64_t * interleave) = nullptr;
+    bool (*supports)(const ggml_tensor * t) = nullptr;
+};
+
+static const ggml_cl_cpu_repack_api & ggml_cl_cpu_repack() {
+    static const ggml_cl_cpu_repack_api api = [] {
+        ggml_cl_cpu_repack_api res;
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+        if (reg) {
+            auto get_buft = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_buffer_type");
+            res.buft       = get_buft ? get_buft() : nullptr;
+            res.get_layout = (decltype(res.get_layout)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_get_layout");
+            res.supports   = (decltype(res.supports))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_supports");
+        }
+        return res;
+    }();
+    return api;
+}
+
+static bool ggml_cl_in_cpu_repack(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return buffer != nullptr && ggml_cl_cpu_repack().buft != nullptr && buffer->buft == ggml_cl_cpu_repack().buft;
+}
+
+// a quantized tensor of the host buffer type that is a model weight, as opposed to a quantized cache: its buffer is marked as
+// weights, or the model is being loaded and the tensor has no data yet
+static bool ggml_cl_host_weight(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return buffer != nullptr && buffer->buft->iface.get_name == ggml_backend_opencl_host_buffer_type_get_name &&
+        t->view_src == nullptr && ggml_is_quantized(t->type) &&
+        (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || (buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY && t->data == nullptr));
+}
+
+// a weight in a layout of the CPU backend: repacked by it, or quantized in the host buffer type, where it keeps the plain blocks
+static bool ggml_cl_cpu_layout(const ggml_tensor * t) {
+    return ggml_cl_in_cpu_repack(t) || ggml_cl_host_weight(t);
+}
 
 struct ggml_tensor_extra_cl_q1_0 {
     cl_mem q = nullptr;
@@ -11723,11 +11854,17 @@ static void sync_with_other_backends(ggml_backend_t backend) {
 // allocator may place a fused op's output over a sequentially-dead input (safe for the
 // original separate kernels, but a read/write race inside one fused kernel).
 static bool ggml_cl_tensors_overlap(const ggml_tensor * x, const ggml_tensor * y) {
-    ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *)x->extra;
-    ggml_tensor_extra_cl * ey = (ggml_tensor_extra_cl *)y->extra;
-    if (!ex || !ey || ex->data_device != ey->data_device) { return false; }
-    const cl_ulong xo = ex->offset + x->view_offs, xe = xo + ggml_nbytes(x);
-    const cl_ulong yo = ey->offset + y->view_offs, ye = yo + ggml_nbytes(y);
+    // tensors of CPU-side buffers outside the host allocations have no OpenCL memory (and the CPU's repacked weights an extra of the CPU)
+    const bool hx = ggml_cl_host_alloc_of(x) != nullptr;
+    const bool hy = ggml_cl_host_alloc_of(y) != nullptr;
+    if ((!hx && (!x->extra || ggml_cl_in_cpu_repack(x))) || (!hy && (!y->extra || ggml_cl_in_cpu_repack(y)))) { return false; }
+    cl_mem mx, my;
+    cl_ulong xo, yo;
+    ggml_cl_tensor_mem(x, &mx, &xo);
+    ggml_cl_tensor_mem(y, &my, &yo);
+    if (mx != my) { return false; }
+    const cl_ulong xe = xo + ggml_nbytes(x);
+    const cl_ulong ye = yo + ggml_nbytes(y);
     return xo < ye && yo < xe;
 }
 
@@ -12833,7 +12970,79 @@ static void ggml_cl_attn_decode_fused(ggml_backend_t backend, const ggml_tensor 
 
 static bool ggml_cl_mul_mat_f16_img_multi(ggml_backend_opencl_context * backend_ctx, ggml_cgraph * cgraph, int i, std::vector<bool> & done);
 
+// Kernels must not use a buffer mapped for writing (OpenCL specification; on Mali the CPU then reads stale data): the host
+// allocations a graph uses are unmapped for it, which also makes the CPU's writes visible to the GPU. Returns whether it uses any.
+static bool ggml_cl_host_unmap_graph(const ggml_cgraph * cgraph) {
+    if (g_cl_host_allocs.empty()) {
+        return false;
+    }
+    bool used = false;
+    auto unmap = [&used](const ggml_tensor * t) {
+        ggml_cl_host_alloc * a = ggml_cl_host_alloc_of(t);
+        if (a == nullptr || a->read_only) {
+            return;
+        }
+        // weights are written only while they are loaded: from their first use on they stay mapped for reading
+        if (a->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            CL_CHECK(clEnqueueUnmapMemObject(a->queue, a->mem, a->base, 0, nullptr, nullptr));
+            cl_int err;
+            void * p = clEnqueueMapBuffer(a->queue, a->mem, CL_TRUE, CL_MAP_READ, 0, a->size, 0, nullptr, nullptr, &err);
+            CL_CHECK(err);
+            if (p != a->base) {
+                GGML_ABORT("ggml_opencl: host weights of %zu bytes were mapped again at %p instead of %p; set GGML_OPENCL_DISABLE_HOST_BUFFER=1",
+                           a->size, p, (void *) a->base);
+            }
+            a->read_only = true;
+            return;
+        }
+        used = true;
+        if (a->mapped) {
+            CL_CHECK(clEnqueueUnmapMemObject(a->queue, a->mem, a->base, 0, nullptr, nullptr));
+            a->mapped = false;
+        }
+    };
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        unmap(node);
+        for (int j = 0; j < GGML_MAX_SRC && node->src[j]; j++) {
+            unmap(node->src[j]);
+        }
+    }
+    return used;
+}
+
+// Maps the host allocations back for the CPU, after the queue has finished. The tensors in them hold CPU addresses, so a
+// mapping at another address cannot be used.
+static void ggml_cl_host_map(cl_command_queue queue) {
+    for (ggml_cl_host_alloc * a : g_cl_host_allocs) {
+        if (a->mapped || a->queue != queue) {
+            continue;
+        }
+        cl_int err;
+        void * p = clEnqueueMapBuffer(a->queue, a->mem, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, a->size, 0, nullptr, nullptr, &err);
+        CL_CHECK(err);
+        if (p != a->base) {
+            GGML_ABORT("ggml_opencl: a host buffer of %zu bytes was mapped again at %p instead of %p, the tensors in it are lost; "
+                       "set GGML_OPENCL_DISABLE_HOST_BUFFER=1", a->size, p, (void *) a->base);
+        }
+        a->mapped = true;
+    }
+}
+
+static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
+
+// a graph that uses host memory returns when it has finished, with the memory mapped for the CPU again
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    const bool host = ggml_cl_host_unmap_graph(cgraph);
+    const ggml_status status = ggml_backend_opencl_graph_compute_impl(backend, cgraph);
+    if (host) {
+        ggml_cl_host_map(backend_ctx->queue);
+    }
+    return status;
+}
+
+static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     // submit work while the rest of the graph is enqueued (Mali starts the queue only on a flush; the Arm OpenCL guide
@@ -19601,6 +19810,129 @@ static ggml_backend_buffer_type_i ggml_backend_opencl_buffer_type_interface = {
 };
 
 //
+// host buffer type: memory the CPU and the kernels share on unified memory (ggml_cl_host_alloc)
+//
+
+static void ggml_backend_opencl_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_cl_host_alloc * a = ggml_cl_host_find(buffer->context);
+    GGML_ASSERT(a != nullptr);
+    if (a->mapped) {
+        CL_CHECK(clEnqueueUnmapMemObject(a->queue, a->mem, a->base, 0, nullptr, nullptr));
+    }
+    CL_CHECK(clFinish(a->queue));
+    CL_CHECK(clReleaseMemObject(a->mem));
+    g_cl_host_allocs.erase(std::find(g_cl_host_allocs.begin(), g_cl_host_allocs.end(), a));
+    delete a;
+}
+
+static enum ggml_status ggml_backend_opencl_host_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    if (tensor->view_src != nullptr) {
+        tensor->extra = tensor->view_src->extra;
+        return GGML_STATUS_SUCCESS;
+    }
+    ggml_cl_host_alloc * a = ggml_cl_host_find(buffer->context);
+    GGML_ASSERT(a != nullptr);
+    if (a->n_extras == a->extras.size()) {
+        a->extras.push_back(std::make_unique<ggml_tensor_extra_cl>());
+    }
+    ggml_tensor_extra_cl * extra = a->extras[a->n_extras++].get();
+    extra->data_device = a->mem;
+    extra->offset      = (uint8_t *) tensor->data - a->base;
+    extra->actual_size = ggml_nbytes(tensor);
+    tensor->extra = extra;
+    return GGML_STATUS_SUCCESS;
+}
+
+static void ggml_backend_opencl_host_buffer_reset(ggml_backend_buffer_t buffer) {
+    ggml_cl_host_alloc * a = ggml_cl_host_find(buffer->context);
+    GGML_ASSERT(a != nullptr);
+    a->n_extras = 0;
+}
+
+static const char * ggml_backend_opencl_host_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+    return "OpenCL_Host";
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_t ggml_backend_opencl_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_opencl_context * backend_ctx = ggml_cl_init(buft->device);
+    size = std::max(size, (size_t) 1);
+
+    // unlike CPU memory the buffer is committed when it is created (e.g. the whole cache of a long context): what does not fit in
+    // the free memory stays in CPU memory, where the kernels do not read it in place
+    size_t free  = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(buft->device, &free, &total);
+    cl_int err = CL_OUT_OF_HOST_MEMORY;
+    cl_mem mem = size <= free ? clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, size, nullptr, &err) : nullptr;
+    void * ptr = nullptr;
+    if (err == CL_SUCCESS) {
+        ptr = clEnqueueMapBuffer(backend_ctx->queue, mem, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, size, 0, nullptr, nullptr, &err);
+        if (err != CL_SUCCESS || (uintptr_t) ptr % TENSOR_ALIGNMENT != 0) {
+            if (err == CL_SUCCESS) {
+                CL_CHECK(clEnqueueUnmapMemObject(backend_ctx->queue, mem, ptr, 0, nullptr, nullptr));
+                CL_CHECK(clFinish(backend_ctx->queue));
+            }
+            CL_CHECK(clReleaseMemObject(mem));
+            err = CL_MAP_FAILURE;
+        }
+    }
+    if (err != CL_SUCCESS) {
+        GGML_LOG_WARN("%s: no %.2f MiB of host memory (err=%d, %.2f MiB free), using CPU memory\n", __func__, size / 1024.0 / 1024.0, err,
+                      free / 1024.0 / 1024.0);
+        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
+
+    ggml_cl_host_alloc * a = new ggml_cl_host_alloc;
+    a->mem    = mem;
+    a->queue  = backend_ctx->queue;
+    a->base   = (uint8_t *) ptr;
+    a->size   = size;
+    a->mapped = true;
+    a->buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    a->buffer->buft = buft;
+    a->buffer->iface.free_buffer = ggml_backend_opencl_host_buffer_free_buffer;
+    a->buffer->iface.init_tensor = ggml_backend_opencl_host_buffer_init_tensor;
+    a->buffer->iface.reset       = ggml_backend_opencl_host_buffer_reset;
+    g_cl_host_allocs.push_back(a);
+    return a->buffer;
+}
+
+static size_t ggml_backend_opencl_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+    ggml_backend_opencl_context * backend_ctx = ggml_cl_init(buft->device);
+    return std::max((size_t) backend_ctx->alignment, (size_t) TENSOR_ALIGNMENT);
+}
+
+static size_t ggml_backend_opencl_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    return ggml_cl_init(buft->device)->max_alloc_size;
+}
+
+static bool ggml_backend_opencl_host_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    return true;
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_opencl_host_buffer_type(ggml_backend_dev_t dev) {
+    static ggml_backend_buffer_type buft = {
+        /* .iface    = */ {
+            /* .get_name         = */ ggml_backend_opencl_host_buffer_type_get_name,
+            /* .alloc_buffer     = */ ggml_backend_opencl_host_buffer_type_alloc_buffer,
+            /* .alloc_buffer_n   = */ nullptr,
+            /* .get_alignment    = */ ggml_backend_opencl_host_buffer_type_get_alignment,
+            /* .get_max_size     = */ ggml_backend_opencl_host_buffer_type_get_max_size,
+            /* .get_alloc_size   = */ nullptr,
+            /* .get_alloc_size_n = */ nullptr,
+            /* .is_host          = */ ggml_backend_opencl_host_buffer_type_is_host,
+        },
+        /* .device   = */ dev,
+        /* .context  = */ nullptr,
+    };
+    return &buft;
+}
+
+//
 // backend device
 //
 
@@ -19783,6 +20115,67 @@ static double ggml_cl_check_mul_mat(ggml_backend_t backend, ggml_type type, int 
     return result;
 }
 
+// The fp16 matmul on a [K, M] weight of buffer type buft in host memory in a layout of the CPU backend, with a [K, N] input,
+// next to the same weight in an OpenCL buffer: NMSE against the CPU, INFINITY on failure or, when the OpenCL layout also takes
+// the fp16 matmul, if the two results differ in any bit; NAN if the weight does not end up in host memory in a layout read here.
+static double ggml_cl_check_mul_mat_cpu(ggml_backend_t backend, ggml_type type, ggml_backend_buffer_type_t buft, int K, int M, int N) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    ggml_init_params params = { 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, K, M);
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (buf_w) {
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    ggml_tensor * w_cl = ggml_new_tensor_2d(ctx, type, K, M);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_tensor * y    = ggml_mul_mat(ctx, w, x);
+    ggml_tensor * y_cl = ggml_mul_mat(ctx, w_cl, x);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    ggml_build_forward_expand(gf, y_cl);
+    ggml_backend_buffer_t buf = buf_w ? ggml_backend_alloc_ctx_tensors(ctx, backend) : nullptr;
+    double result = INFINITY;
+    if (buf) {
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_cl_check_fill(w,    2, 0.05f);
+        ggml_cl_check_fill(w_cl, 2, 0.05f);
+        ggml_cl_check_fill(x,    1, 1.0f);
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        if (!ggml_cl_f16_img_cpu_ok(backend_ctx, y)) {
+            result = NAN;
+        } else if (ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS) {
+            std::vector<float> f((size_t)K*M);
+            for (size_t i = 0; i < f.size(); i++) {
+                f[i] = ggml_cl_check_value((uint32_t)i, 2) * 0.05f;
+            }
+            std::vector<uint8_t> wq(ggml_row_size(type, K)*M);
+            std::vector<float>   wf((size_t)K*M);
+            ggml_quantize_chunk(type, f.data(), wq.data(), 0, M, K, nullptr);
+            ggml_get_type_traits(type)->to_float(wq.data(), wf.data(), (int64_t)K*M);
+            const std::vector<float> xf = ggml_cl_check_get(x);
+            const std::vector<float> yf = ggml_cl_check_get(y);
+            std::vector<double> ref((size_t)M*N);
+            for (int t = 0; t < N; t++) {
+                for (int o = 0; o < M; o++) {
+                    double sum = 0.0;
+                    for (int k = 0; k < K; k++) {
+                        sum += (double)wf[(size_t)o*K + k] * xf[(size_t)t*K + k];
+                    }
+                    ref[(size_t)t*M + o] = sum;
+                }
+            }
+            result = ggml_cl_check_nmse(yf, ref);
+            if (ggml_cl_f16_img_supported(backend_ctx, y_cl) && ggml_cl_check_get(y_cl) != yf) {
+                GGML_LOG_WARN("ggml_opencl: fp16 matmul on %s weights in the CPU's layout differs from the OpenCL layout\n", ggml_type_name(type));
+                result = INFINITY;
+            }
+        }
+        ggml_backend_buffer_free(buf);
+    }
+    if (buf_w) {
+        ggml_backend_buffer_free(buf_w);
+    }
     ggml_free(ctx);
     return result;
 }
@@ -20005,8 +20398,30 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
     GGML_LOG_INFO("ggml_opencl: self-check of the generic paths took %.1f ms\n", (ggml_time_us() - t0)/1000.0);
 }
 
+// The fp16 matmul on weights in the CPU's layouts in host memory, checked once the CPU has repacked weights into it (a model
+// with no layer on the GPU); until then, and for a type that fails, those weights stay on the CPU.
+static void ggml_cl_self_check_cpu_layouts(ggml_backend_t backend) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    if (backend_ctx->cpu_layouts_checked || !ggml_backend_opencl_device_borrows_buft(backend->device, nullptr)) {
+        return;
+    }
+    backend_ctx->cpu_layouts_checked = true;
+    if (backend_ctx->kernel_mul_mm_f16_img == nullptr || backend_ctx->disable_f16_matmul || backend_ctx->self_check_failed) {
+        return;
+    }
     static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K };
     for (ggml_type t : types) {
+        backend_ctx->f16_cpu_type[t] = true;
+        ggml_backend_buffer_type_t buft = t == GGML_TYPE_Q4_1 ? ggml_backend_opencl_host_buffer_type(backend->device) : ggml_cl_cpu_repack().buft;
+        const double err = ggml_cl_check_mul_mat_cpu(backend, t, buft, 256, 64, 40);
+        backend_ctx->f16_cpu_type[t] = err < 1e-3;
+        if (!std::isnan(err) && !(err < 1e-3)) {
+            GGML_LOG_WARN("ggml_opencl: fp16 matmul on %s weights in the CPU's layout failed its self-check on %s, they stay on the CPU\n",
+                          ggml_type_name(t), backend_ctx->device_name.c_str());
+        }
+    }
+}
+
 static ggml_backend_t ggml_backend_opencl_device_init(ggml_backend_dev_t dev, const char * params) {
     ggml_backend_opencl_context * backend_ctx = ggml_cl_init(dev);
     // Getting a new reference to the backend, increase ref_count
@@ -20022,6 +20437,7 @@ static ggml_backend_t ggml_backend_opencl_device_init(ggml_backend_dev_t dev, co
     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) dev->context;
     ggml_opencl_print_backend_info(dev_ctx);
     ggml_cl_self_check(backend);
+    ggml_cl_self_check_cpu_layouts(backend);
     return backend;
 
     GGML_UNUSED(params);
@@ -20047,14 +20463,91 @@ static ggml_backend_buffer_t ggml_backend_opencl_device_buffer_from_ptr(ggml_bac
     return nullptr;
 }
 
+// the host buffer type is offered by the first device only
+static bool ggml_cl_host_buffer_dev(ggml_backend_dev_t dev) {
+    return !g_ggml_backend_opencl_devices.empty() && dev == &g_ggml_backend_opencl_devices[0] && ggml_cl_init(dev)->host_buffer &&
+           ggml_cl_cpu_repack().buft != nullptr;
+}
+
+static ggml_backend_buffer_type_t ggml_backend_opencl_device_get_host_buffer_type(ggml_backend_dev_t dev) {
+    return ggml_cl_host_buffer_dev(dev) ? ggml_backend_opencl_host_buffer_type(dev) : nullptr;
+}
+
 static bool ggml_backend_opencl_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    ggml_cl_init(dev);
+    ggml_backend_opencl_context * backend_ctx = ggml_cl_init(dev);
+    if (backend_ctx->host_buffer) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const ggml_tensor * src = op->src[i];
+            const ggml_backend_buffer_t buffer = src ? (src->view_src ? src->view_src->buffer : src->buffer) : nullptr;
+            if (buffer == nullptr) {
+                continue;
+            }
+            // the CPU's repacked weights are read only by the fp16 matmul
+            if (buffer->buft == ggml_cl_cpu_repack().buft) {
+                return i == 0 && ggml_cl_f16_img_cpu_ok(backend_ctx, op);
+            }
+            // quantized weights in the host buffer type keep the plain blocks, which only the fp16 matmul reads, and only for
+            // types the CPU does not repack (the loader then gives those to the CPU repack)
+            if (ggml_cl_host_weight(src)) {
+                if (i != 0 || op->op != GGML_OP_MUL_MAT || (ggml_cl_cpu_repack().supports && ggml_cl_cpu_repack().supports(src))) {
+                    return false;
+                }
+                // while the model loads (no data yet), whether the kernels exist decides
+                if (src->data == nullptr) {
+                    return src->type == GGML_TYPE_Q4_1 && !backend_ctx->disable_f16_matmul &&
+                           ggml_cl_vendor_params_for(backend_ctx->gpu_family).f16_img_gemm;
+                }
+                return ggml_cl_f16_img_cpu_ok(backend_ctx, op);
+            }
+        }
+    }
     return ggml_opencl_supports_op(dev, op);
 }
 
+// a prompt matmul on weights in host memory in the CPU's layouts is worth running here: the GPU then takes the whole layer chain
+static bool ggml_backend_opencl_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    if (!ggml_cl_host_buffer_dev(dev) || op->op != GGML_OP_MUL_MAT || !ggml_cl_cpu_layout(op->src[0])) {
         return false;
     }
+    // measured on Mali-G715 with Qwen3-0.6B Q4_0: the layer chain on the GPU is 2.7x slower than the CPU at 32 tokens and as fast at 128
+    static const int min_batch = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 128;
+    ggml_backend_opencl_context * backend_ctx = ggml_cl_init(dev);
+    // no lower limit on the size of the weight: a layer runs here as a chain, and a matmul that stayed on the CPU would cut it
+    if (op->src[1]->ne[1] < min_batch || !ggml_cl_f16_img_cpu_ok(backend_ctx, op)) {
+        return false;
+    }
+    backend_ctx->host_offloaded = true;
+    return true;
+}
+
+// the device reads the host buffer type and the CPU's repacked weights in host memory in place, while the ops on them
+// stay on the CPU unless offloaded; buft nullptr: whether some repacked weights are in host memory
+static bool ggml_backend_opencl_device_borrows_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    if (!ggml_cl_host_buffer_dev(dev)) {
+        return false;
+    }
+    if (buft == nullptr) {
+        for (const ggml_cl_host_alloc * a : g_cl_host_allocs) {
+            if (a->buffer->buft == ggml_cl_cpu_repack().buft) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return buft == ggml_backend_opencl_host_buffer_type(dev) || buft == ggml_cl_cpu_repack().buft;
+}
+
+static bool ggml_backend_opencl_device_borrows_host_alloc(ggml_backend_dev_t dev) {
+    return ggml_cl_host_buffer_dev(dev);
+}
+
 static bool ggml_backend_opencl_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    // the host buffer type is read in place once matmuls on the CPU's weights run here, before that its tensors are copied as before
+    if (ggml_cl_host_buffer_dev(dev) && (buft == ggml_cl_cpu_repack().buft ||
+        (buft == ggml_backend_opencl_host_buffer_type(dev) && ggml_cl_init(dev)->host_offloaded))) {
+        return true;
+    }
+
     // Check 'dev' and 'buffer_type' are not objects belonging to this backend.
     if (dev->iface.get_name != ggml_backend_opencl_device_get_name ||
         buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name) {
@@ -20077,11 +20570,11 @@ struct ggml_backend_device_i ggml_backend_opencl_device_i = {
     /* .get_props            = */ ggml_backend_opencl_device_get_props,
     /* .init_backend         = */ ggml_backend_opencl_device_init,
     /* .get_buffer_type      = */ ggml_backend_opencl_device_get_buffer_type,
-    /* .get_host_buffer_type = */ NULL,
+    /* .get_host_buffer_type = */ ggml_backend_opencl_device_get_host_buffer_type,
     /* .buffer_from_host_ptr = */ ggml_backend_opencl_device_buffer_from_ptr,
     /* .supports_op          = */ ggml_backend_opencl_device_supports_op,
     /* .supports_buft        = */ ggml_backend_opencl_device_supports_buft,
-    /* .offload_op           = */ NULL,
+    /* .offload_op           = */ ggml_backend_opencl_device_offload_op,
     /* .event_new            = */ NULL,
     /* .event_free           = */ NULL,
     /* .event_synchronize    = */ NULL,
@@ -20111,11 +20604,23 @@ static ggml_backend_dev_t ggml_backend_opencl_reg_device_get(ggml_backend_reg_t 
     GGML_UNUSED(index);
 }
 
+static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_dev_borrows_buft") == 0) {
+        return (void *) (ggml_backend_dev_borrows_buft_t) ggml_backend_opencl_device_borrows_buft;
+    }
+    if (strcmp(name, "ggml_backend_dev_borrows_host_alloc") == 0) {
+        return (void *) (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_opencl_device_borrows_host_alloc;
+    }
+    return nullptr;
+
+    GGML_UNUSED(reg);
+}
+
 static struct ggml_backend_reg_i ggml_backend_opencl_reg_i = {
     /* .get_name         = */ ggml_backend_opencl_reg_get_name,
     /* .device_count     = */ ggml_backend_opencl_reg_device_count,
     /* .device_get       = */ ggml_backend_opencl_reg_device_get,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_opencl_reg_get_proc_address,
 };
 
 ggml_backend_reg_t ggml_backend_opencl_reg(void) {
@@ -22110,6 +22615,10 @@ static bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor) {
     if (tensor == nullptr || tensor->type != GGML_TYPE_Q8_0 || tensor->buffer == nullptr) {
         return false;
     }
+    // a tensor in memory shared with the CPU keeps the plain blocks, and its buffer is not one of this backend
+    if (tensor->buffer->buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name) {
+        return false;
+    }
     auto * ctx = (ggml_backend_opencl_buffer_context *) tensor->buffer->context;
     if (ctx == nullptr) {
         return false;
@@ -22122,6 +22631,10 @@ static bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor) {
 // we store SOA'ed tensors in a map in set_tensor, check against that map
 static bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor) {
     if (tensor == nullptr || tensor->type != GGML_TYPE_Q4_0 || tensor->buffer == nullptr) {
+        return false;
+    }
+    // a tensor in memory shared with the CPU keeps the plain blocks, and its buffer is not one of this backend
+    if (tensor->buffer->buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name) {
         return false;
     }
     auto * ctx = (ggml_backend_opencl_buffer_context *) tensor->buffer->context;
@@ -36113,9 +36626,76 @@ static cl_kernel ggml_cl_f16_dequant_args(ggml_backend_opencl_context * backend_
     }
 }
 
+// the dequantize kernel for a weight in host memory in a layout of the CPU backend, nullptr if there is none or it failed the self-check
+static cl_kernel ggml_cl_f16_dequant_cpu_kernel(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0) {
+    if (!backend_ctx->f16_cpu_type[src0->type] || src0->view_src != nullptr || ggml_cl_host_alloc_of(src0) == nullptr) {
+        return nullptr;
+    }
+    if (!ggml_cl_in_cpu_repack(src0)) {
+        return src0->type == GGML_TYPE_Q4_1 && ggml_cl_cpu_layout(src0) ? backend_ctx->kernel_f16_dequant_cpu_q4_1 : nullptr;
+    }
+    int64_t nrows = 0;
+    int64_t interleave = 0;
+    if (ggml_cl_cpu_repack().get_layout == nullptr || !ggml_cl_cpu_repack().get_layout(src0, &nrows, &interleave) || interleave != 8) {
+        return nullptr;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0: return nrows == 4 ? backend_ctx->kernel_f16_dequant_cpu_q4_0 : nullptr;
+        case GGML_TYPE_Q8_0: return nrows == 4 ? backend_ctx->kernel_f16_dequant_cpu_q8_0 : nullptr;
+        case GGML_TYPE_Q4_K: return nrows == 8 ? backend_ctx->kernel_f16_dequant_cpu_q4_K : nullptr;
+        case GGML_TYPE_Q6_K: return nrows == 8 ? backend_ctx->kernel_f16_dequant_cpu_q6_K : nullptr;
+        default:             return nullptr;
+    }
+}
+
+// the shapes the fp16 matmul takes, the tensors may not be allocated yet
+static bool ggml_cl_f16_img_shape_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return dst->op == GGML_OP_MUL_MAT && backend_ctx->kernel_mul_mm_f16_img != nullptr && backend_ctx->kernel_f16_act_to_image != nullptr &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_prec_get_src(dst, 1) != GGML_PREC_F16 &&
+        src1->ne[1] >= 32 && src0->ne[1] % 16 == 0 && src0->ne[0] % 32 == 0 &&
+        src0->ne[2]*src0->ne[3] == 1 && src1->ne[2]*src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
+}
+
+// a matmul on a weight in a layout of the CPU backend, which only the fp16 matmul reads: it must not fall back (see ggml_cl_mul_mat)
+static bool ggml_cl_f16_img_cpu_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    return !backend_ctx->disable_f16_matmul && !backend_ctx->self_check_failed && ggml_cl_f16_img_shape_ok(backend_ctx, dst) &&
+        ggml_cl_f16_dequant_cpu_kernel(backend_ctx, dst->src[0]) != nullptr &&
+        (size_t) dst->src[1]->ne[1] <= backend_ctx->image2d_max_width && (size_t) dst->src[1]->ne[0]/4 <= backend_ctx->image2d_max_height;
+}
+
 static bool ggml_cl_f16_img_supported(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+    if (!ggml_cl_f16_img_shape_ok(backend_ctx, dst)) {
+        return false;
+    }
+    if (ggml_cl_cpu_layout(src0)) {
+        if (!ggml_cl_f16_img_cpu_ok(backend_ctx, dst)) {
+            return false;
+        }
+    } else {
+        cl_mem args[5];
+        if (!backend_ctx->f16_matmul_type[src0->type] || ggml_cl_f16_dequant_args(backend_ctx, src0, args) == nullptr) {
+            return false;
+        }
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+        // these weights are kept in the Adreno layouts, which the dequantize kernel does not read
+        if (backend_ctx->gpu_family == ADRENO && use_adreno_kernels(backend_ctx, src0)) {
+            return false;
+        }
+#endif
+    }
+    cl_mem mem;
+    cl_ulong offset1;
+    cl_ulong offsetd;
+    ggml_cl_tensor_mem(src1, &mem, &offset1);
+    ggml_cl_tensor_mem(dst, &mem, &offsetd);
+    return offset1 % 16 == 0 && offsetd % 16 == 0;
+}
+
 // fp16 copy of src1 in the activation image, skipped when the image already holds it
 static bool ggml_cl_f16_img_act(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src1, const ggml_tensor * t) {
     const int n  = src1->ne[1];
@@ -36174,6 +36754,18 @@ static void ggml_cl_f16_img_dequant(ggml_backend_opencl_context * backend_ctx, c
     const cl_ulong dst_off = (cl_ulong)dst_row*(k/4);
     size_t global[] = { (size_t)CEIL_DIV(rows/4, 16)*16, (size_t)CEIL_DIV(k/32, 4)*4 };
     size_t local[]  = { 16, 4 };
+    if (ggml_cl_cpu_layout(src0)) {
+        cl_kernel dequant = ggml_cl_f16_dequant_cpu_kernel(backend_ctx, src0);
+        cl_mem   mem;
+        cl_ulong off;
+        ggml_cl_tensor_mem(src0, &mem, &off);
+        CL_CHECK(clSetKernelArg(dequant, 0, sizeof(cl_mem),   &mem));
+        CL_CHECK(clSetKernelArg(dequant, 1, sizeof(cl_ulong), &off));
+        CL_CHECK(clSetKernelArg(dequant, 2, sizeof(cl_mem),   &backend_ctx->prealloc_f16_weights.buffer));
+        CL_CHECK(clSetKernelArg(dequant, 3, sizeof(cl_ulong), &dst_off));
+        CL_CHECK(clSetKernelArg(dequant, 4, sizeof(int),      &k));
+        CL_CHECK(clSetKernelArg(dequant, 5, sizeof(int),      &row0));
+        CL_CHECK(clSetKernelArg(dequant, 6, sizeof(int),      &rows));
         backend_ctx->enqueue_ndrange_kernel(dequant, 2, global, local, t);
         return;
     }
@@ -36469,6 +37061,14 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
     const enum ggml_type src1t = src1->type;
 
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    // weights in the CPU's layouts are read only by the fp16 matmul (ggml_cl_f16_img_cpu_ok in supports_op)
+    if (ggml_cl_cpu_layout(src0)) {
+        if (!ggml_cl_mul_mat_f16_img(backend_ctx, dst)) {
+            GGML_ABORT("%s: the fp16 matmul did not take %s, whose weight is in a layout of the CPU backend", __func__, dst->name);
+        }
+        return;
+    }
 
     if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, dst)) {
         ggml_cl_fwht(backend, src1, dst);
