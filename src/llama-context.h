@@ -456,6 +456,10 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // llama_kv_cache_storage_epoch() when the previous graph was built, and when the compute buffers were reserved
+    uint64_t kv_storage_epoch_prev    = 0;
+    uint64_t kv_storage_epoch_reserve = 0;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

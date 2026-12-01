@@ -2995,6 +2995,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 
     // without op_offload the cache of CPU layers stays in CPU memory
     llama_kv_cache_set_host_buffer_borrowing(cparams.op_offload);
+    llama_kv_cache_set_growable(false);
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
     if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
@@ -3582,6 +3583,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 
+                        // nothing else is sized after this cache, so it may grow with use
+                        llama_kv_cache_set_growable(true);
+
                         res = new llama_kv_cache(
                                 *this,
                                 params.no_alloc,
@@ -3599,6 +3603,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 filter,
                                 nullptr,
                                 nullptr);
+
+                        llama_kv_cache_set_growable(false);
                     }
                 }
             }
