@@ -145,8 +145,14 @@ enum GPU_FAMILY {
     ADRENO,
     INTEL,
     MALI,
+    GENERIC,  // other GPUs that pass the capability checks: 16-wide subgroups, fp16, OpenCL 2.0+
     UNKNOWN,
 };
+
+// Mali and the other GPUs without vendor kernels here run the kernel variants for 16-wide subgroups
+static inline bool ggml_cl_sg16_family(GPU_FAMILY gpu_family) {
+    return gpu_family == GPU_FAMILY::MALI || gpu_family == GPU_FAMILY::GENERIC;
+}
 
 // Mali rejects a local size larger than the global size. The clamp gives the single partial work-group that non-uniform work-groups give elsewhere.
 static void ggml_cl_clamp_local_size(GPU_FAMILY gpu_family, cl_uint work_dim, const size_t * global_work_size, size_t * local_work_size) {
@@ -1711,7 +1717,7 @@ struct ggml_backend_opencl_context {
 
 // Mali has 16-wide subgroups like Intel and uses the Intel kernel variants.
 static inline bool use_intel_kernels(const ggml_backend_opencl_context * backend_ctx) {
-    return backend_ctx->gpu_family == INTEL || backend_ctx->gpu_family == MALI;
+    return backend_ctx->gpu_family == INTEL || ggml_cl_sg16_family(backend_ctx->gpu_family);
 }
 
 // All registered devices with a default device in the front.
@@ -2682,8 +2688,9 @@ static std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_conte
         compile_opts += " -qcom-enable-large-buffer ";
     }
 
-    // Mali cannot require a subgroup size, ggml_opencl_is_device_supported accepts only Mali GPUs with 16-wide subgroups.
-    if (backend_ctx->gpu_family == MALI) {
+    // Mali and other non-Intel GPUs cannot require a subgroup size, ggml_opencl_is_device_supported accepts them only
+    // with 16-wide subgroups, so they build the 16-wide Intel variants.
+    if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         compile_opts += " -DINTEL_GPU=1 -DREQD_SUBGROUP_SIZE_16= -DREQD_SUBGROUP_SIZE_32=";
     }
 
@@ -2711,10 +2718,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("add.cl");
 #endif
-        // the f16 test tolerance needs a single rounding on Mali
-        const std::string add_opts = backend_ctx->gpu_family == MALI ? compile_opts + " -DADD_F16_IN_F32" : compile_opts;
         backend_ctx->program_add =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), add_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->kernel_add         = clCreateKernel(backend_ctx->program_add, "kernel_add", &err), err));
         CL_CHECK((backend_ctx->kernel_add_row     = clCreateKernel(backend_ctx->program_add, "kernel_add_row", &err), err));
@@ -5790,9 +5795,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 
         const int gdn_sizes[4] = { 16, 32, 64, 128 };
         const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 :
-                          backend_ctx->gpu_family == GPU_FAMILY::MALI ? 16 : -1;
+                          ggml_cl_sg16_family(backend_ctx->gpu_family) ? 16 : -1;
         if (sg_size < 0) {
-            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and Mali are supported.\n");
+            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and GPUs with 16-wide subgroups are supported.\n");
             exit(1);
         }
 
@@ -10217,18 +10222,18 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         }
     } else if (strstr(dev_ctx->device_name.c_str(), "Intel")) {
         dev_ctx->gpu_family = GPU_FAMILY::INTEL;
-    } else if (strstr(dev_ctx->device_name.c_str(), "Mali")) {
-        // opt-in: on Mali the prompt runs faster than on the CPU, but generation is about half as fast
-        if (getenv("GGML_OPENCL_MALI") == nullptr) {
-            GGML_LOG_INFO("ggml_opencl: Mali GPU '%s' is opt-in, set GGML_OPENCL_MALI=1 to use it\n", dev_ctx->device_name.c_str());
+    } else {
+        // opt-in: on these GPUs (measured on Mali) the prompt runs faster than on the CPU, but generation is slower,
+        // so the GPU is not picked silently
+        const bool mali = strstr(dev_ctx->device_name.c_str(), "Mali") != nullptr;
+        if (getenv("GGML_OPENCL_ALLOW_ALL_GPUS") == nullptr && !(mali && getenv("GGML_OPENCL_MALI") != nullptr)) {
+            GGML_LOG_INFO("ggml_opencl: GPU '%s' is opt-in (generation was slower than on the CPU on the phones measured), "
+                "set GGML_OPENCL_ALLOW_ALL_GPUS=1%s to use it\n",
+                dev_ctx->device_name.c_str(), mali ? " (or GGML_OPENCL_MALI=1)" : "");
             dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
             return false;
         }
-        dev_ctx->gpu_family = GPU_FAMILY::MALI;
-    } else {
-        GGML_LOG_WARN("ggml_opencl: unsupported GPU '%s'.\n", dev_ctx->device_name.c_str());
-        dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
-        return false;
+        dev_ctx->gpu_family = mali ? GPU_FAMILY::MALI : GPU_FAMILY::GENERIC;
     }
 
     ggml_cl_version platform_version = get_opencl_platform_version(dev_ctx->platform);
@@ -10271,11 +10276,12 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         return false;
     }
 
-    // Mali uses the 16-wide Intel kernel variants, Bifrost GPUs have 4 or 8-wide subgroups
-    if (dev_ctx->gpu_family == GPU_FAMILY::MALI) {
+    // GPUs without vendor kernels here run the 16-wide Intel kernel variants, so their subgroups must be 16 wide
+    // (Mali Bifrost has 4 or 8-wide subgroups)
+    if (ggml_cl_sg16_family(dev_ctx->gpu_family)) {
         const size_t subgroup_size = ggml_opencl_get_subgroup_size(dev_ctx, opencl_c_version);
         if (subgroup_size != 16) {
-            GGML_LOG_WARN("ggml_opencl: Mali GPU with subgroup size %zu is not supported, 16 is required\n", subgroup_size);
+            GGML_LOG_WARN("ggml_opencl: GPU with subgroup size %zu is not supported, 16 is required\n", subgroup_size);
             return false;
         }
     }
@@ -12392,7 +12398,7 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
     size_t sgs;
     if (backend_ctx->gpu_family == ADRENO) sgs = 64;
     else if (backend_ctx->gpu_family == INTEL) sgs = 32;
-    else if (backend_ctx->gpu_family == MALI) sgs = 16;
+    else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) sgs = 16;
     else GGML_ASSERT(false && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_rms_norm_mul_add;
@@ -12489,7 +12495,7 @@ static bool ggml_cl_q4_0_gemv_multi(ggml_backend_t backend, ggml_cgraph * cgraph
         return false;
     }
 
-    // N_DST = 8 rows per 16-wide subgroup and work-group, as in the single-matrix dispatch
+    // N_DST = 8 rows per subgroup and work-group (16-wide, 64-wide on Adreno), as in the single-matrix dispatch
     int groups[3] = { 0, 0, 0 };
     for (int m = 0; m < n; m++) {
         groups[m] = CEIL_DIV(mats[m]->src[0]->ne[1], 8);
@@ -21685,7 +21691,7 @@ static void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, c
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
-    } else if (backend_ctx->gpu_family == MALI) {
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
@@ -21774,7 +21780,7 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * 
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
-    } else if (backend_ctx->gpu_family == MALI) {
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
@@ -21858,7 +21864,7 @@ static void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm
     size_t sgs;
     if (backend_ctx->gpu_family == ADRENO) sgs = 64;
     else if (backend_ctx->gpu_family == INTEL) sgs = 32;
-    else if (backend_ctx->gpu_family == MALI) sgs = 16;
+    else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) sgs = 16;
     else GGML_ASSERT(false && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_norm_mul_add;
@@ -21991,7 +21997,7 @@ static void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0,
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
-    } else if (backend_ctx->gpu_family == MALI) {
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
@@ -22038,7 +22044,7 @@ static void ggml_cl_l2_norm(ggml_backend_t backend, const ggml_tensor * src0, co
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
-    } else if (backend_ctx->gpu_family == MALI) {
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
@@ -35912,7 +35918,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                     static const bool mm_force_l4_on = (mm_force_l4_env != nullptr && mm_force_l4_env[0] != '0');
                     // the x8/y8 variants stage src1 with one load per lane of a 64-wide subgroup
                     const bool can_multi_out = !mm_force_l4_on && ne11 == 1 && ne01 >= 64 && ne01 % 8 == 0 &&
-                                               backend_ctx->gpu_family != MALI;
+                                               !ggml_cl_sg16_family(backend_ctx->gpu_family);
                     // paired-K-row variant that doubles per-wave-cycle
                     static const char * mm_kq_pair_env = getenv("GGML_OPENCL_MM_KQ_PAIR");
                     static const bool mm_kq_pair_on = (mm_kq_pair_env != nullptr && mm_kq_pair_env[0] != '0');
@@ -41069,7 +41075,7 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
     }
     else if (backend_ctx->gpu_family == ADRENO) {
         nth = 64;
-    } else if (backend_ctx->gpu_family == MALI) {
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         nth = MIN(16, ne00);
     } else {
         GGML_ASSERT(false && "TODO: Unknown GPU");
@@ -42549,9 +42555,9 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
 
     // Subgroup size is 64 for Adreno, 32 for Intel and 16 for Mali
     const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 :
-                          backend_ctx->gpu_family == GPU_FAMILY::MALI ? 16 : -1;
+                          ggml_cl_sg16_family(backend_ctx->gpu_family) ? 16 : -1;
     if (sg_size < 0) {
-        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and Mali are supported.\n");
+        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and GPUs with 16-wide subgroups are supported.\n");
         exit(1);
     }
 

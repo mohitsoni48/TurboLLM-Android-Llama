@@ -82,18 +82,11 @@ kernel void kernel_add_row(
     dst[gid] = src0[gid] + src1[idx1];
 }
 
-// ADD_F16_IN_F32 adds the f16 kernels in float and rounds once, like the CPU backend
-#ifdef ADD_F16_IN_F32
+// the f16 kernels add in float and round once, like the CPU backend
 #define ADD_T       float
 #define ADD_T4      float4
 #define TO_ADD_T    convert_float
 #define TO_ADD_T4   convert_float4
-#else
-#define ADD_T       half
-#define ADD_T4      half4
-#define TO_ADD_T    convert_half
-#define TO_ADD_T4   convert_half4
-#endif
 
 kernel void kernel_add_f16(
         global char * src0,
