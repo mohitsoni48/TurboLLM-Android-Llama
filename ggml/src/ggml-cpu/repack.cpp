@@ -4743,6 +4743,16 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         const int64_t max_nchunk = (nr0 + min_chunk_size - 1) / min_chunk_size;
         nchunk0                  = MIN(nchunk0, max_nchunk);
 
+        // prompts: the last quarter of the rows in chunks a quarter the size of the others, in units of NB_COLS rows, so
+        // that threads on cores of different speed finish together (the rows and their results do not change)
+        const int64_t nunits = (nr0 + NB_COLS - 1) / NB_COLS;
+        const bool    guided = ne11 > 1 && nth > 1 && !disable_chunking && nunits >= 16 * nth;
+        const int64_t n_big  = 3 * nth;
+        const int64_t u_big  = nunits - nunits / 4;
+        if (guided) {
+            nchunk0 = n_big + 4 * nth;
+        }
+
         if (ith == 0) {
             // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
             ggml_threadpool_chunk_set(params->threadpool, nth);
@@ -4759,6 +4769,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
             int64_t src0_start = dr0 * ith0;
             int64_t src0_end   = MIN(src0_start + dr0, nr0);
+            if (guided) {
+                const int64_t u0 = ith0 < n_big ? u_big * ith0 / n_big : u_big + (nunits - u_big) * (ith0 - n_big) / (nchunk0 - n_big);
+                const int64_t u1 = ith0 < n_big ? u_big * (ith0 + 1) / n_big : u_big + (nunits - u_big) * (ith0 + 1 - n_big) / (nchunk0 - n_big);
+                src0_start = u0 * NB_COLS;
+                src0_end   = MIN(u1 * NB_COLS, nr0);
+            }
 
             // full-plane range for src1
             int64_t src1_start = ith1 * ne11;
