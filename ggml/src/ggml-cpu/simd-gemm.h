@@ -53,7 +53,34 @@ static inline void simd_gemm_ukernel(
         }
     }
 
-    for (int64_t kk = 0; kk < K; kk++) {
+    int64_t kk = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // A in vectors of 4 steps of kk and an FMA by lane: one load of A per 4 steps instead of 4, the same FMAs in the same order
+    for (; kk + 4 <= K; kk += 4) {
+        float32x4_t Av[RM];
+        for (int64_t i = 0; i < RM; i++) {
+            Av[i] = vld1q_f32(A + i * K + kk);
+        }
+#define GEMM_LANE_STEP(L)                                                       \
+        {                                                                       \
+            GEMM_F32_VEC Bv[RN];                                                \
+            for (int r = 0; r < RN; r++) {                                      \
+                Bv[r] = GEMM_F32_VEC_LOAD(B + (kk + L) * N + r * KN);           \
+            }                                                                   \
+            for (int64_t i = 0; i < RM; i++) {                                  \
+                for (int r = 0; r < RN; r++) {                                  \
+                    acc[i][r] = vfmaq_laneq_f32(acc[i][r], Bv[r], Av[i], L);    \
+                }                                                               \
+            }                                                                   \
+        }
+        GEMM_LANE_STEP(0)
+        GEMM_LANE_STEP(1)
+        GEMM_LANE_STEP(2)
+        GEMM_LANE_STEP(3)
+#undef GEMM_LANE_STEP
+    }
+#endif
+    for (; kk < K; kk++) {
         GEMM_F32_VEC Bv[RN];
         for (int r = 0; r < RN; r++) {
             Bv[r] = GEMM_F32_VEC_LOAD(B + kk * N + r * KN);
