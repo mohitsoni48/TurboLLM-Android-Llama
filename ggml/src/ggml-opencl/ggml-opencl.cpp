@@ -20732,6 +20732,54 @@ ggml_backend_reg_t ggml_backend_opencl_reg(void) {
 
 GGML_BACKEND_DL_IMPL(ggml_backend_opencl_reg)
 
+#ifdef GGML_OPENCL_VARIANT
+// A plugin build with the Adreno kernels, which refuse other GPUs, also has ggml-opencl-generic without them. The loader loads
+// the generic variant if it scores above 0, and otherwise the plain ggml-opencl if that scores. The generic variant scores GPUs
+// that are not Adreno, and 0 if an Adreno is present, which keeps the Adreno kernels for it; the plain one scores an Adreno
+// (same name test as ggml_opencl_is_device_supported). No GPU: neither loads.
+static int ggml_backend_opencl_score() {
+    cl_uint n_platforms = 0;
+    if (clGetPlatformIDs(0, nullptr, &n_platforms) != CL_SUCCESS || n_platforms == 0) {
+        return 0;
+    }
+    std::vector<cl_platform_id> platforms(n_platforms);
+    if (clGetPlatformIDs(n_platforms, platforms.data(), nullptr) != CL_SUCCESS) {
+        return 0;
+    }
+    bool adreno = false;
+    bool other  = false;
+    for (cl_platform_id platform : platforms) {
+        cl_uint n_devices = 0;
+        if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 0, nullptr, &n_devices) != CL_SUCCESS || n_devices == 0) {
+            continue;
+        }
+        std::vector<cl_device_id> devices(n_devices);
+        if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, n_devices, devices.data(), nullptr) != CL_SUCCESS) {
+            continue;
+        }
+        for (cl_device_id device : devices) {
+            char name[256]    = {};
+            char version[256] = {};
+            clGetDeviceInfo(device, CL_DEVICE_NAME,    sizeof(name) - 1,    name,    nullptr);
+            clGetDeviceInfo(device, CL_DEVICE_VERSION, sizeof(version) - 1, version, nullptr);
+            if (strstr(name, "Adreno") || strstr(name, "Qualcomm") || strstr(version, "Adreno")) {
+                adreno = true;
+            } else {
+                other = true;
+            }
+        }
+    }
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    const bool adreno_variant = true;
+#else
+    const bool adreno_variant = false;
+#endif
+    return adreno_variant ? (adreno ? 20 : 0) : (other && !adreno ? 10 : 0);
+}
+
+GGML_BACKEND_DL_SCORE_IMPL(ggml_backend_opencl_score)
+#endif
+
 //------------------------------------------------------------------------------
 // Debugging utils
 //------------------------------------------------------------------------------
