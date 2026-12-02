@@ -187,15 +187,19 @@ struct ggml_cl_vendor_params {
     bool soft_max_wg;   // prefill soft_max with the row in registers (kernel_soft_max_4_wg)
     bool flash_attn;    // report FLASH_ATTN_EXT as supported
     bool host_buffer;   // offer the host buffer type on unified memory
+    bool finish_sync;   // wait for the queue by clFinish: on Mali a barrier and its event take a GPU round trip also when the queue is idle
+    bool async_input;   // the scheduler writes the host inputs of a split without waiting, then waits once (fast_async_host_input)
+    bool f16_img_tb4;   // the fp16 weight matmul with 4 tokens per work-item, 2 for GEMMs with few work-groups (measured on
+                        // Mali-G715); Adreno and Intel keep 2: their choice between it and their own matmuls was timed with 2
 };
 
 static ggml_cl_vendor_params ggml_cl_vendor_params_for(GPU_FAMILY gpu_family) {
     switch (gpu_family) {
-        case GPU_FAMILY::MALI:    return { true,  true,  false, true  };
-        case GPU_FAMILY::ADRENO:  return { true,  true,  true,  false };
-        case GPU_FAMILY::INTEL:   return { true,  true,  true,  false };
-        case GPU_FAMILY::GENERIC: return { true,  true,  false, true  };
-        default:                  return { false, false, true,  false };
+        case GPU_FAMILY::MALI:    return { true,  true,  false, true,  true,  true,  true  };
+        case GPU_FAMILY::ADRENO:  return { true,  true,  true,  false, false, false, false };
+        case GPU_FAMILY::INTEL:   return { true,  true,  true,  false, false, false, false };
+        case GPU_FAMILY::GENERIC: return { true,  true,  false, true,  true,  true,  true  };
+        default:                  return { false, false, true,  false, false, false, false };
     }
 }
 
