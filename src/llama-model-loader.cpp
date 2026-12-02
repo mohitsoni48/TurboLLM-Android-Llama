@@ -1160,6 +1160,20 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
     return op_supported;
 }
 
+// the device reads the weights of its host buffer type in place, copying them out of the mapped file is worth it
+static bool dev_borrows_host_alloc(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto host_alloc = reg ? (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_host_alloc") : nullptr;
+    return host_alloc && host_alloc(dev);
+}
+
+// the device reads this CPU-side buffer type in place (ggml_backend_dev_borrows_buft_t)
+static bool dev_borrows_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto borrows = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
+    return borrows && borrows(dev, buft);
+}
+
 // find the first buffer type in the list that can use the tensor
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
@@ -1420,9 +1434,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // avoid using a host buffer when using mmap, unless the device reads it in place (ggml_backend_dev_borrows_host_alloc_t);
+        // small 1-D weights (norms, biases) also stay where a device borrows the buffer type: in CPU memory they would cut the
+        // layers it takes into one split per weight
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) && !dev_borrows_host_alloc(buft_dev) &&
+            !(ggml_n_dims(t_meta) == 1 && dev_borrows_buft(buft_dev, buft))) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1593,6 +1610,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
+        mmaps_used_ranges.resize(files.size());
+        mmaps_copied_ranges.resize(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
             const auto & file = files[idx];
 
@@ -1914,8 +1933,14 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                mmaps_used_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                mmaps_copied_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
+                // the copy is done: let go of the file pages it read (the range is unmapped at the end unless a mapped tensor shares it)
+                if (!lmlocks) {
+                    mappings.at(weight->idx)->drop_fragment(weight->offs, weight->offs + n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2049,6 +2074,29 @@ bool llama_model_loader::load_all_data(
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+                }
+                // tensors copied to another buffer (repacked or offloaded weights) also lie between the mapped ones
+                auto & used = mmaps_used_ranges.at(idx);
+                std::sort(used.begin(), used.end());
+                size_t pos = mmap_used.first;
+                for (const auto & range : used) {
+                    if (range.first > pos) {
+                        mapping->unmap_fragment(pos, range.first);
+                    }
+                    pos = std::max(pos, range.second);
+                }
+                // a weight that is both mapped and copied (an embedding matrix that is also the repacked output matrix) was read
+                // in full for the copy: drop those pages, the mapped tensor reads back only what it uses
+                if (!lmlocks) {
+                    for (const auto & copied : mmaps_copied_ranges.at(idx)) {
+                        for (const auto & range : used) {
+                            const size_t first = std::max(copied.first,  range.first);
+                            const size_t last  = std::min(copied.second, range.second);
+                            if (first < last) {
+                                mapping->drop_fragment(first, last);
+                            }
+                        }
+                    }
                 }
             }
         }

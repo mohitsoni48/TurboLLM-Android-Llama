@@ -499,6 +499,8 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
+    atomic_int GGML_CACHE_ALIGN chunk_nb;      // see ggml_threadpool_chunk_nb_next
+    atomic_int GGML_CACHE_ALIGN n_chunk_nb_done;
 
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
@@ -626,6 +628,34 @@ void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
 
 int ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value) {
     return atomic_fetch_add_explicit(&tp->current_chunk, value, memory_order_relaxed);
+}
+
+int ggml_threadpool_chunk_nb_next(struct ggml_threadpool * tp) {
+    return atomic_fetch_add_explicit(&tp->chunk_nb, 1, memory_order_relaxed);
+}
+
+void ggml_threadpool_chunk_nb_done(struct ggml_threadpool * tp, int nth) {
+    // the barrier after the op makes the reset visible before the next use
+    if (atomic_fetch_add_explicit(&tp->n_chunk_nb_done, 1, memory_order_acq_rel) == nth - 1) {
+        atomic_store_explicit(&tp->chunk_nb, 0, memory_order_relaxed);
+        atomic_store_explicit(&tp->n_chunk_nb_done, 0, memory_order_relaxed);
+    }
+}
+
+static bool ggml_cpu_env_is_set(const char * name) {
+    const char * env = getenv(name);
+    return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+enum ggml_cpu_math ggml_cpu_math_mode(void) {
+    static atomic_int state = -1; // not read yet
+    int s = atomic_load_explicit(&state, memory_order_relaxed);
+    if (s < 0) {
+        s = ggml_cpu_env_is_set("GGML_CPU_EXACT") ? GGML_CPU_MATH_EXACT :
+            ggml_cpu_env_is_set("GGML_CPU_FAST")  ? GGML_CPU_MATH_FAST  : GGML_CPU_MATH_DEFAULT;
+        atomic_store_explicit(&state, s, memory_order_relaxed);
+    }
+    return (enum ggml_cpu_math) s;
 }
 
 #if defined(__gnu_linux__)
@@ -3145,15 +3175,34 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t neq2 = node->src[0]->ne[2]; // number of query heads
                         const int64_t DK = node->src[1]->ne[0];
                         const int64_t DV = node->src[2]->ne[0];
+                        const int64_t nek1 = node->src[1]->ne[1];
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
+                        // two heads that share K and V: Q_q and VKQ32 of the second head, after the scratch of all threads
+                        if ((neq2/node->src[1]->ne[2]) % 2 == 0 && (neq2/node->src[2]->ne[2]) % 2 == 0) {
+                            prefill += sizeof(float)*(GGML_FA_TILE_Q*DK + GGML_FA_TILE_Q*DV + CACHE_LINE_SIZE_F32)*n_tasks;
+                        }
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + CACHE_LINE_SIZE_F32));
+
+                        // Batched single row function: per thread the unmasked keys with a weight and a rescale factor per head,
+                        // for all heads and one chunk in the decode path, else for two heads (with their partials) and all keys
+                        size_t chunk_kv = (nek1 + n_chunks - 1)/n_chunks;
+                        size_t batched  = sizeof(float)*n_tasks*(MAX((size_t) (2*neq2 + 1)*chunk_kv, (size_t) (2*(2+DV) + 5*nek1)) + CACHE_LINE_SIZE_F32);
+                        decode += batched;
+
+                        // Kernel of the Q8_0 cache and of GGML_CPU_FAST: four chunks per thread, per thread the ALiBi slopes,
+                        // the unmasked keys, the KQ values of one chunk and Q as Q8_0 for a Q8_0 K
+                        size_t fast_chunks = 4*n_tasks;
+                        size_t fast_kv     = (nek1 + fast_chunks - 1)/fast_chunks;
+                        size_t q_q8_0      = node->src[1]->type == GGML_TYPE_Q8_0 ? (neq2*ggml_row_size(GGML_TYPE_Q8_0, DK) + sizeof(float) - 1)/sizeof(float) : 0;
+                        size_t decode_fast = sizeof(float)*(neq2*fast_chunks*(2+DV) + n_tasks*(DK + 2*DV + neq2 + (neq2 + 1)*fast_kv + q_q8_0 + 2*CACHE_LINE_SIZE_F32));
+                        decode = MAX(decode, decode_fast);
 
                         cur += MAX(prefill, decode);
                     } break;
@@ -3218,7 +3267,7 @@ struct ggml_cplan ggml_graph_plan(
 
 
 // Try to fuse the current node with subsequent nodes for better performance.
-// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied. With params == NULL only detect the fusion.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
 static int ggml_cpu_try_fuse_ops(
@@ -3246,13 +3295,43 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->ne[0]        == node->ne[0]   &&
                 mul_w->nb[0]        == sizeof(float)) {
 
-                ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                if (params) {
+                    ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                }
                 return 1;
             }
         }
     }
 
     return 0;
+}
+
+// NOPs and nodes without the compute flag are skipped
+static bool ggml_cpu_node_is_computed(const struct ggml_tensor * node) {
+    return !ggml_op_is_empty(node->op) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+}
+
+// small ops without internal barriers run on thread 0 only, so no barrier is needed between two of them
+static bool ggml_cpu_node_is_serial(const struct ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_MUL:
+        case GGML_OP_SCALE:
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_ROPE:
+        case GGML_OP_GLU:
+        case GGML_OP_UNARY:
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+        case GGML_OP_SET_ROWS:
+        case GGML_OP_SOFT_MAX:
+            return ggml_nelements(node->src[0]) <= 8192;
+        default:
+            return false;
+    }
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3286,31 +3365,47 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
-        if (ggml_op_is_empty(node->op)) {
-            // skip NOPs
+        if (!ggml_cpu_node_is_computed(node)) {
             continue;
         }
 
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-            continue;
-        }
+        const bool serial = params.nth > 1 && ggml_cpu_node_is_serial(node);
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-        if (n_fused > 0) {
-            node_n += n_fused;
+        int n_fused;
+        if (!serial) {
+            n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+            if (n_fused == 0) {
+                ggml_compute_forward(&params, node);
+            }
+        } else if (state->ith == 0) {
+            struct ggml_compute_params params1 = params;
+            params1.nth = 1;
+            n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params1, cplan);
+            if (n_fused == 0) {
+                ggml_compute_forward(&params1, node);
+            }
         } else {
-            ggml_compute_forward(&params, node);
+            n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, NULL, cplan);
         }
+        node_n += n_fused;
 
-        if (state->ith == 0 && cplan->abort_callback &&
+        // all threads take the same decision: skip the barrier only if this node and the next computed node are both serial
+        int next_n = node_n + 1;
+        while (next_n < cgraph->n_nodes && !ggml_cpu_node_is_computed(cgraph->nodes[next_n])) {
+            next_n++;
+        }
+        const bool sync = next_n < cgraph->n_nodes && !(serial && ggml_cpu_node_is_serial(cgraph->nodes[next_n]));
+
+        // abort only where all threads stop at the same node
+        if (state->ith == 0 && (sync || next_n >= cgraph->n_nodes) && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
-        if (node_n + 1 < cgraph->n_nodes) {
+        if (sync) {
             ggml_barrier(state->threadpool);
         }
     }
@@ -3482,6 +3577,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
         threadpool->current_chunk    = 0;
+        threadpool->chunk_nb         = 0;
+        threadpool->n_chunk_nb_done  = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
         threadpool->abort            = -1;

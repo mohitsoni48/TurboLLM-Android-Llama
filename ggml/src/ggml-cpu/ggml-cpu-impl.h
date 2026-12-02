@@ -329,6 +329,48 @@ static inline int32x4_t ggml_nvfp4_dot8(const int8x8_t q4_lo, const int8x8_t q8_
     return vaddq_s32(sum_lo, sum_hi);
 }
 
+#if defined(__aarch64__)
+// Q8_K activation helpers: bit-identical to quantize_row_q8_K_ref for finite inputs.
+// *finite is false if x has a NaN or an infinite value, the caller then uses the scalar code so that the result is the same there too
+static inline float ggml_q8_K_iscale_neon(const float * x, int n, bool * finite) {
+    float32x4_t vmax = vld1q_f32(x);
+    float32x4_t vmin = vmax;
+    for (int j = 4; j < n; j += 4) {
+        const float32x4_t v = vld1q_f32(x + j);
+        vmax = vmaxq_f32(vmax, v);
+        vmin = vminq_f32(vmin, v);
+    }
+    // a NaN in x makes both NaN
+    const float mx = vmaxvq_f32(vmax);
+    const float mn = vminvq_f32(vmin);
+    *finite = (mx - mx == 0.0f) && (mn - mn == 0.0f);
+    if (!(fmaxf(mx, -mn) > 0.0f)) {
+        return 0.0f;
+    }
+    float max = mx > -mn ? mx : mn;
+    if (mx == -mn) {
+        // the reference keeps the first of the largest magnitudes
+        for (int j = 0; j < n; ++j) {
+            if (fabsf(x[j]) == mx) {
+                max = x[j];
+                break;
+            }
+        }
+    }
+    return -127.0f / max;
+}
+
+static inline int8x16_t ggml_q8_K_quantize16_neon(const float * x, float iscale) {
+    const int32x4_t lim = vdupq_n_s32(127);
+    const int32x4_t v0 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x +  0), iscale)), lim);
+    const int32x4_t v1 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x +  4), iscale)), lim);
+    const int32x4_t v2 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x +  8), iscale)), lim);
+    const int32x4_t v3 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + 12), iscale)), lim);
+    return vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(v0), vqmovn_s32(v1))),
+                       vqmovn_s16(vcombine_s16(vqmovn_s32(v2), vqmovn_s32(v3))));
+}
+#endif // defined(__aarch64__)
+
 #endif // defined(__ARM_NEON)
 
 #ifdef __wasm_simd128__
@@ -539,6 +581,23 @@ void ggml_barrier(struct ggml_threadpool * tp);
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
+
+// chunk counter for ops with no barrier before their chunk loop: it is zero between ops, the last thread to finish resets it
+int  ggml_threadpool_chunk_nb_next(struct ggml_threadpool * tp);
+void ggml_threadpool_chunk_nb_done(struct ggml_threadpool * tp, int nth);
+
+// How the attention kernels compute, chosen by the environment and read once:
+//   default            upstream's results bit for bit, except with a Q8_0 cache: it has its own kernels, which are faster and
+//                      do not round the query to 8 bits on prompts
+//   GGML_CPU_EXACT=1   upstream's results in every case
+//   GGML_CPU_FAST=1    F16 and F32 caches also use kernels that sum in another order and take exp from a polynomial
+//                      (single precision as before, the last bits differ)
+enum ggml_cpu_math {
+    GGML_CPU_MATH_DEFAULT = 0,
+    GGML_CPU_MATH_EXACT   = 1,
+    GGML_CPU_MATH_FAST    = 2,
+};
+enum ggml_cpu_math ggml_cpu_math_mode(void);
 
 #ifdef __cplusplus
 }

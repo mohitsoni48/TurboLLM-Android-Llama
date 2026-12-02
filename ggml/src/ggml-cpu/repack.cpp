@@ -4550,6 +4550,8 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
+    // rows interleaved together, and bytes taken from each row in turn
+    virtual void layout(int64_t & nrows, int64_t & interleave) const = 0;
 };
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
@@ -4741,6 +4743,16 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         const int64_t max_nchunk = (nr0 + min_chunk_size - 1) / min_chunk_size;
         nchunk0                  = MIN(nchunk0, max_nchunk);
 
+        // prompts: the last quarter of the rows in chunks a quarter the size of the others, in units of NB_COLS rows, so
+        // that threads on cores of different speed finish together (the rows and their results do not change)
+        const int64_t nunits = (nr0 + NB_COLS - 1) / NB_COLS;
+        const bool    guided = ne11 > 1 && nth > 1 && !disable_chunking && nunits >= 16 * nth;
+        const int64_t n_big  = 3 * nth;
+        const int64_t u_big  = nunits - nunits / 4;
+        if (guided) {
+            nchunk0 = n_big + 4 * nth;
+        }
+
         if (ith == 0) {
             // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
             ggml_threadpool_chunk_set(params->threadpool, nth);
@@ -4757,6 +4769,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
             int64_t src0_start = dr0 * ith0;
             int64_t src0_end   = MIN(src0_start + dr0, nr0);
+            if (guided) {
+                const int64_t u0 = ith0 < n_big ? u_big * ith0 / n_big : u_big + (nunits - u_big) * (ith0 - n_big) / (nchunk0 - n_big);
+                const int64_t u1 = ith0 < n_big ? u_big * (ith0 + 1) / n_big : u_big + (nunits - u_big) * (ith0 + 1 - n_big) / (nchunk0 - n_big);
+                src0_start = u0 * NB_COLS;
+                src0_end   = MIN(u1 * NB_COLS, nr0);
+            }
 
             // full-plane range for src1
             int64_t src1_start = ith1 * ne11;
@@ -4916,6 +4934,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 #undef MMID_MATRIX_ROW
+    }
+
+    void layout(int64_t & nrows, int64_t & interleave) const override {
+        nrows      = NB_COLS;
+        interleave = INTER_SIZE;
     }
 
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
@@ -5188,8 +5211,23 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
+// host buffer type of a device on unified memory that reads the repacked weights in place, nullptr for plain CPU memory;
+// per thread, so that a model loaded on one thread does not choose the memory of buffers allocated on another
+static thread_local ggml_backend_buffer_type_t ggml_repack_host_buft = nullptr;
+
+void ggml_backend_cpu_repack_set_host_buffer_type(ggml_backend_buffer_type_t buft) {
+    GGML_ASSERT(buft == nullptr || ggml_backend_buft_is_host(buft));
+    ggml_repack_host_buft = buft;
+}
+
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    ggml_backend_buffer_t buffer = nullptr;
+    if (ggml_repack_host_buft != nullptr && size <= ggml_backend_buft_get_max_size(ggml_repack_host_buft)) {
+        buffer = ggml_backend_buft_alloc_buffer(ggml_repack_host_buft, size);
+    }
+    if (buffer == nullptr) {
+        buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
 
     if (buffer == nullptr) {
         return nullptr;
@@ -5257,6 +5295,20 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     }
 };
 }  // namespace ggml::cpu::repack
+
+// whether the repack buffer type takes this weight, for other backends that leave such weights to the CPU
+bool ggml_backend_cpu_repack_supports(const struct ggml_tensor * t) {
+    return ggml_repack_get_optimal_repack_type(t) != nullptr;
+}
+
+// layout of a weight in the repack buffer type, for other backends that read it in place on unified memory
+bool ggml_backend_cpu_repack_get_layout(const struct ggml_tensor * t, int64_t * nrows, int64_t * interleave) {
+    if (t->buffer == nullptr || t->buffer->buft != ggml_backend_cpu_repack_buffer_type() || t->extra == nullptr) {
+        return false;
+    }
+    static_cast<const ggml::cpu::repack::tensor_traits_base *>(t->extra)->layout(*nrows, *interleave);
+    return true;
+}
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
     static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type_repack = {

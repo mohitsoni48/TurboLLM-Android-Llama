@@ -408,7 +408,12 @@ static const cmd_params cmd_params_defaults = {
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
     /* embeddings           */ { false },
+#if defined(__ANDROID__)
+    // as llama_context_default_params(): on Android host ops go to the GPU only on request
+    /* no_op_offload        */ { true },
+#else
     /* no_op_offload        */ { false },
+#endif
     /* no_host              */ { false },
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
@@ -483,7 +488,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
     printf("                                                    (default: disabled)\n");
-    printf("  -nopo, --no-op-offload <0|1>                      (default: 0)\n");
+    printf("  -nopo, --no-op-offload <0|1>                      (default: %s)\n",
+           join(cmd_params_defaults.no_op_offload, ",").c_str());
     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
     printf("\n");

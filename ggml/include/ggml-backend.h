@@ -234,8 +234,18 @@ extern "C" {
     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
     // Get additional buffer types provided by the device (returns a NULL-terminated array)
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
+    // Proc "ggml_backend_dev_borrows_buft", for devices on unified memory: true if the device reads this CPU buffer type in place, while the ops on it stay on the CPU unless offloaded (buft NULL: whether it borrows any)
+    // The scheduler then keeps such ops on the CPU, offloads them without copying the weights, and synchronizes the device before the next split on another backend
+    typedef bool                         (*ggml_backend_dev_borrows_buft_t)(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft);
+    // Proc "ggml_backend_dev_borrows_host_alloc": true if the device reads the borrowed CPU buffer types only where they are allocated from its host buffer type,
+    // the CPU repack buffer type then allocates from it (proc "ggml_backend_cpu_repack_set_host_buffer_type" of the CPU backend, for buffers
+    // allocated on the calling thread until it is set back to NULL)
+    typedef bool                         (*ggml_backend_dev_borrows_host_alloc_t)(ggml_backend_dev_t device);
     // Preprocess a graph before scheduling, e.g. to prefetch supports_op results for all nodes so that later calls are cheap
     typedef void                         (*ggml_backend_dev_graph_preprocess_t)(ggml_backend_dev_t device, const struct ggml_cgraph * graph);
+    // Proc "ggml_backend_set_cpu_reg" of a backend that reads CPU buffer types: gives it the registry of the CPU backend
+    // The backend registry calls it once both are registered, since a backend library cannot link the registry itself
+    typedef void                         (*ggml_backend_set_cpu_reg_t)(ggml_backend_reg_t cpu_reg);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)

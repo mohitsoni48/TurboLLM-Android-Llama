@@ -1025,6 +1025,9 @@ struct llama_model {
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
+
+    // host buffer type of a device for CPU-side buffers, nullptr if they stay in plain CPU memory
+    ggml_backend_buffer_type_t dev_host_buffer_type(ggml_backend_dev_t dev) const;
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 

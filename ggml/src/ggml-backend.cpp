@@ -29,6 +29,11 @@
 #include <sys/sysctl.h>
 #endif
 
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 
 // backend buffer type
 
@@ -1202,6 +1207,8 @@ struct ggml_backend_sched {
 
     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
+    // devices on unified memory that read some CPU buffer types in place, see ggml_backend_dev_borrows_buft_t
+    ggml_backend_dev_borrows_buft_t borrows_buft[GGML_SCHED_MAX_BACKENDS];
     ggml_gallocr_t galloc;
 
     // hash map of the nodes in the graph
@@ -1316,6 +1323,25 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
     return -1;
 }
 
+// backend_id borrows the buffer type: it reads it in place, but the CPU owns the ops on it.
+// Only the op offload check, and with op_offload the rules marked below, give such ops to the borrowing backend
+static bool ggml_backend_sched_buft_borrowed(ggml_backend_sched_t sched, ggml_backend_buffer_type_t buft, int backend_id) {
+    const int cpu_id = sched->n_backends - 1;
+    return backend_id < cpu_id && buft != NULL && sched->borrows_buft[backend_id] != NULL &&
+           sched->borrows_buft[backend_id](ggml_backend_get_device(sched->backends[backend_id]), buft) &&
+           ggml_backend_supports_buft(sched->backends[cpu_id], buft);
+}
+
+// some backend borrows CPU buffer types, so the graph can move between that backend and the CPU without copying weights
+static bool ggml_backend_sched_borrowing(ggml_backend_sched_t sched) {
+    for (int b = 0; b < sched->n_backends - 1; b++) {
+        if (sched->borrows_buft[b] != NULL && sched->borrows_buft[b](ggml_backend_get_device(sched->backends[b]), NULL)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
     ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
     if (buffer == NULL) {
@@ -1326,6 +1352,10 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
     for (int i = 0; i < sched->n_backends; i++) {
         if (ggml_backend_supports_buft(sched->backends[i], buffer->buft) &&
             ggml_backend_supports_op(sched->backends[i], op)) {
+            // the op stays with the owner of a borrowed buffer, the op offload check can still move it
+            if (ggml_backend_sched_buft_borrowed(sched, buffer->buft, i) && ggml_backend_supports_op(sched->backends[sched->n_backends - 1], op)) {
+                return sched->n_backends - 1;
+            }
             return i;
         }
     }
@@ -1398,13 +1428,22 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                 // check if a backend with higher prio wants to offload the op
-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+                if (sched->op_offload && src_backend_id == sched->n_backends - 1) {
                     for (int b = 0; b < src_backend_id; b++) {
-                        if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                        // a borrowed weight is read in place, a host one is copied
+                        const bool readable = ggml_backend_buffer_is_host(src->buffer) || ggml_backend_sched_buft_borrowed(sched, src->buffer->buft, b);
+                        if (readable && ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                             SET_CAUSE(tensor, "1.off");
                             return b;
                         }
                     }
+                }
+                // with borrowing, the small weight of an elementwise op (e.g. a norm) and the constant matrix of a rotation
+                // (the ones around a quantized KV cache) do not decide where the op runs, its neighbors do
+                const bool small_weight = tensor->op == GGML_OP_MUL || tensor->op == GGML_OP_ADD ||
+                                          (tensor->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(tensor, 1) == GGML_HINT_SRC0_IS_HADAMARD);
+                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && small_weight && ggml_backend_sched_borrowing(sched)) {
+                    continue;
                 }
                 SET_CAUSE(tensor, "1.wgt%d", i);
                 return src_backend_id;
@@ -1465,24 +1504,22 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
     }
 }
 
-static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
+static ggml_backend_buffer_type_t ggml_backend_sched_buffer_type(ggml_backend_sched_t sched, struct ggml_tensor * t) {
     ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
-    ggml_backend_buffer_type_t buft = NULL;
-
     if (buf) {
         // the tensor is already allocated
-        buft = buf->buft;
-    } else {
-        // see if the tensor already has a backend assigned, and use the buffer type of that backend
-        int tensor_backend_id = tensor_backend_id(t);
-        if (tensor_backend_id == -1 && t->view_src) {
-            tensor_backend_id = tensor_backend_id(t->view_src);
-        }
-        if (tensor_backend_id != -1) {
-            buft = sched->bufts[tensor_backend_id];
-        }
+        return buf->buft;
     }
+    // see if the tensor already has a backend assigned, and use the buffer type of that backend
+    int tensor_backend_id = tensor_backend_id(t);
+    if (tensor_backend_id == -1 && t->view_src) {
+        tensor_backend_id = tensor_backend_id(t->view_src);
+    }
+    return tensor_backend_id != -1 ? sched->bufts[tensor_backend_id] : NULL;
+}
 
+static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
+    ggml_backend_buffer_type_t buft = ggml_backend_sched_buffer_type(sched, t);
     return buft != NULL && ggml_backend_supports_buft(sched->backends[backend_id], buft);
 }
 
@@ -1632,6 +1669,34 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
     }
 
+    // pass 2.5: an op writing into a borrowed buffer (e.g. the KV cache) moves to the backend that computes all of its inputs
+    // (only with op_offload: without it the ops on borrowed buffers stay with the CPU)
+    for (int i = 0; sched->op_offload && i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        int * node_backend_id = &tensor_backend_id(node);
+        ggml_backend_buffer_t buffer = node->view_src ? node->view_src->buffer : node->buffer;
+        if (ggml_is_view_op(node->op) || buffer == NULL || *node_backend_id != sched->n_backends - 1) {
+            continue;
+        }
+        int src_backend_id = -1;
+        bool same = true;
+        for (int j = 0; j < GGML_MAX_SRC && same; j++) {
+            struct ggml_tensor * src = node->src[j];
+            // small graph inputs (e.g. row indices) are copied anyway
+            if (src == NULL || src == node->view_src || (src->view_src != NULL && src->view_src == node->view_src) || (src->flags & GGML_TENSOR_FLAG_INPUT)) {
+                continue;
+            }
+            int id = tensor_backend_id(src) != -1 ? tensor_backend_id(src) : (src->view_src ? tensor_backend_id(src->view_src) : -1);
+            same = id != -1 && (src_backend_id == -1 || id == src_backend_id);
+            src_backend_id = id;
+        }
+        if (same && src_backend_id != -1 && ggml_backend_sched_buft_borrowed(sched, buffer->buft, src_backend_id) &&
+            ggml_backend_supports_op(sched->backends[src_backend_id], node)) {
+            *node_backend_id = src_backend_id;
+            SET_CAUSE(node, "2.5.brw");
+        }
+    }
+
     // pass 3: upgrade nodes to higher prio backends with compatible buffer types
     // if the tensor is already in the same buffer type (*) as another higher priority backend, we should move it there
     // however, we also need to verify that the sources are in compatible buffer types
@@ -1657,7 +1722,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         if (src == NULL) {
                             continue;
                         }
-                        if ((tensor_backend_id(src) != -1 || tensor_backend_id(src->view_src) != -1) && ggml_backend_sched_buffer_supported(sched, src, b)) {
+                        if ((tensor_backend_id(src) != -1 || tensor_backend_id(src->view_src) != -1) && ggml_backend_sched_buffer_supported(sched, src, b) &&
+                            !ggml_backend_sched_buft_borrowed(sched, ggml_backend_sched_buffer_type(sched, src), b)) {
                             n_supported++;
                         }
                     }
@@ -2291,9 +2357,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
+        // a backend that borrows CPU memory may still read or write it, the next backend uses it without a copy
+        const bool prev_borrows = prev_backend_id >= 0 && sched->borrows_buft[prev_backend_id] != NULL &&
+                                  sched->borrows_buft[prev_backend_id](ggml_backend_get_device(sched->backends[prev_backend_id]), NULL);
+
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
-        if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+        if ((split->n_inputs == 0 || prev_borrows) && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
@@ -2435,6 +2505,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[b]);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+        sched->borrows_buft[b] = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : NULL;
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
@@ -2957,6 +3031,27 @@ static void ggml_backend_cpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t 
     memset(buffer->context, value, buffer->size);
 }
 
+// clear of a buffer that owns its memory: whole pages are given back to the kernel, which returns them zeroed on first use,
+// so a large cleared buffer (e.g. the KV cache of a long context) takes memory only where it has been written
+static void ggml_backend_cpu_buffer_clear_owned(ggml_backend_buffer_t buffer, uint8_t value) {
+    GGML_ASSERT(buffer);
+#if defined(__linux__) && !defined(GGML_USE_CPU_HBM)
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    if (value == 0 && buffer->size >= 64*page) {
+        uint8_t * data  = (uint8_t *) buffer->context;
+        uint8_t * first = (uint8_t *) (((uintptr_t) data + page - 1) / page * page);
+        uint8_t * last  = (uint8_t *) (((uintptr_t) data + buffer->size) / page * page);
+        // fails for locked memory, then all of it is written
+        if (madvise(first, last - first, MADV_DONTNEED) == 0) {
+            memset(data, 0, first - data);
+            memset(last, 0, data + buffer->size - last);
+            return;
+        }
+    }
+#endif
+    memset(buffer->context, value, buffer->size);
+}
+
 static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
     /* .free_buffer     = */ ggml_backend_cpu_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_cpu_buffer_get_base,
@@ -2967,7 +3062,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
     /* .set_tensor_2d   = */ NULL,
     /* .get_tensor_2d   = */ NULL,
     /* .cpy_tensor      = */ ggml_backend_cpu_buffer_cpy_tensor,
-    /* .clear           = */ ggml_backend_cpu_buffer_clear,
+    /* .clear           = */ ggml_backend_cpu_buffer_clear_owned,
     /* .reset           = */ NULL,
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,

@@ -17,6 +17,17 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// Whether the caches this thread creates next may be placed in the host buffer of a GPU that reads CPU buffers in place
+// (for ops of CPU layers offloaded to it). Follows the op_offload of the context, default true.
+void llama_kv_cache_set_host_buffer_borrowing(bool value);
+
+// Whether the cache this thread creates next may start with a part of its cells and get the rest with use.
+// Only for a cache nothing else is built around; default false. See llama_kv_cache::grow().
+void llama_kv_cache_set_growable(bool value);
+
+// Changes whenever some cache replaced its tensors; a graph built before that must not be reused.
+uint64_t llama_kv_cache_storage_epoch();
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -339,6 +350,17 @@ private:
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
+
+    // Device memory on a phone is committed when a buffer is created, so a cache there starts with size_init cells
+    // and gets more when a batch does not fit, up to size_max. size_max is 0 for a cache that has its full size.
+    uint32_t size_max  = 0;
+    uint32_t size_init = 0;
+
+    // new tensors with size_new cells, the rows in use copied over
+    void resize_storage(uint32_t size_new);
+
+    // make the cache hold at least n_cells; false if it cannot get larger
+    bool grow(uint32_t n_cells);
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;

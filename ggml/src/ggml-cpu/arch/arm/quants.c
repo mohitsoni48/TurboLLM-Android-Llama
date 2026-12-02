@@ -132,9 +132,35 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_q8_K_ref(x, y, k);
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_K * GGML_RESTRICT y = vy;
+
+    for (int64_t i = 0; i < nb; i++) {
+        bool finite;
+        const float iscale = ggml_q8_K_iscale_neon(x, QK_K, &finite);
+
+        if (!finite) {
+            quantize_row_q8_K_ref(x, y + i, QK_K);
+            x += QK_K;
+            continue;
+        }
+
+        y[i].d = iscale ? 1.0f / iscale : 0.0f;
+
+        for (int j = 0; j < QK_K/16; j++) {
+            const int8x16_t q = ggml_q8_K_quantize16_neon(x + 16*j, iscale);
+            vst1q_s8(y[i].qs + 16*j, q);
+            y[i].bsums[j] = vaddlvq_s8(q);
+        }
+        x += QK_K;
+    }
+#else
+    quantize_row_q8_K_ref(x, (block_q8_K *) vy, k);
+#endif
 }
 
 //===================================== Dot products =================================
@@ -3250,12 +3276,13 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
                         const svint16_t q8sums_02 = svld1_s16(pg128_all, vy0[i].bsums + 8);
                         const svint16_t q8sums_11 = svld1_s16(pg128_all, vy1[i].bsums);
                         const svint16_t q8sums_12 = svld1_s16(pg128_all, vy1[i].bsums + 8);
-                        const svint64x2_t q6scales_0_tmp = svld2_s64(pg128_all, (const int64_t *)scale0);
-                        const svint16_t q6scales_01 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_0_tmp, 0)));
-                        const svint16_t q6scales_02 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_0_tmp, 1)));
-                        const svint64x2_t q6scales_1_tmp = svld2_s64(pg128_all, (const int64_t *)scale1);
-                        const svint16_t q6scales_11 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_1_tmp, 0)));
-                        const svint16_t q6scales_12 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_1_tmp, 1)));
+                        // load only the 16 scales, a wider load reads past the end of the last block
+                        const svint8_t  q6scales_0  = svld1_s8(pg128_all, scale0);
+                        const svint16_t q6scales_01 = svunpklo_s16(q6scales_0);
+                        const svint16_t q6scales_02 = svunpkhi_s16(q6scales_0);
+                        const svint8_t  q6scales_1  = svld1_s8(pg128_all, scale1);
+                        const svint16_t q6scales_11 = svunpklo_s16(q6scales_1);
+                        const svint16_t q6scales_12 = svunpkhi_s16(q6scales_1);
                         const svint64_t prod = svdup_n_s64(0);
 
                         svint32_t isum_tmp1 = svreinterpret_s32_s64(svdot_s64(svdot_s64(prod, q8sums_01, q6scales_01), q8sums_02, q6scales_02));
@@ -3334,8 +3361,10 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
                         // process q8sum summation 256 bit route
                         const svint16_t q8sums_0 = svld1_s16(pg256_all, vy0[i].bsums);
                         const svint16_t q8sums_1 = svld1_s16(pg256_all, vy1[i].bsums);
-                        const svint16_t q6scales_0 = svunpklo_s16(svld1_s8(pg256_all, scale0));
-                        const svint16_t q6scales_1 = svunpklo_s16(svld1_s8(pg256_all, scale1));
+                        // load only the 16 scales, a full vector reads past the end of the last block
+                        const svbool_t pg8_16 = svptrue_pat_b8(SV_VL16);
+                        const svint16_t q6scales_0 = svunpklo_s16(svld1_s8(pg8_16, scale0));
+                        const svint16_t q6scales_1 = svunpklo_s16(svld1_s8(pg8_16, scale1));
                         const svint64_t prod = svdup_n_s64(0);
                         svint32_t isum_tmp1  = svreinterpret_s32_s64(svdot_s64(prod, q8sums_0, q6scales_0));
                         svint32_t isum_tmp2  = svreinterpret_s32_s64(svdot_s64(prod, q8sums_0, q6scales_1));
