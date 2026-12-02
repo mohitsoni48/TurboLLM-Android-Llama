@@ -2553,8 +2553,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         l_warptile_mmq_int_q8_0 = l_warptile_mmq_int;
         l_mmq_wg_denoms_q8_0 = l_mmq_wg_denoms;
-        if (device->vendor_id == VK_VENDOR_ID_ARM && device->subgroup_size == 16 && device->properties.limits.maxComputeWorkGroupInvocations >= 512) {
-            // Mali needs many threads in flight to hide latency: use big workgroups with few outputs per thread
+        if (device->vendor_id == VK_VENDOR_ID_ARM && ggml_vk_mali_fast_paths() && device->subgroup_size == 16 &&
+            device->properties.limits.maxComputeWorkGroupInvocations >= 512 && device->properties.limits.maxComputeWorkGroupSize[0] >= 512) {
+            // Mali needs many threads in flight to hide latency: use big workgroups with few outputs per thread (512 along x)
             l_warptile_mmq_int = l_warptile_mmq_int_k = { 512, 128, 128, 32, 32, 16, 1, 2, 2, 1, 16 };
             m_warptile_mmq_int = m_warptile_mmq_int_k = { 256,  64,  64, 32, 16, 16, 1, 2, 2, 1, 16 };
             // q8_0 blocks are too big for the 128x128 tile in 32 KB of shared memory
