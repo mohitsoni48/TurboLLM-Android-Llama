@@ -1902,13 +1902,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // with no layer on the GPU, a GPU that reads the CPU's repacked weights only in its own host memory gets them allocated there,
-    // so that offloaded prompt matmuls use the one copy the CPU uses
+    // so that offloaded prompt matmuls use the one copy the CPU uses. Only for a GPU the application named in
+    // llama_model_params.devices: whether a context uses it (op_offload) is not known here, and the automatic device choice
+    // must not move the weights of a CPU-only run into driver memory.
+    // The CPU backend's setting holds for the buffers allocated on this thread and is reset once the weight buffers exist.
+    struct repack_host_setting {
+        void (*set)(ggml_backend_buffer_type_t) = nullptr;
+        void reset() {
+            if (set) {
+                set(nullptr);
+                set = nullptr;
+            }
+        }
+        ~repack_host_setting() { reset(); }
+    } repack_host_set;
     ggml_backend_buffer_type_t repack_host_buft = nullptr;
     {
         ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
         auto set_repack_host_buft = (void (*)(ggml_backend_buffer_type_t)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_set_host_buffer_type");
         auto get_repack_buft      = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_type");
-        if (n_gpu_layers == 0 && !devices.empty() && params.use_extra_bufts && !params.no_host && get_repack_buft) {
+        if (n_gpu_layers == 0 && params.devices != nullptr && !devices.empty() && params.use_extra_bufts && !params.no_host && get_repack_buft) {
             ggml_backend_dev_t gpu = devices[0].dev;
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu);
             auto host_alloc = reg ? (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_host_alloc") : nullptr;
@@ -1919,8 +1932,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 LLAMA_LOG_INFO("%s: repacked weights in %s memory, read in place by offloaded matmuls\n", __func__, ggml_backend_buft_name(host_buft));
             }
         }
-        if (set_repack_host_buft) {
+        if (set_repack_host_buft && repack_host_buft) {
             set_repack_host_buft(repack_host_buft);
+            repack_host_set.set = set_repack_host_buft;
         }
     }
 
@@ -2143,6 +2157,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
+    repack_host_set.reset();
 
     if (llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
@@ -2637,8 +2652,9 @@ uint32_t llama_model::n_gpu_layers() const {
 }
 
 ggml_backend_buffer_type_t llama_model::dev_host_buffer_type(ggml_backend_dev_t dev) const {
-    // a device that reads borrowed buffers only in its own host memory offers it for the hybrid with no layer on the GPU
-    if (n_gpu_layers() > 0) {
+    // a device that reads borrowed buffers only in its own host memory offers it for the hybrid only: no layer on the GPU, and
+    // the device named by the application (see load_tensors)
+    if (n_gpu_layers() > 0 || params.devices == nullptr) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto host_alloc = reg ? (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_host_alloc") : nullptr;
         if (host_alloc && host_alloc(dev)) {

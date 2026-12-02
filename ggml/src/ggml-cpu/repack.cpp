@@ -5195,8 +5195,9 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
-// host buffer type of a device on unified memory that reads the repacked weights in place, nullptr for plain CPU memory
-static ggml_backend_buffer_type_t ggml_repack_host_buft = nullptr;
+// host buffer type of a device on unified memory that reads the repacked weights in place, nullptr for plain CPU memory;
+// per thread, so that a model loaded on one thread does not choose the memory of buffers allocated on another
+static thread_local ggml_backend_buffer_type_t ggml_repack_host_buft = nullptr;
 
 void ggml_backend_cpu_repack_set_host_buffer_type(ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(buft == nullptr || ggml_backend_buft_is_host(buft));

@@ -10981,6 +10981,8 @@ struct ggml_cl_cpu_repack_api {
     ggml_backend_buffer_type_t buft = nullptr;
     bool (*get_layout)(const ggml_tensor * t, int64_t * nrows, int64_t * interleave) = nullptr;
     bool (*supports)(const ggml_tensor * t) = nullptr;
+    // where the CPU allocates repacked weights, for the calling thread only
+    void (*set_host_buft)(ggml_backend_buffer_type_t buft) = nullptr;
 };
 
 // set by the backend registry (proc "ggml_backend_set_cpu_reg"); empty until then, which keeps the in-place paths off
@@ -11003,6 +11005,7 @@ static void ggml_backend_opencl_set_cpu_reg(ggml_backend_reg_t cpu_reg) {
         api.buft       = get_buft ? get_buft() : nullptr;
         api.get_layout = (decltype(api.get_layout)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_get_layout");
         api.supports   = (decltype(api.supports))   ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_supports");
+        api.set_host_buft = (decltype(api.set_host_buft)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_set_host_buffer_type");
         g_cl_cpu_repack.store(&api, std::memory_order_release);
     });
 }
@@ -20478,11 +20481,20 @@ static void ggml_cl_self_check_cpu_layouts(ggml_backend_t backend) {
     if (backend_ctx->kernel_mul_mm_f16_img == nullptr || backend_ctx->disable_f16_matmul || backend_ctx->self_check_failed) {
         return;
     }
+    // the CPU repacks into host memory only while a model loads, so the test weights are put there on this thread for the check
+    const ggml_cl_cpu_repack_api & cpu = ggml_cl_cpu_repack();
     static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K };
     for (ggml_type t : types) {
         backend_ctx->f16_cpu_type[t] = true;
-        ggml_backend_buffer_type_t buft = t == GGML_TYPE_Q4_1 ? ggml_backend_opencl_host_buffer_type(backend->device) : ggml_cl_cpu_repack().buft;
+        const bool repack = t != GGML_TYPE_Q4_1;
+        ggml_backend_buffer_type_t buft = repack ? cpu.buft : ggml_backend_opencl_host_buffer_type(backend->device);
+        if (repack && cpu.set_host_buft) {
+            cpu.set_host_buft(ggml_backend_opencl_host_buffer_type(backend->device));
+        }
         const double err = ggml_cl_check_mul_mat_cpu(backend, t, buft, 256, 64, 40);
+        if (repack && cpu.set_host_buft) {
+            cpu.set_host_buft(nullptr);
+        }
         backend_ctx->f16_cpu_type[t] = err < 1e-3;
         if (!std::isnan(err) && !(err < 1e-3)) {
             GGML_LOG_WARN("ggml_opencl: fp16 matmul on %s weights in the CPU's layout failed its self-check on %s, they stay on the CPU\n",
