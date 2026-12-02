@@ -10662,6 +10662,23 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     {
         cl_bool images = CL_FALSE;
         backend_ctx->image_support = clGetDeviceInfo(device, CL_DEVICE_IMAGE_SUPPORT, sizeof(images), &images, NULL) == CL_SUCCESS && images;
+        // the image paths (fp16 GEMM activations, the host buffer, flash attention) write and read 2D CL_RGBA / CL_HALF_FLOAT
+        // images: the format must be listed for read-write 2D images
+        cl_uint n_formats = 0;
+        if (backend_ctx->image_support &&
+            clGetSupportedImageFormats(dev_ctx->context, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D, 0, NULL, &n_formats) == CL_SUCCESS) {
+            std::vector<cl_image_format> formats(n_formats);
+            backend_ctx->image_support = n_formats > 0 &&
+                clGetSupportedImageFormats(dev_ctx->context, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D, n_formats, formats.data(), NULL) == CL_SUCCESS &&
+                std::any_of(formats.begin(), formats.end(), [](const cl_image_format & f) {
+                    return f.image_channel_order == CL_RGBA && f.image_channel_data_type == CL_HALF_FLOAT;
+                });
+        } else {
+            backend_ctx->image_support = false;
+        }
+        if (images && !backend_ctx->image_support) {
+            GGML_LOG_WARN("ggml_opencl: no read-write CL_RGBA / CL_HALF_FLOAT 2D images, the image paths are off\n");
+        }
     }
     if (strstr(ext_buffer.data(), "cl_arm_scheduling_controls") != NULL) {
         // CL_DEVICE_SCHEDULING_CONTROLS_CAPABILITIES_ARM and CL_DEVICE_SCHEDULING_REGISTER_ALLOCATION_ARM
