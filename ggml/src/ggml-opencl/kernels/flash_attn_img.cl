@@ -448,6 +448,63 @@ kernel void kernel_fa_finish(
 // even. ng = FA_DEC_CHUNK/(DV/2) groups of work-items sum different keys of the chunk for the same pair of V columns.
 // Group ids: 0 kv head, 1 group of heads, 2 chunk.
 #ifdef FA_HPW
+#if (defined(cl_khr_subgroups) || defined(cl_intel_subgroups)) && !defined(FA_DEC_NO_SG)
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+// K rows by 16-wide subgroups (below)
+#define FA_DEC_SG 16
+#endif
+#if defined(__opencl_c_atomic_order_acq_rel) && defined(__opencl_c_atomic_scope_device)
+#define FA_DEC_FOLD
+// present only where the merge can be folded into the split kernel (the host looks for it)
+kernel void kernel_fa_decode_fold_probe(global int * x) {
+    x[0] = 0;
+}
+
+// The merge of kernel_fa_decode_merge done by the work-group of a head group that finishes last: each work-group counts
+// itself in cnt after its partial results are written. The same loops and expressions as kernel_fa_decode_merge. All
+// work-items of the work-group call it.
+inline void fa_dec_fold(global const float * part, global int * cnt, int n_split, global char * dst, ulong d_off,
+                        ulong d_nb1, int DV, int h0, local int * last) {
+    const int tid  = get_local_id(0);
+    const int slot = get_group_id(0)*get_num_groups(1) + get_group_id(1);
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
+    if (tid == 0) {
+        *last = atomic_fetch_add_explicit((volatile global atomic_int *)(cnt + slot), 1, memory_order_acq_rel, memory_scope_device) ==
+                n_split - 1;
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE, memory_scope_device);
+    if (!*last) {
+        return;
+    }
+    const int ps = DV + 2;
+    for (int g = 0; g < FA_HPW; g++) {
+        const int h = h0 + g;
+        global const float * p = part + (size_t)h*n_split*ps;
+        float mt = -INFINITY;
+        for (int c = 0; c < n_split; c++) {
+            mt = fmax(mt, p[c*ps]);
+        }
+        float lt = 0.0f;
+        for (int c = 0; c < n_split; c++) {
+            lt += FA_IS_NEG_INF(p[c*ps]) ? 0.0f : exp(p[c*ps] - mt)*p[c*ps + 1];
+        }
+        global float * out = (global float *)(dst + d_off + h*d_nb1);
+        for (int d = tid; d < DV; d += FA_DEC_CHUNK) {
+            float a = 0.0f;
+            for (int c = 0; c < n_split; c++) {
+                if (!FA_IS_NEG_INF(p[c*ps])) {
+                    a += exp(p[c*ps] - mt)*p[c*ps + 2 + d];
+                }
+            }
+            out[d] = lt > 0.0f ? a/lt : 0.0f;
+        }
+    }
+    if (tid == 0) {
+        atomic_store_explicit((volatile global atomic_int *)(cnt + slot), 0, memory_order_relaxed, memory_scope_device);
+    }
+}
+#endif
+
 kernel void kernel_fa_decode_split(
         global const char * q,
         ulong q_off,
@@ -471,11 +528,23 @@ kernel void kernel_fa_decode_split(
         int ng,
         float scale,
         int k_q8,
-        int v_q8
+        int v_q8,
+        global int * cnt,
+        global char * dst,
+        ulong d_off,
+        ulong d_nb1,
+        int fold
 ) {
     local float q_loc[FA_HPW*FA_DEC_D];
     local float p_loc[FA_HPW*FA_DEC_CHUNK];
     local float2 acc_loc[FA_HPW*FA_DEC_CHUNK];
+#ifdef FA_DEC_FOLD
+    local int fold_last;
+#endif
+#ifdef FA_DEC_SG
+    local float red[FA_HPW*(FA_DEC_CHUNK/FA_DEC_SG)];
+    local float vred[(FA_DEC_CHUNK/FA_DEC_SG/2)*FA_HPW*8*FA_DEC_SG];
+#endif
 
     const int hk  = get_group_id(0);
     const int h0  = hk*gqa + get_group_id(1)*FA_HPW;
@@ -488,12 +557,85 @@ kernel void kernel_fa_decode_split(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const int key = c*FA_DEC_CHUNK + tid;
+    // kl: the key of this work-item in the chunk (its score, probability and V weight are at kl in p_loc)
+#ifdef FA_DEC_SG
+    const bool sgk = get_sub_group_size() == FA_DEC_SG && get_num_sub_groups()*FA_DEC_SG == FA_DEC_CHUNK;
+    const int  sgl = get_sub_group_local_id();
+    const int  kl  = sgk ? (int)get_sub_group_id()*FA_DEC_SG + sgl : tid;
+#else
+    const int  kl  = tid;
+#endif
+    const int key = c*FA_DEC_CHUNK + kl;
     float sc[FA_HPW];
     for (int g = 0; g < FA_HPW; g++) {
         sc[g] = -INFINITY;
     }
+    float bias = 0.0f;
     if (key < n_kv) {
+        if (mask_type == 1) {
+            bias = vload_half(key, (global const half *)(mask + mask_off));
+        } else if (mask_type == 2) {
+            bias = ((global const float *)(mask + mask_off))[key];
+        }
+    }
+    // a masked key (the cache is padded, see llama_kv_cache) adds nothing: its K row is not read, and the V loop below ends at
+    // the last key of the chunk that is not masked
+    local int last;
+    if (tid == 0) {
+        last = -1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const bool live = key < n_kv && !FA_IS_NEG_INF(bias);
+    if (live) {
+        atomic_max(&last, kl);
+    }
+#ifdef FA_DEC_SG
+    // a subgroup takes its 16 keys one after the other: its work-items read consecutive 16-byte pieces of the K row (on Mali the
+    // four work-items of a quad then read one cache line, instead of one row each 2 KB apart) and the dot is summed over the
+    // subgroup; the work-item of the key keeps the score
+    if (sgk) {
+        float8 q0[FA_HPW];
+        for (int g = 0; g < FA_HPW; g++) {
+            q0[g] = 8*sgl < D ? vload8(0, q_loc + g*D + 8*sgl) : (float8)(0.0f);
+        }
+        const int kb = c*FA_DEC_CHUNK + (int)get_sub_group_id()*FA_DEC_SG;
+        for (int j = 0; j < FA_DEC_SG; j++) {
+            if (!sub_group_broadcast((int)live, j)) {
+                continue;
+            }
+            global const char * kr = k + k_off + (kb + j)*k_nb1 + hk*k_nb2;
+            float acc[FA_HPW];
+            for (int g = 0; g < FA_HPW; g++) {
+                acc[g] = 0.0f;
+            }
+            for (int i = 8*sgl; i < D; i += 8*FA_DEC_SG) {
+                float8 kv;
+                if (k_q8) {
+                    global const char * blk = kr + (i/32)*34;
+                    kv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + i%32));
+                } else {
+                    kv = convert_float8(vload8(0, (global const half *)kr + i));
+                }
+                if (i == 8*sgl) {
+                    for (int g = 0; g < FA_HPW; g++) {
+                        acc[g] += dot(kv.lo, q0[g].lo) + dot(kv.hi, q0[g].hi);
+                    }
+                } else {
+                    for (int g = 0; g < FA_HPW; g++) {
+                        acc[g] += dot(kv.lo, vload4(0, q_loc + g*D + i)) + dot(kv.hi, vload4(0, q_loc + g*D + i + 4));
+                    }
+                }
+            }
+            for (int g = 0; g < FA_HPW; g++) {
+                const float s = sub_group_reduce_add(acc[g]);
+                if (sgl == j) {
+                    sc[g] = s*scale + bias;
+                }
+            }
+        }
+    } else
+#endif
+    if (live) {
         global const char * kr = k + k_off + key*k_nb1 + hk*k_nb2;
         float acc[FA_HPW];
         for (int g = 0; g < FA_HPW; g++) {
@@ -512,19 +654,58 @@ kernel void kernel_fa_decode_split(
                 acc[g] += dot(kv.lo, vload4(0, q_loc + g*D + i)) + dot(kv.hi, vload4(0, q_loc + g*D + i + 4));
             }
         }
-        float bias = 0.0f;
-        if (mask_type == 1) {
-            bias = vload_half(key, (global const half *)(mask + mask_off));
-        } else if (mask_type == 2) {
-            bias = ((global const float *)(mask + mask_off))[key];
-        }
         for (int g = 0; g < FA_HPW; g++) {
             sc[g] = acc[g]*scale + bias;
         }
     }
 
-    // max and sum over the chunk, by trees in local memory (work_group_reduce_* are slower here)
     const int n_split = get_num_groups(2);
+#ifdef FA_DEC_SG
+    float pe_r[FA_HPW];  // the weight of this work-item's key, for the V rows below
+    // max and sum over the chunk: in the subgroups, then over the subgroups in local memory
+    if (sgk) {
+        const int nsg = FA_DEC_CHUNK/FA_DEC_SG;
+        const int sg  = get_sub_group_id();
+        float m[FA_HPW];
+        for (int g = 0; g < FA_HPW; g++) {
+            const float t = sub_group_reduce_max(sc[g]);
+            if (sgl == 0) {
+                red[g*nsg + sg] = t;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int g = 0; g < FA_HPW; g++) {
+            m[g] = red[g*nsg];
+            for (int s = 1; s < nsg; s++) {
+                m[g] = fmax(m[g], red[g*nsg + s]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int g = 0; g < FA_HPW; g++) {
+            const float pe = FA_IS_NEG_INF(m[g]) ? 0.0f : exp(sc[g] - m[g]);
+            pe_r[g] = pe;
+            p_loc[g*FA_DEC_CHUNK + kl] = pe;
+            const float t = sub_group_reduce_add(pe);
+            if (sgl == 0) {
+                red[g*nsg + sg] = t;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid == 0) {
+            for (int g = 0; g < FA_HPW; g++) {
+                float s = 0.0f;
+                for (int i = 0; i < nsg; i++) {
+                    s += red[g*nsg + i];
+                }
+                global float * o = part + ((size_t)(h0 + g)*n_split + c)*(DV + 2);
+                o[0] = m[g];
+                o[1] = s;
+            }
+        }
+    } else
+#endif
+    {
+    // max and sum over the chunk, by trees in local memory (work_group_reduce_* are slower here)
     for (int g = 0; g < FA_HPW; g++) {
         p_loc[g*FA_DEC_CHUNK + tid] = sc[g];
     }
@@ -564,8 +745,68 @@ kernel void kernel_fa_decode_split(
             o[1] = acc_loc[g*FA_DEC_CHUNK].x;
         }
     }
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    const int n = last + 1;
+#ifdef FA_DEC_SG
+    // V rows of the subgroup's own keys: a work-item takes 8 V columns (one 16-byte load per row) and gets the weight of the key
+    // from its work-item by a broadcast; then the sums of the subgroups are added in local memory, in halves
+    if (sgk && DV <= 8*FA_DEC_SG && DV % 8 == 0) {
+        const int sg  = get_sub_group_id();
+        const int col = 8*sgl;
+        const int kb  = sg*FA_DEC_SG;
+        const int jn  = min(FA_DEC_SG, n - kb);
+        float8 va[FA_HPW];
+        for (int g = 0; g < FA_HPW; g++) {
+            va[g] = (float8)(0.0f);
+        }
+        for (int j = 0; j < jn; j++) {
+            float w[FA_HPW];
+            for (int g = 0; g < FA_HPW; g++) {
+                w[g] = sub_group_broadcast(pe_r[g], j);
+            }
+            if (col < DV) {
+                global const char * vr = v + v_off + (c*FA_DEC_CHUNK + kb + j)*v_nb1 + hk*v_nb2;
+                float8 vv;
+                if (v_q8) {
+                    global const char * blk = vr + (col/32)*34;
+                    vv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + col%32));
+                } else {
+                    vv = convert_float8(vload8(0, (global const half *)vr + col));
+                }
+                for (int g = 0; g < FA_HPW; g++) {
+                    va[g] += w[g]*vv;
+                }
+            }
+        }
+        for (int h = FA_DEC_CHUNK/FA_DEC_SG/2; h > 0; h >>= 1) {
+            if (sg >= h && sg < 2*h && col < DV) {
+                for (int g = 0; g < FA_HPW; g++) {
+                    vstore8(va[g], 0, vred + ((sg - h)*FA_HPW + g)*(8*FA_DEC_SG) + col);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (sg < h && col < DV) {
+                for (int g = 0; g < FA_HPW; g++) {
+                    va[g] += vload8(0, vred + (sg*FA_HPW + g)*(8*FA_DEC_SG) + col);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (sg == 0 && col < DV) {
+            for (int g = 0; g < FA_HPW; g++) {
+                vstore8(va[g], 0, part + ((size_t)(h0 + g)*n_split + c)*(DV + 2) + 2 + col);
+            }
+        }
+#ifdef FA_DEC_FOLD
+        if (fold) {
+            fa_dec_fold(part, cnt, n_split, dst, d_off, d_nb1, DV, h0, &fold_last);
+        }
+#endif
+        return;
+    }
+#endif
     const int np = DV/2;
     int gk = 0;
     for (int i = 1; i < ng; i++) {
@@ -575,7 +816,6 @@ kernel void kernel_fa_decode_split(
         gk = ng;
     }
     const int u = tid - gk*np;
-    const int n = min(FA_DEC_CHUNK, n_kv - c*FA_DEC_CHUNK);
     float2 acc[FA_HPW];
     for (int g = 0; g < FA_HPW; g++) {
         acc[g] = 0.0f;
@@ -609,6 +849,11 @@ kernel void kernel_fa_decode_split(
             vstore2(acc[g], u, part + ((size_t)(h0 + g)*n_split + c)*(DV + 2) + 2);
         }
     }
+#ifdef FA_DEC_FOLD
+    if (fold) {
+        fa_dec_fold(part, cnt, n_split, dst, d_off, d_nb1, DV, h0, &fold_last);
+    }
+#endif
 }
 #endif
 
