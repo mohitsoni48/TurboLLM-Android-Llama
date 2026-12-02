@@ -1167,6 +1167,13 @@ static bool dev_borrows_host_alloc(ggml_backend_dev_t dev) {
     return host_alloc && host_alloc(dev);
 }
 
+// the device reads this CPU-side buffer type in place (ggml_backend_dev_borrows_buft_t)
+static bool dev_borrows_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto borrows = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
+    return borrows && borrows(dev, buft);
+}
+
 // find the first buffer type in the list that can use the tensor
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
@@ -1427,9 +1434,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap, unless the device reads it in place (ggml_backend_dev_borrows_host_alloc_t)
+        // avoid using a host buffer when using mmap, unless the device reads it in place (ggml_backend_dev_borrows_host_alloc_t);
+        // small 1-D weights (norms, biases) also stay where a device borrows the buffer type: in CPU memory they would cut the
+        // layers it takes into one split per weight
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) && !dev_borrows_host_alloc(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) && !dev_borrows_host_alloc(buft_dev) &&
+            !(ggml_n_dims(t_meta) == 1 && dev_borrows_buft(buft_dev, buft))) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
