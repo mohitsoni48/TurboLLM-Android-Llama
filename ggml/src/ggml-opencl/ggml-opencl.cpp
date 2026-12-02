@@ -11983,12 +11983,21 @@ static void ggml_backend_opencl_set_tensor_async(ggml_backend_t backend, ggml_te
                                   0, nullptr, nullptr));
 }
 
+// Plain tensors in a device buffer are read without waiting (the logits after a token): data holds them once the backend
+// is synchronized. Others wait and read as ggml_backend_tensor_get_async does for a backend without this function.
 static void ggml_backend_opencl_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    GGML_UNUSED(backend);
-    GGML_UNUSED(tensor);
-    GGML_UNUSED(data);
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
+    auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
+    if (!ggml_cl_async_plain(backend_ctx, tensor)) {
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_get(tensor, data, offset, size);
+        return;
+    }
+    GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
+    const ggml_tensor_extra_cl * extra = (const ggml_tensor_extra_cl *) tensor->extra;
+    GGML_ASSERT(extra);
+    sync_with_other_backends(backend_ctx);
+    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extra->data_device, CL_FALSE, extra->offset + tensor->view_offs + offset, size, data,
+                                 0, nullptr, nullptr));
 }
 
 static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
@@ -14876,7 +14885,7 @@ static ggml_backend_i ggml_backend_opencl_i = {
     /* .get_name                = */ ggml_backend_opencl_name,
     /* .free                    = */ ggml_backend_opencl_free,
     /* .set_tensor_async        = */ ggml_backend_opencl_set_tensor_async,
-    /* .get_tensor_async        = */ NULL,  /* ggml_backend_opencl_get_tensor_async */
+    /* .get_tensor_async        = */ ggml_backend_opencl_get_tensor_async,
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
     /* .cpy_tensor_async        = */ NULL,  /* ggml_backend_opencl_cpy_tensor_async */
