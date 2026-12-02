@@ -19887,19 +19887,43 @@ static ggml_backend_buffer_t ggml_backend_opencl_host_buffer_type_alloc_buffer(g
     size_t free  = 0;
     size_t total = 0;
     ggml_backend_dev_memory(buft->device, &free, &total);
+    // the tensors hold CPU addresses while the buffer is unmapped and mapped again around every graph that uses it, but OpenCL ties
+    // the address of a new mapping to the old one only for CL_MEM_USE_HOST_PTR buffers: each buffer is mapped twice here, and
+    // once a driver has moved a mapping, the host buffers of the process stay in CPU memory
+    static std::atomic<bool> map_moved { false };
     cl_int err = CL_OUT_OF_HOST_MEMORY;
-    cl_mem mem = size <= free ? clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, size, nullptr, &err) : nullptr;
+    cl_mem mem = size <= free && !map_moved.load() ?
+        clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, size, nullptr, &err) : nullptr;
     void * ptr = nullptr;
     if (err == CL_SUCCESS) {
         ptr = clEnqueueMapBuffer(backend_ctx->queue, mem, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, size, 0, nullptr, nullptr, &err);
-        if (err != CL_SUCCESS || (uintptr_t) ptr % TENSOR_ALIGNMENT != 0) {
-            if (err == CL_SUCCESS) {
+        bool mapped = err == CL_SUCCESS;
+        if (mapped && (uintptr_t) ptr % TENSOR_ALIGNMENT != 0) {
+            err = CL_MAP_FAILURE;
+        } else if (mapped) {
+            CL_CHECK(clEnqueueUnmapMemObject(backend_ctx->queue, mem, ptr, 0, nullptr, nullptr));
+            CL_CHECK(clFinish(backend_ctx->queue));
+            void * again = clEnqueueMapBuffer(backend_ctx->queue, mem, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, size, 0, nullptr, nullptr, &err);
+            mapped = err == CL_SUCCESS;
+            if (mapped && again != ptr) {
+                if (!map_moved.exchange(true)) {
+                    GGML_LOG_WARN("%s: the driver mapped a host buffer again at another address, host buffers use CPU memory\n", __func__);
+                }
+                ptr = again;
+                err = CL_MAP_FAILURE;
+            }
+        }
+        if (err != CL_SUCCESS) {
+            if (mapped) {
                 CL_CHECK(clEnqueueUnmapMemObject(backend_ctx->queue, mem, ptr, 0, nullptr, nullptr));
                 CL_CHECK(clFinish(backend_ctx->queue));
             }
             CL_CHECK(clReleaseMemObject(mem));
             err = CL_MAP_FAILURE;
         }
+    }
+    if (err != CL_SUCCESS && map_moved.load()) {
+        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
     }
     if (err != CL_SUCCESS) {
         GGML_LOG_WARN("%s: no %.2f MiB of host memory (err=%d, %.2f MiB free), using CPU memory\n", __func__, size / 1024.0 / 1024.0, err,
