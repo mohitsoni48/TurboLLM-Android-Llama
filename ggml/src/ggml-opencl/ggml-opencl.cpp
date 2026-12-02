@@ -14754,6 +14754,80 @@ static ggml_guid_t ggml_backend_opencl_guid() {
     return &guid;
 }
 
+// Single-token graphs: a q4_0 GEMV and the later GEMVs on the same input vector (the Q, K and V projections) are moved
+// next to each other before the graph is allocated, so their outputs get separate memory and ggml_cl_q4_0_gemv_multi
+// runs them in one launch. Only a node that reads nothing computed between its old and new place moves, so the values do
+// not change. GGML_OPENCL_DISABLE_GRAPH_OPTIMIZE=1 keeps the order and the allocation as they were.
+static void ggml_backend_opencl_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    static const bool disabled = getenv("GGML_OPENCL_DISABLE_GRAPH_OPTIMIZE") != nullptr;
+    if (disabled || backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi == nullptr || backend_ctx->disable_fusion) {
+        return;
+    }
+    auto same_input = [](const ggml_tensor * a, const ggml_tensor * b) {
+        return ggml_cl_is_q4_0_gemv(b) && b->src[1] == a->src[1] && b->src[0]->ne[0] == a->src[0]->ne[0];
+    };
+    // whether t reads node, directly or through views
+    auto reads = [](const ggml_tensor * t, const ggml_tensor * node) {
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            for (const ggml_tensor * src = t->src[s]; src != nullptr; src = src->view_src) {
+                if (src == node) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    ggml_tensor ** nodes = cgraph->nodes;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (!ggml_cl_is_q4_0_gemv(nodes[i])) {
+            continue;
+        }
+        // the multi kernel takes up to three matrices
+        int n = 1;
+        while (n < 3 && i + n < cgraph->n_nodes && same_input(nodes[i], nodes[i + n])) {
+            n++;
+        }
+        for (int j = i + n; j < cgraph->n_nodes && j <= i + 32 && n < 3; j++) {
+            ggml_tensor * cand = nodes[j];
+            if (!same_input(nodes[i], cand)) {
+                continue;
+            }
+            bool dep = false;
+            for (int k = i + n; k < j && !dep; k++) {
+                dep = reads(cand, nodes[k]);
+            }
+            if (dep) {
+                continue;
+            }
+            memmove(&nodes[i + n + 1], &nodes[i + n], (size_t)(j - i - n)*sizeof(ggml_tensor *));
+            nodes[i + n] = cand;
+            n++;
+        }
+        i += n - 1;
+    }
+    // the residual ADD after a GEMV and the GLU after the gate and up GEMVs are written by the GEMV launch while other
+    // work-groups still read the input vector: it stays allocated until they are computed, so that their outputs never
+    // take its memory (ggml_cl_q4_0_gemv_multi refuses an overlap). Only the 16-wide kernel fuses them.
+    if (params == nullptr || params->add_alloc_dep == nullptr || backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi == nullptr) {
+        return;
+    }
+    for (int i = 0; i + 1 < cgraph->n_nodes; i++) {
+        ggml_tensor * node = nodes[i];
+        ggml_tensor * next = nodes[i + 1];
+        if (!ggml_cl_is_q4_0_gemv(node)) {
+            continue;
+        }
+        if (next->op == GGML_OP_ADD && (next->src[0] == node || next->src[1] == node)) {
+            params->add_alloc_dep(params->user_data, node->src[1], next);
+        } else if (i + 2 < cgraph->n_nodes && same_input(node, next) && nodes[i + 2]->op == GGML_OP_GLU &&
+                   reads(nodes[i + 2], node) && reads(nodes[i + 2], next)) {
+            params->add_alloc_dep(params->user_data, node->src[1], nodes[i + 2]);
+            i++;
+        }
+    }
+}
+
 static ggml_backend_i ggml_backend_opencl_i = {
     /* .get_name                = */ ggml_backend_opencl_name,
     /* .free                    = */ ggml_backend_opencl_free,
@@ -14770,7 +14844,7 @@ static ggml_backend_i ggml_backend_opencl_i = {
     /* .graph_compute           = */ ggml_backend_opencl_graph_compute,
     /* .event_record            = */ NULL,
     /* .event_wait              = */ NULL,
-    /* .graph_optimize          = */ NULL,
+    /* .graph_optimize          = */ ggml_backend_opencl_graph_optimize,
 };
 
 ggml_backend_t ggml_backend_opencl_init(void) {
