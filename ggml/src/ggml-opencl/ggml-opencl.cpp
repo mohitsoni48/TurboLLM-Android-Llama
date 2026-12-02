@@ -13402,12 +13402,85 @@ static void ggml_cl_host_map(const std::vector<ggml_cl_host_alloc *> & allocs) {
     }
 }
 
+// A buffer of the host buffer type that does not fit falls back to CPU memory, and the scheduler plans a graph before it
+// allocates the compute buffers: an op here can then get an input in CPU memory that the kernels cannot reach. Such inputs
+// are uploaded for the graph, with their extra pointing to the copy until the graph has been enqueued.
+struct ggml_cl_uploads {
+    std::vector<std::pair<ggml_tensor *, void *>> extras;  // tensors whose extra was replaced, and the old extra
+    std::vector<std::unique_ptr<ggml_tensor_extra_cl>> copies;
+};
+
+static void ggml_cl_upload_cpu_inputs(ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, ggml_cl_uploads & up) {
+    std::vector<ggml_tensor *> inputs;
+    {
+        std::lock_guard<std::mutex> lock(g_cl_host_mutex);
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC && node->src[j]; j++) {
+                ggml_tensor * src  = node->src[j];
+                ggml_tensor * base = src->view_src ? src->view_src : src;
+                // device buffers (most sources) first: this runs before the first kernel of every graph
+                if (base->buffer != nullptr && base->buffer->buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name &&
+                    base->data != nullptr && ggml_backend_buffer_is_host(base->buffer) && ggml_nbytes(base) != 0 &&
+                    ggml_cl_host_find_locked(base->data) == nullptr) {
+                    inputs.push_back(src);
+                }
+            }
+        }
+    }
+    if (inputs.empty()) {
+        return;
+    }
+    static std::atomic<bool> logged { false };
+    if (!logged.exchange(true)) {
+        GGML_LOG_WARN("ggml_opencl: a graph reads tensors in CPU memory (host memory was short), they are copied for it\n");
+    }
+    for (ggml_tensor * src : inputs) {
+        ggml_tensor * base = src->view_src ? src->view_src : src;
+        ggml_tensor_extra_cl * copy = nullptr;
+        for (size_t k = 0; k < up.extras.size() && copy == nullptr; k++) {
+            if (up.extras[k].first == base) {
+                copy = (ggml_tensor_extra_cl *) base->extra;
+            }
+        }
+        if (copy == nullptr) {
+            cl_int err;
+            cl_mem mem = clCreateBuffer(backend_ctx->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, ggml_nbytes(base), base->data, &err);
+            CL_CHECK(err);
+            up.copies.push_back(std::make_unique<ggml_tensor_extra_cl>());
+            copy = up.copies.back().get();
+            copy->data_device = mem;
+            copy->offset      = 0;
+            copy->actual_size = ggml_nbytes(base);
+            up.extras.emplace_back(base, base->extra);
+            base->extra = copy;
+        }
+        if (src != base && src->extra != copy) {
+            up.extras.emplace_back(src, src->extra);
+            src->extra = copy;
+        }
+    }
+}
+
+// the kernels hold their own references to the copies, which are freed when they have run
+static void ggml_cl_upload_release(ggml_cl_uploads & up) {
+    for (auto it = up.extras.rbegin(); it != up.extras.rend(); ++it) {
+        it->first->extra = it->second;
+    }
+    for (const auto & copy : up.copies) {
+        CL_CHECK(clReleaseMemObject(copy->data_device));
+    }
+}
+
 static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
 
 // a graph that uses host memory returns when it has finished, with the memory mapped for the CPU again
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     const std::vector<ggml_cl_host_alloc *> unmapped = ggml_cl_host_unmap_graph(cgraph);
+    ggml_cl_uploads uploads;
+    ggml_cl_upload_cpu_inputs((ggml_backend_opencl_context *) backend->context, cgraph, uploads);
     const ggml_status status = ggml_backend_opencl_graph_compute_impl(backend, cgraph);
+    ggml_cl_upload_release(uploads);
     if (!unmapped.empty()) {
         ggml_cl_host_map(unmapped);
     }
@@ -21000,9 +21073,10 @@ static bool ggml_backend_opencl_device_supports_op(ggml_backend_dev_t dev, const
             if (buffer == nullptr) {
                 continue;
             }
-            // the CPU's repacked weights are read only by the fp16 matmul
+            // the CPU's repacked weights are read only by the fp16 matmul, and only in host memory (a repacked buffer that did not
+            // fit there is in CPU memory)
             if (buffer->buft == ggml_cl_cpu_repack().buft) {
-                return i == 0 && ggml_cl_f16_img_cpu_ok(backend_ctx, op);
+                return i == 0 && ggml_cl_f16_img_cpu_ok(backend_ctx, op) && (src->data == nullptr || ggml_cl_host_alloc_of(src) != nullptr);
             }
             // quantized weights in the host buffer type keep the plain blocks, which only the fp16 matmul reads, and only for
             // types the CPU does not repack (the loader then gives those to the CPU repack)
@@ -21032,7 +21106,8 @@ static bool ggml_backend_opencl_device_offload_op(ggml_backend_dev_t dev, const 
     static const int min_batch = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 128;
     ggml_backend_opencl_context * backend_ctx = ggml_cl_init(dev);
     // no lower limit on the size of the weight: a layer runs here as a chain, and a matmul that stayed on the CPU would cut it
-    if (op->src[1]->ne[1] < min_batch || !ggml_cl_f16_img_cpu_ok(backend_ctx, op)) {
+    if (op->src[1]->ne[1] < min_batch || !ggml_cl_f16_img_cpu_ok(backend_ctx, op) ||
+        (op->src[0]->data != nullptr && ggml_cl_host_alloc_of(op->src[0]) == nullptr)) {
         return false;
     }
     backend_ctx->host_offloaded = true;
