@@ -124,8 +124,9 @@ command line): only then does the model put its weights where the GPU reads them
 memory, and the context runs on the CPU. The CPU's repacked Q4_0, Q8_0, Q4_K and Q6_K weights, the cache and the CPU's compute
 buffer are allocated in memory that OpenCL owns and the CPU uses through a mapping. A batch of at least 128 tokens runs on the GPU as one chain of layers,
 attention included; smaller batches and single tokens run on the CPU, as without a GPU. Flash attention stays on (the default).
-It needs a CPU with the int8 matrix multiply extension (armv8.6, Cortex-X2 / A710 / A510 and later): on others the CPU keeps its
-weights in other layouts, which the GPU does not read.
+The GPU reads the layouts of CPUs with the int8 matrix multiply extension (armv8.6: Cortex-X2 / A710 / A510 and later) and of
+CPUs with the dot product extension only (armv8.2: Cortex-A55 / A76 / A78 / X1), which group the bytes of the rows differently.
+A CPU with neither repacks only Q4_0 weights; models of other types then stay on the CPU (the 90% rule below).
 The 8-bit cache (`type_k = type_v = GGML_TYPE_Q8_0`) works in this mode: the GPU writes and reads the 8-bit blocks in place.
 The results of a prompt are those of the OpenCL backend (section 4.3), the results of the tokens generated after it are computed
 by the CPU kernels from the cache the GPU wrote. `GGML_OPENCL_DISABLE_HOST_BUFFER=1` turns the shared memory off; the details are

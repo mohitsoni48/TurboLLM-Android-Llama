@@ -110,8 +110,9 @@ the GPU and single tokens on the CPU, with one model and one context:
 - A matmul of at least 128 tokens (`GGML_OP_OFFLOAD_MIN_BATCH=<n>` changes this; on Mali-G715 the GPU is slower than the CPU below
   that) on such a weight is offloaded, and the scheduler then gives the whole layer chain of a prompt batch to the GPU. The fp16
   weight matmul reads the weights in the CPU's layouts (`kernel_f16_dequant_cpu` in `mul_mm_f16_img.cl`: q4_0 and q8_0 in groups
-  of 4 rows, q4_K and q6_K in groups of 8, all with 8 byte chunks, and plain q4_1) and expands them to the same fp16 values as
-  from the OpenCL layouts. Single-token graphs stay on the CPU.
+  of 4 rows, q4_K and q6_K in groups of 8, with 8 byte chunks from CPUs with the int8 matrix multiply extension and 4 byte chunks
+  from CPUs with the dot product extension only, and plain q4_1) and expands them to the same fp16 values as from the OpenCL
+  layouts. Single-token graphs stay on the CPU.
 - llama.cpp uses the device this way only for a model whose layer weights it reads nearly all (90% by size); otherwise the
   layers would be cut between the CPU and the GPU.
 - The host buffers a graph uses are unmapped while it runs and mapped again when it ends, as the OpenCL specification requires
