@@ -14366,10 +14366,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             if (adreno_e17_compiler_quirks(backend_ctx)) {
                 return false;
             }
-            // The FA kernels keep a full DV accumulator per work-item, which spills on Mali; mul_mat + soft_max is 2x faster.
-            if (!ggml_cl_vendor_params_for(backend_ctx->gpu_family).flash_attn) {
-                return false;
-            }
             const ggml_tensor * q = op->src[0];
             const ggml_tensor * k = op->src[1];
             const ggml_tensor * v = op->src[2];
