@@ -1087,6 +1087,12 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_convert_bf16_to_f16, kernel_convert_f16_to_bf16;
     cl_kernel kernel_mul_mat_q4_0_f32_8x_flat;
     cl_kernel kernel_mul_mat_q4_0_f32_8x_flat_multi = nullptr;
+    cl_kernel kernel_mul_mat_q4_0_f32_sg16_multi = nullptr;  // 16-wide family: single-token q4_0 GEMVs
+    cl_kernel kernel_mul_mat_q4_0_f32_sg16_swiglu = nullptr; // the same, gate and up GEMVs with the SwiGLU after them
+    cl_kernel kernel_mul_mat_q4_0_f32_sg16_add_norm = nullptr; // the same, one GEMV + residual add + the RMS_NORM and MUL after it
+    cl_mem    gemv_norm_cnt = nullptr;                          // its work-group counter (0 between launches)
+    bool      disable_gemv_norm = false;                        // GGML_OPENCL_DISABLE_GEMV_NORM, or its self-check failed
+    int       q4_0_gemv_rows = 2;                              // rows per work-group of that kernel (2: fastest on Mali-G715)
     cl_kernel kernel_convert_block_q4_0_noshuffle;
     cl_kernel kernel_restore_block_q4_0_noshuffle;
     cl_kernel kernel_convert_block_q4_1_noshuffle;
@@ -3459,6 +3465,51 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             }
             CL_CHECK(clReleaseProgram(prog));
         }
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_q4_0_f32_sg16: single-token q4_0 GEMVs on the 16-wide family, several rows per 64-wide work-group
+    if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_q4_0_f32_sg16.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_q4_0_f32_sg16.cl");
+#endif
+        const std::string opts = compile_opts + " -DGEMV_ROWS=" + std::to_string(backend_ctx->q4_0_gemv_rows);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        if (prog) {
+            backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi = clCreateKernel(prog, "kernel_mul_mat_q4_0_f32_sg16_multi", &err);
+            if (err != CL_SUCCESS) {
+                backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi = nullptr;
+            }
+            backend_ctx->kernel_mul_mat_q4_0_f32_sg16_swiglu = clCreateKernel(prog, "kernel_mul_mat_q4_0_f32_sg16_swiglu", &err);
+            if (err != CL_SUCCESS) {
+                backend_ctx->kernel_mul_mat_q4_0_f32_sg16_swiglu = nullptr;
+            }
+            // only built where the device has acquire/release atomics of device scope
+            backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm = clCreateKernel(prog, "kernel_mul_mat_q4_0_f32_sg16_add_norm", &err);
+            if (err != CL_SUCCESS) {
+                backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm = nullptr;
+            }
+            CL_CHECK(clReleaseProgram(prog));
+        }
+        ggml_cl_require_wg_size(backend_ctx, &backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi, 64, "kernel_mul_mat_q4_0_f32_sg16_multi");
+        ggml_cl_require_wg_size(backend_ctx, &backend_ctx->kernel_mul_mat_q4_0_f32_sg16_swiglu, 64, "kernel_mul_mat_q4_0_f32_sg16_swiglu");
+        ggml_cl_require_wg_size(backend_ctx, &backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm, 64, "kernel_mul_mat_q4_0_f32_sg16_add_norm");
+        if (backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm != nullptr) {
+            const cl_int zero = 0;
+            backend_ctx->gemv_norm_cnt = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, sizeof(cl_int), nullptr, &err);
+            if (err == CL_SUCCESS) {
+                err = clEnqueueFillBuffer(backend_ctx->queue, backend_ctx->gemv_norm_cnt, &zero, sizeof(zero), 0, sizeof(zero), 0, nullptr, nullptr);
+            }
+            if (err != CL_SUCCESS) {
+                CL_CHECK(clReleaseKernel(backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm));
+                backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm = nullptr;
+            }
+        }
+        backend_ctx->disable_gemv_norm = getenv("GGML_OPENCL_DISABLE_GEMV_NORM") != nullptr;
         GGML_LOG_CONT(".");
     }
 
@@ -12903,6 +12954,7 @@ static bool ggml_cl_is_q4_0_gemv(const ggml_tensor * t) {
         t->src[0]->type == GGML_TYPE_Q4_0 && t->src[1]->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
         t->src[1]->ne[1] == 1 && t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1 &&
         t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 && t->src[0]->view_src == nullptr &&
+        t->src[0]->buffer != nullptr && t->src[0]->buffer->buft->iface.get_name == ggml_backend_opencl_buffer_type_get_name &&
         ggml_get_src_scale(t, 0) == nullptr &&
         ggml_is_contiguous(t->src[0]) && ggml_is_contiguous(t->src[1]) && ggml_is_contiguous(t);
 }
@@ -12937,15 +12989,150 @@ static bool ggml_cl_q4_0_gemv_multi(ggml_backend_t backend, ggml_cgraph * cgraph
         }
         mats[n++] = cand;
     }
-    if (n < 2) {
+    // the 16-wide family also runs a single GEMV here
+    cl_kernel kernel = backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi;
+    if (n < 2 && kernel == nullptr) {
         return false;
     }
 
-    // N_DST = 8 rows per subgroup and work-group (16-wide, 64-wide on Adreno), as in the single-matrix dispatch
-    const size_t nth = backend_ctx->gpu_family == ADRENO ? 64 : 16;
+    // N_DST = 8 rows per subgroup and work-group (16-wide, 64-wide on Adreno), as in the single-matrix dispatch; the 16-wide
+    // family's kernel: q4_0_gemv_rows rows per 64-wide work-group
+    const size_t nth  = kernel != nullptr ? 64 : backend_ctx->gpu_family == ADRENO ? 64 : 16;
+    const int    rows = kernel != nullptr ? backend_ctx->q4_0_gemv_rows : 8;
+    if (kernel == nullptr) {
+        kernel = backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi;
+    }
+    // the FFN gate and up GEMVs (nodes i and i + 1) whose only reader is the SwiGLU at i + 2: one launch writes silu(gate)*up
+    if (n == 2 && mats[1] == cgraph->nodes[i + 1] && i + 2 < cgraph->n_nodes && backend_ctx->kernel_mul_mat_q4_0_f32_sg16_swiglu != nullptr &&
+        kernel == backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi && !backend_ctx->disable_fusion) {
+        ggml_tensor * glu = cgraph->nodes[i + 2];
+        const enum ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+        const int outputs[] = { i + 2 };
+        if (glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(glu, 1) == 0 &&
+            glu->src[1] != nullptr && ((glu->src[0] == mats[0] && glu->src[1] == mats[1]) || (glu->src[0] == mats[1] && glu->src[1] == mats[0])) &&
+            !done[i + 2] && ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 1) && glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
+            ggml_are_same_shape(glu, mats[0]) && ggml_are_same_shape(mats[0], mats[1]) && !ggml_cl_tensors_overlap(glu, src1) &&
+            (glu->extra != nullptr || ggml_cl_host_alloc_of(glu) != nullptr)) {
+            const ggml_tensor * gate = glu->src[0];
+            const ggml_tensor * up   = glu->src[1];
+            ggml_tensor_extra_cl_q4_0 * eg = (ggml_tensor_extra_cl_q4_0 *)gate->src[0]->extra;
+            ggml_tensor_extra_cl_q4_0 * eu = (ggml_tensor_extra_cl_q4_0 *)up->src[0]->extra;
+            ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+            const cl_ulong offset1 = extra1->offset + src1->view_offs;
+            cl_mem   memd;
+            cl_ulong offsetd;
+            ggml_cl_tensor_mem(glu, &memd, &offsetd);
+            const int ne00 = gate->src[0]->ne[0];
+            const int ne01 = gate->src[0]->ne[1];
+            cl_kernel k = backend_ctx->kernel_mul_mat_q4_0_f32_sg16_swiglu;
+            CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &eg->q));
+            CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem),   &eg->d));
+            CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &eu->q));
+            CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_mem),   &eu->d));
+            CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_mem),   &extra1->data_device));
+            CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &offset1));
+            CL_CHECK(clSetKernelArg(k, 6, sizeof(cl_mem),   &memd));
+            CL_CHECK(clSetKernelArg(k, 7, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(k, 8, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(k, 9, sizeof(int),      &ne01));
+            size_t global_work_size[] = { (size_t)CEIL_DIV(ne01, backend_ctx->q4_0_gemv_rows)*64, 1, 1 };
+            size_t local_work_size[]  = { 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(k, 3, global_work_size, local_work_size, glu);
+            done[i] = done[i + 1] = done[i + 2] = true;
+            return true;
+        }
+    }
+    // a single GEMV whose only reader is the next node, an ADD of a vector of the same shape (the residual after the attention
+    // output and the FFN down projections): the 16-wide kernel adds it as it writes the rows. The ADD's output must not overlap
+    // src1, which other work-groups still read.
+    ggml_tensor * add = nullptr;
+    const ggml_tensor * res = nullptr;
+    if (n == 1 && kernel == backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi && !backend_ctx->disable_fusion &&
+        i + 1 < cgraph->n_nodes && !done[i + 1] && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+        ggml_tensor * a = cgraph->nodes[i + 1];
+        const ggml_tensor * r = a->src[0] == node ? a->src[1] : a->src[0];
+        if (r != node && r->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && ggml_are_same_shape(r, node) &&
+            ggml_is_contiguous(r) && ggml_is_contiguous(a) && (r->extra != nullptr || ggml_cl_host_alloc_of(r) != nullptr) &&
+            (a->extra != nullptr || ggml_cl_host_alloc_of(a) != nullptr) && !ggml_cl_tensors_overlap(a, src1)) {
+            add = a;
+            res = r;
+        }
+    }
+    // that GEMV + ADD followed by the RMS_NORM of the sum and a MUL by a weight row (the input norm of the next block): the
+    // last work-group of the launch computes the norm with the sums of kernel_rms_norm_mul and writes the MUL's output.
+    // Every work-group has read src1 and the residual before it counts itself, so the MUL's output may take their memory
+    // (the allocator gives it the GEMV input's, which is free after the GEMV).
+    if (add != nullptr && backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm != nullptr && !backend_ctx->disable_gemv_norm &&
+        i + 3 < cgraph->n_nodes && !done[i + 2] && !done[i + 3]) {
+        const enum ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int outputs[] = { i + 1, i + 3 };
+        ggml_tensor * rms = cgraph->nodes[i + 2];
+        ggml_tensor * mul = cgraph->nodes[i + 3];
+        const ggml_tensor * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        const int nr = (int)add->ne[0];
+        // the work-group size of ggml_opencl_op_rms_norm_fused
+        const int sgs    = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 16 : 0;
+        const int max_wg = (int)backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_rms_norm_mul);
+        int norm_nth = sgs;
+        while (norm_nth < nr && norm_nth < max_wg) {
+            norm_nth *= 2;
+        }
+        norm_nth = MIN(MIN(norm_nth, max_wg), MIN(nr, sgs*sgs));
+        cl_mem memx = nullptr, memw = nullptr, memy = nullptr;
+        cl_ulong offx = 0, offw = 0, offy = 0;
+        bool ok = sgs == 16 && rms->op == GGML_OP_RMS_NORM && rms->src[0] == add && mul->op == GGML_OP_MUL && w != nullptr && w != rms &&
+                  ggml_can_fuse_subgraph(cgraph, i, 4, ops, outputs, 2) && ggml_nrows(add) == 1 && nr % 4 == 0 &&
+                  norm_nth % 64 == 0 && norm_nth <= 256 && rms->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+                  w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && ggml_nelements(w) == nr && w->ne[0] == nr &&
+                  ggml_is_contiguous(mul) && ggml_are_same_shape(mul, add) &&
+                  (w->extra != nullptr || ggml_cl_host_alloc_of(w) != nullptr) &&
+                  (mul->extra != nullptr || ggml_cl_host_alloc_of(mul) != nullptr) &&
+                  !ggml_cl_tensors_overlap(mul, add) && !ggml_cl_tensors_overlap(mul, w);
+        if (ok) {
+            ggml_cl_tensor_mem(add, &memx, &offx);
+            ggml_cl_tensor_mem(w,   &memw, &offw);
+            ggml_cl_tensor_mem(mul, &memy, &offy);
+            ok = offx % 16 == 0 && offw % 16 == 0 && offy % 16 == 0;
+        }
+        if (ok) {
+            float eps;
+            memcpy(&eps, rms->op_params, sizeof(float));
+            ggml_tensor_extra_cl_q4_0 * extra0 = (ggml_tensor_extra_cl_q4_0 *)node->src[0]->extra;
+            ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+            const cl_ulong offset1 = extra1->offset + src1->view_offs;
+            cl_mem   memr;
+            cl_ulong offr;
+            ggml_cl_tensor_mem(res, &memr, &offr);
+            const int ne00 = node->src[0]->ne[0];
+            const int ne01 = node->src[0]->ne[1];
+            cl_kernel k = backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm;
+            CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &extra0->q));
+            CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_mem),   &extra0->d));
+            CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &extra1->data_device));
+            CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &offset1));
+            CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_mem),   &memx));
+            CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), &offx));
+            CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_mem),   &memr));
+            CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &offr));
+            CL_CHECK(clSetKernelArg(k,  8, sizeof(cl_mem),   &memw));
+            CL_CHECK(clSetKernelArg(k,  9, sizeof(cl_ulong), &offw));
+            CL_CHECK(clSetKernelArg(k, 10, sizeof(cl_mem),   &memy));
+            CL_CHECK(clSetKernelArg(k, 11, sizeof(cl_ulong), &offy));
+            CL_CHECK(clSetKernelArg(k, 12, sizeof(cl_mem),   &backend_ctx->gemv_norm_cnt));
+            CL_CHECK(clSetKernelArg(k, 13, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(k, 14, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(k, 15, sizeof(int),      &norm_nth));
+            CL_CHECK(clSetKernelArg(k, 16, sizeof(float),    &eps));
+            size_t global_work_size[] = { (size_t)CEIL_DIV(ne01, rows)*nth, 1, 1 };
+            size_t local_work_size[]  = { nth, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(k, 3, global_work_size, local_work_size, mul);
+            done[i] = done[i + 1] = done[i + 2] = done[i + 3] = true;
+            return true;
+        }
+    }
     int groups[3] = { 0, 0, 0 };
     for (int m = 0; m < n; m++) {
-        groups[m] = CEIL_DIV(mats[m]->src[0]->ne[1], 8);
+        groups[m] = CEIL_DIV(mats[m]->src[0]->ne[1], rows);
     }
     const int g1 = groups[0];
     const int g2 = groups[0] + groups[1];
@@ -12954,16 +13141,16 @@ static bool ggml_cl_q4_0_gemv_multi(ggml_backend_t backend, ggml_cgraph * cgraph
     cl_ulong offset1 = extra1->offset + src1->view_offs;
     const int ne00 = node->src[0]->ne[0];
 
-    cl_kernel kernel = backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi;
     for (int m = 0; m < 3; m++) {
         ggml_tensor * t = mats[m] ? mats[m] : mats[0];
         ggml_tensor_extra_cl_q4_0 * extra0 = (ggml_tensor_extra_cl_q4_0 *)t->src[0]->extra;
-        ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)t->extra;
-        cl_ulong offsetd = extrad->offset + t->view_offs;
+        cl_mem   memd;
+        cl_ulong offsetd;
+        ggml_cl_tensor_mem(m == 0 && add ? add : t, &memd, &offsetd);
         int ne01 = t->src[0]->ne[1];
         CL_CHECK(clSetKernelArg(kernel, m*5 + 0, sizeof(cl_mem),   &extra0->q));
         CL_CHECK(clSetKernelArg(kernel, m*5 + 1, sizeof(cl_mem),   &extra0->d));
-        CL_CHECK(clSetKernelArg(kernel, m*5 + 2, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kernel, m*5 + 2, sizeof(cl_mem),   &memd));
         CL_CHECK(clSetKernelArg(kernel, m*5 + 3, sizeof(cl_ulong), &offsetd));
         CL_CHECK(clSetKernelArg(kernel, m*5 + 4, sizeof(int),      &ne01));
     }
@@ -12972,13 +13159,27 @@ static bool ggml_cl_q4_0_gemv_multi(ggml_backend_t backend, ggml_cgraph * cgraph
     CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne00));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &g1));
     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &g2));
+    if (kernel == backend_ctx->kernel_mul_mat_q4_0_f32_sg16_multi) {
+        cl_mem   memr = extra1->data_device;
+        cl_ulong offr = 0;
+        if (res) {
+            ggml_cl_tensor_mem(res, &memr, &offr);
+        }
+        const int has_res = res != nullptr;
+        CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_mem),   &memr));
+        CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_ulong), &offr));
+        CL_CHECK(clSetKernelArg(kernel, 22, sizeof(int),      &has_res));
+    }
 
     size_t global_work_size[] = { (size_t)(groups[0] + groups[1] + groups[2])*nth, 1, 1 };
     size_t local_work_size[]  = { nth, 1, 1 };
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, mats[0]);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, add ? add : mats[0]);
 
     for (int m = 0; m < n; m++) {
         done[std::find(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, mats[m]) - cgraph->nodes] = true;
+    }
+    if (add) {
+        done[i + 1] = true;
     }
     return true;
 }
@@ -21940,6 +22141,54 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
         if (!ok) {
             GGML_LOG_WARN("ggml_opencl: rms_norm with several rows per work-group failed its self-check on %s, disabled\n", dev);
             backend_ctx->kernel_rms_norm_mul_rows = nullptr;
+        }
+    }
+
+    // a q4_0 GEMV, the residual add and the RMS_NORM + MUL of the sum in one launch: rows of 1024 (one float4 per work-item of
+    // kernel_rms_norm_mul), 2048 (two) and 640 (work-items without a float4); three launches in a row reuse the counter.
+    // The normed row is a graph output, so the reference is kernel_rms_norm_mul and not the norm + mul + add fusion,
+    // which would not write it.
+    if (backend_ctx->kernel_mul_mat_q4_0_f32_sg16_add_norm != nullptr && !backend_ctx->disable_gemv_norm) {
+        ggml_init_params params = { 48*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        const int nrs[3] = { 1024, 2048, 640 };
+        const int ks[3]  = { 256, 128, 64 };
+        std::vector<ggml_tensor *> fill, outs;
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        for (int c = 0; c < 3; c++) {
+            ggml_tensor * x  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ks[c]);
+            ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, ks[c], nrs[c]);
+            ggml_tensor * r  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nrs[c]);
+            ggml_tensor * wn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nrs[c]);
+            ggml_tensor * sum = ggml_add(ctx, ggml_mul_mat(ctx, wq, x), r);
+            ggml_tensor * y   = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-6f), wn);
+            ggml_set_output(y);
+            ggml_build_forward_expand(gf, ggml_add(ctx, sum, y));
+            fill.insert(fill.end(), { x, wq, r, wn });
+            outs.insert(outs.end(), { sum, y });
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        bool ok = false;
+        if (buf) {
+            for (size_t j = 0; j < fill.size(); j++) {
+                ggml_cl_check_fill(fill[j], 51 + (uint32_t)j, j % 4 == 2 ? 4.0f : 1.0f);
+            }
+            backend_ctx->disable_gemv_norm = true;
+            ok = ggml_cl_check_run(backend, gf, outs, outs, a);
+            backend_ctx->disable_gemv_norm = false;
+            ok = ok && ggml_cl_check_run(backend, gf, outs, outs, b) && a == b;
+            if (backend_ctx->attn_debug && a.size() == b.size()) {
+                for (size_t j = 0; j < a.size(); j++) {
+                    ggml_cl_check_ulp_f32(j % 2 ? "GEMV + add + norm: norm" : "GEMV + add + norm: sum", b[j], a[j], nrs[j/2]);
+                }
+            }
+            ok = ok && ggml_cl_check_run(backend, gf, outs, outs, b) && a == b;
+            ggml_backend_buffer_free(buf);
+        }
+        ggml_free(ctx);
+        if (!ok) {
+            GGML_LOG_WARN("ggml_opencl: GEMV + add + rms_norm in one launch failed its self-check on %s, disabled\n", dev);
+            backend_ctx->disable_gemv_norm = true;
         }
     }
 

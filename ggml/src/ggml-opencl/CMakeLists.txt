@@ -356,6 +356,7 @@ set(GGML_OPENCL_KERNELS
     mul_mm_f16_f32_mma
     mul_mm_f16_img
     mul_mv_q4_0_f32_8x_flat_multi
+    mul_mv_q4_0_f32_sg16
     softmax_4_wg
     attn_decode
     mul_mm_q4_1_f32_l4_lm
