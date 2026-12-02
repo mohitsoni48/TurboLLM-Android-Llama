@@ -36756,18 +36756,27 @@ static cl_kernel ggml_cl_f16_dequant_args(ggml_backend_opencl_context * backend_
     }
 }
 
-// the dequantize kernel for a weight in host memory in a layout of the CPU backend, nullptr if there is none or it failed the self-check
-static cl_kernel ggml_cl_f16_dequant_cpu_kernel(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0) {
+// the dequantize kernel for a weight in host memory in a layout of the CPU backend, nullptr if there is none or it failed the
+// self-check; *ils is the log2 of the byte interleave of the repacked layouts: 8 bytes on CPUs with int8 matrix multiply, 4 on
+// CPUs with only the dot product
+static cl_kernel ggml_cl_f16_dequant_cpu_kernel(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int * ils = nullptr) {
     if (!backend_ctx->f16_cpu_type[src0->type] || src0->view_src != nullptr || ggml_cl_host_alloc_of(src0) == nullptr) {
         return nullptr;
+    }
+    if (ils) {
+        *ils = 3;
     }
     if (!ggml_cl_in_cpu_repack(src0)) {
         return src0->type == GGML_TYPE_Q4_1 && ggml_cl_cpu_layout(src0) ? backend_ctx->kernel_f16_dequant_cpu_q4_1 : nullptr;
     }
     int64_t nrows = 0;
     int64_t interleave = 0;
-    if (ggml_cl_cpu_repack().get_layout == nullptr || !ggml_cl_cpu_repack().get_layout(src0, &nrows, &interleave) || interleave != 8) {
+    if (ggml_cl_cpu_repack().get_layout == nullptr || !ggml_cl_cpu_repack().get_layout(src0, &nrows, &interleave) ||
+        (interleave != 8 && interleave != 4)) {
         return nullptr;
+    }
+    if (ils) {
+        *ils = interleave == 8 ? 3 : 2;
     }
     switch (src0->type) {
         case GGML_TYPE_Q4_0: return nrows == 4 ? backend_ctx->kernel_f16_dequant_cpu_q4_0 : nullptr;
@@ -36887,7 +36896,8 @@ static void ggml_cl_f16_img_dequant(ggml_backend_opencl_context * backend_ctx, c
     size_t global[] = { (size_t)CEIL_DIV(rows/4, 16)*16, (size_t)CEIL_DIV(k/32, 4)*4 };
     size_t local[]  = { 16, 4 };
     if (ggml_cl_cpu_layout(src0)) {
-        cl_kernel dequant = ggml_cl_f16_dequant_cpu_kernel(backend_ctx, src0);
+        int       ils     = 3;
+        cl_kernel dequant = ggml_cl_f16_dequant_cpu_kernel(backend_ctx, src0, &ils);
         cl_mem   mem;
         cl_ulong off;
         ggml_cl_tensor_mem(src0, &mem, &off);
@@ -36898,6 +36908,7 @@ static void ggml_cl_f16_img_dequant(ggml_backend_opencl_context * backend_ctx, c
         CL_CHECK(clSetKernelArg(dequant, 4, sizeof(int),      &k));
         CL_CHECK(clSetKernelArg(dequant, 5, sizeof(int),      &row0));
         CL_CHECK(clSetKernelArg(dequant, 6, sizeof(int),      &rows));
+        CL_CHECK(clSetKernelArg(dequant, 7, sizeof(int),      &ils));
         backend_ctx->enqueue_ndrange_kernel(dequant, 2, global, local, t);
         return;
     }

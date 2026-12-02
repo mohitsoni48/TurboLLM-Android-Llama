@@ -222,9 +222,10 @@ kernel void kernel_f16_dequant(
 
 #if defined(DQ_Q4_0) || defined(DQ_Q4_1) || defined(DQ_Q8_0) || defined(DQ_Q4_K) || defined(DQ_Q6_K)
 // The same expansion from the layouts the CPU backend keeps, read in place (src + src_off): its repacked weights, q4_0 and
-// q8_0 in groups of 4 rows (block_q4_0x4, block_q8_0x4: the 4 scales, then 8 byte chunks of the 4 rows in turn, the nibbles
-// of q4_0 xor 8), q4_K and q6_K in groups of 8 rows (block_q4_Kx8, block_q6_Kx8), and the plain block_q4_1, which it does
-// not repack. The k-quant scales are rounded to f16 as kernel_mma_q4_K_scales and kernel_mma_q6_K_scales round them, so the
+// q8_0 in groups of 4 rows (block_q4_0x4, block_q8_0x4: the 4 scales, then chunks of 1 << ils bytes of the 4 rows in turn,
+// the nibbles of q4_0 xor 8), q4_K and q6_K in groups of 8 rows (block_q4_Kx8, block_q6_Kx8), and the plain block_q4_1, which
+// it does not repack. Chunks are 8 bytes on CPUs with int8 matrix multiply and 4 bytes on CPUs with only the dot product
+// (ils 3 or 2). The k-quant scales are rounded to f16 as kernel_mma_q4_K_scales and kernel_mma_q6_K_scales round them, so the
 // weights equal those of kernel_f16_dequant.
 kernel void kernel_f16_dequant_cpu(
         global const uchar * src,
@@ -233,7 +234,8 @@ kernel void kernel_f16_dequant_cpu(
         ulong dst_off,
         int K,
         int row0,
-        int n_rows
+        int n_rows,
+        int ils
 ) {
     const int r4 = get_global_id(0);
     const int ib = get_global_id(1);
@@ -297,7 +299,9 @@ kernel void kernel_f16_dequant_cpu(
 #endif
 #endif
 
-    // byte j of a row's plain block is byte j % 8 of the chunk (j / 8)*R + r of the repacked one, R rows per group
+    // byte j of a row's plain block is byte j % IL of the chunk (j / IL)*R + r of the repacked one, R rows per group, chunks
+    // of IL = 1 << ils bytes; j is a multiple of 4, so the 4 bytes read are in one chunk
+#define CPU_CHUNK(j, R, r) (((((j) >> ils)*(R) + (r)) << ils) + ((j) & ((1 << ils) - 1)))
     const int K4 = K / 4;
     global half4 * out = dst + dst_off + (((size_t)(r4 / F16_OB)*K4 + ib*8)*F16_OB + r4 % F16_OB)*4;
     for (int gr = 0; gr < 8; gr++) {
@@ -306,27 +310,27 @@ kernel void kernel_f16_dequant_cpu(
 #if defined(DQ_Q4_0)
             const int r = row % 4 + i;
             const int j = 4*(gr % 4);
-            const uchar4 b = as_uchar4(*(global const uint *)(blk + 8 + ((j/8)*4 + r)*8 + j%8) ^ 0x88888888u);
+            const uchar4 b = as_uchar4(*(global const uint *)(blk + 8 + CPU_CHUNK(j, 4, r)) ^ 0x88888888u);
             const float4 n = convert_float4(gr < 4 ? (b & (uchar4)0xF) : (b >> (uchar4)4));
             v[i] = sc[i]*(n - 8.0f);
 #elif defined(DQ_Q8_0)
             const int r = row % 4 + i;
             const int j = 4*gr;
-            v[i] = sc[i]*convert_float4(as_char4(*(global const uint *)(blk + 8 + ((j/8)*4 + r)*8 + j%8)));
+            v[i] = sc[i]*convert_float4(as_char4(*(global const uint *)(blk + 8 + CPU_CHUNK(j, 4, r))));
 #elif defined(DQ_Q4_1)
             const uchar4 b = as_uchar4(*(global const uint *)(blk[i] + 4 + 4*(gr % 4)));
             v[i] = sc[i].x*convert_float4(gr < 4 ? (b & (uchar4)0xF) : (b >> (uchar4)4)) + sc[i].y;
 #elif defined(DQ_Q4_K)
             const int r = row % 8 + i;
             const int j = 32*(sb/2) + 4*gr;
-            const uchar4 b = as_uchar4(*(global const uint *)(blk + 128 + ((j/8)*8 + r)*8 + j%8));
+            const uchar4 b = as_uchar4(*(global const uint *)(blk + 128 + CPU_CHUNK(j, 8, r)));
             v[i] = sc[i].x*convert_float4((sb & 1) ? (b >> (uchar4)4) : (b & (uchar4)0xF)) + sc[i].y;
 #else
             const int r  = row % 8 + i;
             const int jl = 64*h + 32*(qt & 1) + 4*gr;
             const int jh = 32*h + 4*gr;
-            const uchar4 lo = as_uchar4(*(global const uint *)(blk + 144  + ((jl/8)*8 + r)*8 + jl%8));
-            const uchar4 hi = as_uchar4(*(global const uint *)(blk + 1168 + ((jh/8)*8 + r)*8 + jh%8));
+            const uchar4 lo = as_uchar4(*(global const uint *)(blk + 144  + CPU_CHUNK(jl, 8, r)));
+            const uchar4 hi = as_uchar4(*(global const uint *)(blk + 1168 + CPU_CHUNK(jh, 8, r)));
             const int4 n = convert_int4(((lo >> (uchar4)((qt/2)*4)) & (uchar4)0xF) | (((hi >> (uchar4)(qt*2)) & (uchar4)3) << (uchar4)4)) - 32;
             v[i] = (gr < 4 ? sc[i].x : sc[i].y)*convert_float4(n);
 #endif
@@ -336,6 +340,7 @@ kernel void kernel_f16_dequant_cpu(
         out[gr*F16_OB*4 + 2] = convert_half4((float4)(v[0].s2, v[1].s2, v[2].s2, v[3].s2));
         out[gr*F16_OB*4 + 3] = convert_half4((float4)(v[0].s3, v[1].s3, v[2].s3, v[3].s3));
     }
+#undef CPU_CHUNK
 }
 #endif
 
