@@ -11954,12 +11954,33 @@ static void ggml_backend_opencl_free(ggml_backend_t backend) {
     ggml_cl_free(backend);
 }
 
+static void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
+
+// a tensor of a device buffer whose bytes are copied as they are (no layout conversion), on a GPU with async_input
+static bool ggml_cl_async_plain(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor) {
+    const ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    const bool plain = tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_I32 ||
+                       tensor->type == GGML_TYPE_I64 || tensor->type == GGML_TYPE_I16 || tensor->type == GGML_TYPE_I8;
+    return ggml_cl_vendor_params_for(backend_ctx->gpu_family).async_input && plain && buf != nullptr &&
+           buf->buft->iface.get_name == ggml_backend_opencl_buffer_type_get_name;
+}
+
+// Plain tensors in a device buffer are written without waiting: data must stay as it is until the backend is synchronized.
+// Other tensors are converted while they are written (ggml_backend_opencl_buffer_set_tensor), which waits, as on GPUs
+// without async_input.
 static void ggml_backend_opencl_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    GGML_UNUSED(backend);
-    GGML_UNUSED(tensor);
-    GGML_UNUSED(data);
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
+    auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
+    if (!ggml_cl_async_plain(backend_ctx, tensor)) {
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
+    GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
+    ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
+    GGML_ASSERT(extra);
+    // a view reuses its parent's extra, whose offset does not include view_offs
+    CL_CHECK(clEnqueueWriteBuffer(backend_ctx->queue, extra->data_device, CL_FALSE, extra->offset + tensor->view_offs + offset, size, data,
+                                  0, nullptr, nullptr));
 }
 
 static void ggml_backend_opencl_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -14854,7 +14875,7 @@ static void ggml_backend_opencl_graph_optimize(ggml_backend_t backend, ggml_cgra
 static ggml_backend_i ggml_backend_opencl_i = {
     /* .get_name                = */ ggml_backend_opencl_name,
     /* .free                    = */ ggml_backend_opencl_free,
-    /* .set_tensor_async        = */ NULL,  /* ggml_backend_opencl_set_tensor_async */
+    /* .set_tensor_async        = */ ggml_backend_opencl_set_tensor_async,
     /* .get_tensor_async        = */ NULL,  /* ggml_backend_opencl_get_tensor_async */
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
@@ -20429,7 +20450,7 @@ static void ggml_backend_opencl_device_get_props(ggml_backend_dev_t dev, struct 
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ false,
         /* .mmap_support          = */ false,
-        /* .fast_async_host_input = */ false,
+        /* .fast_async_host_input = */ ggml_cl_vendor_params_for(((const ggml_backend_opencl_device_context *) dev->context)->gpu_family).async_input,
     };
 }
 
