@@ -1384,7 +1384,7 @@ struct ggml_backend_opencl_context {
     bool disable_attn_strided = false;     // GGML_OPENCL_DISABLE_ATTN_STRIDED
     bool disable_soft_max_f16 = false;     // GGML_OPENCL_DISABLE_SOFTMAX_F16
     int  attn_debug = 0;                   // GGML_OPENCL_ATTN_DEBUG: 1 = the first uses of each path, 2 = all
-    bool attn_single_token = false;        // GGML_OPENCL_ATTN_SINGLE_TOKEN: the norm paths also for one token (not measured)
+    bool attn_single_token = false;        // the norm paths also for one token (GGML_OPENCL_ATTN_SINGLE_TOKEN)
     bool qk_norm_rope_rows = true;         // kernel_qk_norm_rope_f32 may write f16 cache rows (self-check)
     bool attn_cont_copy = false;           // self-check: take the linear copy to the CONT also where it is not needed
     ggml_cl_buffer vt_ok;                  // int: 1 when the indices tested last have the layout of the transposed cache
@@ -10912,7 +10912,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->disable_qkv_norm_rope   = getenv("GGML_OPENCL_DISABLE_QKV_NORM_ROPE") != nullptr;
     backend_ctx->disable_attn_strided    = getenv("GGML_OPENCL_DISABLE_ATTN_STRIDED") != nullptr;
     backend_ctx->disable_soft_max_f16    = getenv("GGML_OPENCL_DISABLE_SOFTMAX_F16") != nullptr;
-    backend_ctx->attn_single_token       = getenv("GGML_OPENCL_ATTN_SINGLE_TOKEN") != nullptr;
+    // fewer launches per generated token, on by default where measured (16-wide family); results differ at the rounding level
+    if (const char * env = getenv("GGML_OPENCL_ATTN_SINGLE_TOKEN")) {
+        backend_ctx->attn_single_token = atoi(env) != 0;
+    } else {
+        backend_ctx->attn_single_token = ggml_cl_sg16_family(backend_ctx->gpu_family);
+    }
     if (const char * env = getenv("GGML_OPENCL_ATTN_DEBUG")) {
         backend_ctx->attn_debug = atoi(env);
     }
