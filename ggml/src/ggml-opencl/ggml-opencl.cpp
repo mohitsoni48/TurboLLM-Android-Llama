@@ -13368,7 +13368,8 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     // submit work while the rest of the graph is enqueued (Mali starts the queue only on a flush; the Arm OpenCL guide
-    // recommends an early first flush on all its GPUs)
+    // recommends an early first flush on all its GPUs): flushes after nodes 2, 4, ..., 32, so that the GPU starts on the
+    // first kernels instead of waiting for 64 nodes at the start of every graph, then every 64 nodes
     const int flush_every = 64;
 
     std::vector<bool> done;
@@ -13412,7 +13413,7 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
         //       dependencies.
         sync_with_other_backends(backend);
 
-        if (flush_every > 0 && i > 0 && i % flush_every == 0) {
+        if (flush_every > 0 && i > 0 && (i % flush_every == 0 || (i < flush_every && (i & (i - 1)) == 0 && i >= 2))) {
             CL_CHECK(clFlush(backend_ctx->queue));
         }
 
