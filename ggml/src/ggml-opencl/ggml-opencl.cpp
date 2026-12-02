@@ -199,9 +199,10 @@ static ggml_cl_vendor_params ggml_cl_vendor_params_for(GPU_FAMILY gpu_family) {
     }
 }
 
-// Mali rejects a local size larger than the global size. The clamp gives the single partial work-group that non-uniform work-groups give elsewhere.
+// Mali rejects a local size larger than the global size. The clamp gives the single partial work-group that non-uniform work-groups
+// give elsewhere (get_local_size() is the same either way), so it is applied on all GPUs of the generic kernels.
 static void ggml_cl_clamp_local_size(GPU_FAMILY gpu_family, cl_uint work_dim, const size_t * global_work_size, size_t * local_work_size) {
-    if (gpu_family != GPU_FAMILY::MALI || local_work_size == nullptr) {
+    if (!ggml_cl_sg16_family(gpu_family) || local_work_size == nullptr) {
         return;
     }
     for (cl_uint i = 0; i < work_dim; i++) {
@@ -1568,7 +1569,7 @@ struct ggml_backend_opencl_context {
             }
         }
         size_t local_clamped[3];
-        if (gpu_family == MALI && local_work_size != nullptr) {
+        if (ggml_cl_sg16_family(gpu_family) && local_work_size != nullptr) {
             std::copy(local_work_size, local_work_size + work_dim, local_clamped);
             ggml_cl_clamp_local_size(gpu_family, work_dim, global_work_size, local_clamped);
             local_work_size = local_clamped;
@@ -4712,8 +4713,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
-    // mul_mm_q8_1_mma and its activation pre-pass, Mali only
-    if (backend_ctx->gpu_family == MALI && backend_ctx->has_arm_matrix_multiply) {
+    // mul_mm_q8_1_mma and its activation pre-pass, on GPUs with Arm's matrix multiply extension
+    if (backend_ctx->has_arm_matrix_multiply) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "mul_mm_q8_1_mma.cl.h"
@@ -4811,8 +4812,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
-    // mul_mm_f16_f32_mma, Mali only
-    if (backend_ctx->gpu_family == MALI && backend_ctx->has_arm_matrix_multiply) {
+    // mul_mm_f16_f32_mma, on GPUs with Arm's matrix multiply extension
+    if (backend_ctx->has_arm_matrix_multiply) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "mul_mm_f16_f32_mma.cl.h"
@@ -5214,8 +5215,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         const std::string kernel_src = read_file("rope.cl");
 #endif
         std::string rope_opts = compile_opts;
-        // the fast-math sin/cos of the Mali compiler miss the f16 rope tolerance
-        if (backend_ctx->gpu_family == MALI) {
+        // the fast-math sin/cos of the Mali compiler miss the f16 rope tolerance; unmeasured elsewhere, so the same on all GPUs of
+        // the generic kernels
+        if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
             for (const char * opt : { " -cl-unsafe-math-optimizations", " -cl-fast-relaxed-math" }) {
                 const size_t pos = rope_opts.find(opt);
                 if (pos != std::string::npos) {
@@ -21069,7 +21071,7 @@ static void load_cl_kernels_attn_prompt(ggml_backend_opencl_context * backend_ct
 
     // as for rope: the fast-math sin/cos of the Mali compiler miss the f16 rope tolerance
     std::string rope_opts = compile_opts;
-    if (backend_ctx->gpu_family == MALI) {
+    if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         for (const char * opt : { " -cl-unsafe-math-optimizations", " -cl-fast-relaxed-math" }) {
             const size_t pos = rope_opts.find(opt);
             if (pos != std::string::npos) {
