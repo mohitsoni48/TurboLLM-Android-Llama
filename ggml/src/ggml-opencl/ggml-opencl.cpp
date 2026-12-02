@@ -20460,8 +20460,14 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
         backend_ctx->disable_f16_matmul = false;
         const double err_f16 = ggml_cl_check_mul_mat(backend, t, 256, 64, 40, 1);
         const bool accurate = err_f16 <= 2.0*err_old + 1e-7;
+        // a previous path that fails the tolerance of the self-check loses to an fp16 matmul that passes it, whatever the speed
+        const bool old_ok = err_old < 1e-3;
+        if (!old_ok) {
+            GGML_LOG_WARN("ggml_opencl: the previous %s weight matmul fails its check on %s (nmse %.1e)\n", ggml_type_name(t),
+                          backend_ctx->device_name.c_str(), err_old);
+        }
         // the timing runs while the process may still be busy loading, so the previous path needs a clear margin
-        backend_ctx->f16_matmul_type[t] = accurate && ms_f16 < 1.1*ms_old;
+        backend_ctx->f16_matmul_type[t] = accurate && (ms_f16 < 1.1*ms_old || (!old_ok && err_f16 < 1e-3));
         char line[160];
         snprintf(line, sizeof(line), " %s %.2f/%.2f ms nmse %.1e/%.1e -> %s", ggml_type_name(t), ms_f16, ms_old, err_f16, err_old,
                  backend_ctx->f16_matmul_type[t] ? "fp16" : "previous");
