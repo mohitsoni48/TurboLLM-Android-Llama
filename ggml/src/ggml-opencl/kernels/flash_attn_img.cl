@@ -18,6 +18,10 @@
 #define F16_ACT_MAX 4096.0f
 
 #define FA_DEC_CHUNK 128
+
+// x is -inf (a masked score): compared by its bits, since these programs are built with -cl-finite-math-only, under which a
+// compiler may fold a float compare with infinity
+#define FA_IS_NEG_INF(x) (as_uint(x) == 0xff800000u)
 #define FA_DEC_D     256
 
 #ifndef FA_DECODE_ONLY
@@ -194,7 +198,7 @@ kernel void kernel_fa_bounds(
             global const char * row = mask + mask_off + q*mask_nb1;
             for (int j = get_local_id(0); j < n_kv; j += get_local_size(0)) {
                 const float x = mask_type == 1 ? vload_half(j, (global const half *)row) : ((global const float *)row)[j];
-                if (x != -INFINITY) {
+                if (!FA_IS_NEG_INF(x)) {
                     last = max(last, j + 1);
                 }
             }
@@ -377,7 +381,7 @@ kernel void kernel_fa_softmax(
     for (int i = 0; i < 16; i++) {
         mx = fmax(mx, part[row + 16*i]);
     }
-    if (mx == -INFINITY) {
+    if (FA_IS_NEG_INF(mx)) {
         mx = 0.0f;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -540,7 +544,7 @@ kernel void kernel_fa_decode_split(
     barrier(CLK_LOCAL_MEM_FENCE);
     float pe[FA_HPW];
     for (int g = 0; g < FA_HPW; g++) {
-        pe[g] = m[g] == -INFINITY ? 0.0f : exp(sc[g] - m[g]);
+        pe[g] = FA_IS_NEG_INF(m[g]) ? 0.0f : exp(sc[g] - m[g]);
         p_loc[g*FA_DEC_CHUNK + tid] = pe[g];
         acc_loc[g*FA_DEC_CHUNK + tid] = (float2)(pe[g], 0.0f);
     }
@@ -628,13 +632,13 @@ kernel void kernel_fa_decode_merge(
     }
     float lt = 0.0f;
     for (int c = 0; c < n_split; c++) {
-        lt += p[c*ps] == -INFINITY ? 0.0f : exp(p[c*ps] - mt)*p[c*ps + 1];
+        lt += FA_IS_NEG_INF(p[c*ps]) ? 0.0f : exp(p[c*ps] - mt)*p[c*ps + 1];
     }
     global float * out = (global float *)(dst + offset + h*nb1);
     for (int d = tid; d < DV; d += nth) {
         float a = 0.0f;
         for (int c = 0; c < n_split; c++) {
-            if (p[c*ps] != -INFINITY) {
+            if (!FA_IS_NEG_INF(p[c*ps])) {
                 a += exp(p[c*ps] - mt)*p[c*ps + 2 + d];
             }
         }
