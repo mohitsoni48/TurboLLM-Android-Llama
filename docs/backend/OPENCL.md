@@ -59,9 +59,18 @@ However, A6x GPUs in phones are likely not supported due to the outdated driver 
 ### Mali and other GPUs
 
 GPUs other than Adreno and Intel (Mali, and any other GPU with OpenCL 2.0+, `cl_khr_fp16` and 16-wide subgroups) run the
-generic kernels. They are opt-in, because on the phones measured so far (Mali-G715) the prompt runs faster than on the CPU
-but token generation is slower: set `GGML_OPENCL_ALLOW_ALL_GPUS=1` (`GGML_OPENCL_MALI=1` also works on Mali). Only
-Mali-G715 has been tested.
+generic kernels. They are accepted by default and reported as integrated GPUs, so llama uses them by default only when no
+backend offers another GPU (see `docs/android-fork-guide.md`, section 4.5); `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses them.
+On the phones measured so far (Mali-G715) the prompt runs faster than on the CPU but token generation is slower.
+
+Mali GPUs of the Valhall architecture and later (Mali-G57, G68, G77, G78, G310, G510, G610, G710, G615, G715 and newer, Immortalis
+included) have 16-wide subgroups. The Bifrost GPUs (Mali-G31, G51, G52, G71, G72, G76) have 4 or 8-wide subgroups and the Midgard
+GPUs (Mali-T series) only OpenCL 1.2; the backend refuses them. Only Mali-G715 has been tested.
+
+Beyond these, an OpenCL 3.0 GPU must support non-uniform work-groups (optional in 3.0), or it is refused. The image paths
+need read-write `CL_RGBA` / `CL_HALF_FLOAT` 2D images, the kernels that use `sub_group_shuffle` need a subgroup shuffle
+extension, and a kernel whose work-group limit (`CL_KERNEL_WORK_GROUP_SIZE`) is below its launch size is not used; the
+paths concerned are then off, with a log line.
 
 | Mali GPU                         | Status  |
 |:--------------------------------:|:-------:|
@@ -69,10 +78,12 @@ Mali-G715 has been tested.
 
 ### Generic paths and their switches
 
-At backend start the paths below run once on a small problem and are compared with a CPU computation; a path that does
-not build, does not run or does not match is disabled for the session with a log line. The fp16 weight matmul is also
-timed against the kernel it would replace (1024x1024 weights, 256 tokens) per weight type and only used where it is
-faster; the result is stored next to the program binary cache (see below), keyed by device and driver.
+Once per process, when the device is first asked which operations it takes (in llama: before a model places its weights)
+or when a backend is created, the paths below run on a small problem and are compared with a CPU computation; a path that does not build, does not run or
+does not match is disabled for the session with a log line, and a GPU whose 16-wide kernels fail takes no operations. The
+fp16 weight matmul is also timed against the kernel it would replace (1024x1024 weights, 512 tokens) per weight type and
+only used where it is faster, or where the kernel it would replace fails the check; the result is stored next to the
+program binary cache (see below), keyed by device and driver.
 
 The five prompt attention rows of the table (from `rms_norm_rows.cl` to the f16 soft_max output) are checked against
 the kernels they replace instead: the results must be equal bit for bit, except for the norm + RoPE kernel, which must
