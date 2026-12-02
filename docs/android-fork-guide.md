@@ -146,7 +146,7 @@ for models with recurrent layers (Mamba, the convolution layers of LFM2), whose 
 that `op_offload` is not used, and the context runs on the CPU.
 
 What to expect: the work of long prompts moves from the CPU cores to the GPU, at the price of more memory in use than a CPU-only
-context and of different results. On the test phone the OpenCL mode processes prompts about twice as fast as the CPU and the
+context and of different results. On the test phone the OpenCL mode processes prompts much faster than the CPU and the
 Vulkan mode a little faster than the CPU; generation is the CPU's in both. Measure with your model on your target phones before
 enabling it.
 
@@ -156,8 +156,8 @@ Upstream's OpenCL backend does not accept Mali. This fork accepts Mali and other
 half precision, 16-wide subgroups, which on Mali means Mali-G57, G77 and later; the older Bifrost and Midgard GPUs are refused) and
 runs them on its generic kernels. `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses them. It is another implementation than the CPU path (half precision weights and activations in the prompt
 matmuls and in the attention of prompts), so its results are close to those of the CPU but not the same. On the test phone it is
-the fastest way to process long prompts, and slower than the CPU for generation when the layers are on the GPU: use it through
-the hybrid of section 4.2 unless the CPU cores must stay free.
+the fastest way to process long prompts; with all layers on the GPU, generation is about as fast as on the CPU with a short
+context and faster with a long one.
 
 Flash attention runs on the GPU on Mali (prompts in query tiles on the half precision matmul kernel, single tokens with their own
 kernel). `GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back. The paths used on Adreno and Intel GPUs
