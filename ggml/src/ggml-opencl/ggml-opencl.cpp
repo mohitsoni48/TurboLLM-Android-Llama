@@ -1371,6 +1371,7 @@ struct ggml_backend_opencl_context {
     // prompt attention paths (ggml_cl_attn_prompt_node), each with its switch
     cl_kernel kernel_rms_norm_mul_rows = nullptr;   // rms_norm + mul, several rows per work-group
     cl_kernel kernel_qk_norm_rope_f32 = nullptr;    // rms_norm + mul + rope, optionally into f16 cache rows
+    cl_kernel kernel_qkv_norm_rope_f32 = nullptr;   // one token: that of Q and of K and the V cache row, in one launch
     cl_kernel kernel_set_rows_vt_check = nullptr;
     cl_kernel kernel_set_rows_f16_vt = nullptr;     // set_rows of single values into the transposed f16 cache
     cl_kernel kernel_soft_max_4_wg_f16 = nullptr;   // kernel_soft_max_4_wg with f16 output
@@ -1379,6 +1380,7 @@ struct ggml_backend_opencl_context {
     bool disable_qkv_post_fusion = false;  // GGML_OPENCL_DISABLE_QKV_POST_FUSION: the next two together
     bool disable_qk_norm_rope = false;     // GGML_OPENCL_DISABLE_QK_NORM_ROPE
     bool disable_kv_write_fusion = false;  // GGML_OPENCL_DISABLE_KV_WRITE_FUSION
+    bool disable_qkv_norm_rope = false;    // GGML_OPENCL_DISABLE_QKV_NORM_ROPE
     bool disable_attn_strided = false;     // GGML_OPENCL_DISABLE_ATTN_STRIDED
     bool disable_soft_max_f16 = false;     // GGML_OPENCL_DISABLE_SOFTMAX_F16
     int  attn_debug = 0;                   // GGML_OPENCL_ATTN_DEBUG: 1 = the first uses of each path, 2 = all
@@ -10907,6 +10909,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->disable_qkv_post_fusion = getenv("GGML_OPENCL_DISABLE_QKV_POST_FUSION") != nullptr;
     backend_ctx->disable_qk_norm_rope    = getenv("GGML_OPENCL_DISABLE_QK_NORM_ROPE") != nullptr;
     backend_ctx->disable_kv_write_fusion = getenv("GGML_OPENCL_DISABLE_KV_WRITE_FUSION") != nullptr;
+    backend_ctx->disable_qkv_norm_rope   = getenv("GGML_OPENCL_DISABLE_QKV_NORM_ROPE") != nullptr;
     backend_ctx->disable_attn_strided    = getenv("GGML_OPENCL_DISABLE_ATTN_STRIDED") != nullptr;
     backend_ctx->disable_soft_max_f16    = getenv("GGML_OPENCL_DISABLE_SOFTMAX_F16") != nullptr;
     backend_ctx->attn_single_token       = getenv("GGML_OPENCL_ATTN_SINGLE_TOKEN") != nullptr;
@@ -21471,6 +21474,9 @@ static void load_cl_kernels_attn_prompt(ggml_backend_opencl_context * backend_ct
     if (!backend_ctx->disable_qkv_post_fusion && !backend_ctx->disable_qk_norm_rope) {
         cl_program prog = build_program_from_source(backend_ctx, src_qk_norm_rope.c_str(), rope_opts, false);
         backend_ctx->kernel_qk_norm_rope_f32 = load(prog, "kernel_qk_norm_rope_f32", sgs);
+        if (!backend_ctx->disable_kv_write_fusion && !backend_ctx->disable_qkv_norm_rope) {
+            backend_ctx->kernel_qkv_norm_rope_f32 = load(prog, "kernel_qkv_norm_rope_f32", sgs);
+        }
         if (prog) {
             CL_CHECK(clReleaseProgram(prog));
         }
@@ -21594,14 +21600,20 @@ static bool ggml_cl_rms_norm_mul_rows(ggml_backend_t backend, const ggml_tensor 
     return true;
 }
 
-// RMS_NORM, MUL by a [ne00] weight and ROPE at nodes i, i+1, i+2 as one kernel (kernel_qk_norm_rope_f32).
+// The chain RMS_NORM, MUL by a [ne00] weight and ROPE at nodes i, i+1, i+2, as kernel_qk_norm_rope_f32 takes it.
 // When the rotated values go only to a SET_ROWS into an f16 tensor (the K cache), the kernel writes those rows and the
-// SET_ROWS node is done too. Returns false when something does not fit; the nodes then run one by one.
-static bool ggml_cl_qk_norm_rope(ggml_backend_t backend, const ggml_cgraph * cgraph, int i, std::vector<bool> & skip) {
-    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
-    cl_kernel kernel = backend_ctx->kernel_qk_norm_rope_f32;
-    if (kernel == nullptr || backend_ctx->disable_qkv_post_fusion || backend_ctx->disable_qk_norm_rope ||
-        !ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
+// SET_ROWS node (i+4) is done too.
+struct ggml_cl_norm_rope {
+    const ggml_tensor * x, * w, * pos, * rope, * set_rows;
+    int ne00, ne01, ne02, ne03;
+    int n_ctx_orig, neox;
+    float eps, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    cl_ulong offset_x, offset_w, offset_p, offset_d;
+};
+
+// Fills c for node i. Returns false when the nodes do not fit the kernel.
+static bool ggml_cl_norm_rope_at(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i, ggml_cl_norm_rope & c) {
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
         return false;
     }
 
@@ -21702,85 +21714,281 @@ static bool ggml_cl_qk_norm_rope(ggml_backend_t backend, const ggml_cgraph * cgr
         return false;
     }
 
-    // lanes per row and rows per work-group as in ggml_cl_rms_norm_mul_rows
+    c = { x, w, pos, rope, set_rows, ne00, ne01, ne02, ne03, n_ctx_orig, mode == GGML_ROPE_TYPE_NEOX,
+          eps, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, offset_x, offset_w, offset_p, offset_d };
+    return true;
+}
+
+// Lanes per row and rows per work-group as in ggml_cl_rms_norm_mul_rows; rows also divides ne01_b (the K rows of the
+// launch of Q and K). Returns false when a row does not fit a work-group.
+static bool ggml_cl_norm_rope_wg(const ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, int ne00, int ne01, int ne01_b,
+                                 int & nth, int & rows) {
     const int sgs = ggml_cl_attn_sgs(backend_ctx);
-    const int nth = CEIL_DIV(ne00/4, sgs)*sgs;
+    nth = CEIL_DIV(ne00/4, sgs)*sgs;
     const int max_wg = MIN((int)backend_ctx->get_kernel_workgroup_size(kernel), sgs*sgs);
     if (nth > max_wg) {
         return false;
     }
-    int rows = MIN(max_wg/nth, ne01);
-    while (rows > 1 && ne01 % rows != 0) {
+    rows = MIN(max_wg/nth, ne01);
+    while (rows > 1 && (ne01 % rows != 0 || ne01_b % rows != 0)) {
         rows--;
     }
-    if (((size_t)rows*sgs + ne00)*sizeof(float) > backend_ctx->local_mem_size) {
+    return ((size_t)rows*sgs + ne00)*sizeof(float) <= backend_ctx->local_mem_size;
+}
+
+// The chain of ggml_cl_norm_rope_at at node i as one kernel (kernel_qk_norm_rope_f32). Returns false when something
+// does not fit; the nodes then run one by one.
+static bool ggml_cl_qk_norm_rope(ggml_backend_t backend, const ggml_cgraph * cgraph, int i, std::vector<bool> & skip) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    cl_kernel kernel = backend_ctx->kernel_qk_norm_rope_f32;
+    ggml_cl_norm_rope c;
+    if (kernel == nullptr || backend_ctx->disable_qkv_post_fusion || backend_ctx->disable_qk_norm_rope ||
+        !ggml_cl_norm_rope_at(backend_ctx, cgraph, i, c)) {
         return false;
     }
 
-    const int neox    = mode == GGML_ROPE_TYPE_NEOX;
-    const int dst_f16 = set_rows != nullptr;
+    int nth, rows;
+    if (!ggml_cl_norm_rope_wg(backend_ctx, kernel, c.ne00, c.ne01, c.ne01, nth, rows)) {
+        return false;
+    }
+    const int sgs     = ggml_cl_attn_sgs(backend_ctx);
+    const int dst_f16 = c.set_rows != nullptr;
 
-    cl_mem   mem_d   = extra_d->data_device;
-    cl_mem   mem_i   = extra_x->data_device;
-    cl_ulong off_i   = 0;
-    cl_ulong nb01    = x->nb[1],    nb02 = x->nb[2],    nb03 = x->nb[3];
-    cl_ulong nb1     = rope->nb[1], nb2  = rope->nb[2], nb3  = rope->nb[3];
-    if (set_rows != nullptr) {
-        const ggml_tensor * idx = set_rows->src[1];
-        const ggml_tensor_extra_cl * extra_s = (const ggml_tensor_extra_cl *)set_rows->extra;
+    const ggml_tensor_extra_cl * extra_x = (const ggml_tensor_extra_cl *)c.x->extra;
+    const ggml_tensor_extra_cl * extra_w = (const ggml_tensor_extra_cl *)c.w->extra;
+    const ggml_tensor_extra_cl * extra_p = (const ggml_tensor_extra_cl *)c.pos->extra;
+    const ggml_tensor_extra_cl * extra_d = (const ggml_tensor_extra_cl *)c.rope->extra;
+
+    cl_mem   mem_d    = extra_d->data_device;
+    cl_ulong offset_d = c.offset_d;
+    cl_mem   mem_i    = extra_x->data_device;
+    cl_ulong off_i    = 0;
+    cl_ulong nb01     = c.x->nb[1],    nb02 = c.x->nb[2],    nb03 = c.x->nb[3];
+    cl_ulong nb1      = c.rope->nb[1], nb2  = c.rope->nb[2], nb3  = c.rope->nb[3];
+    if (c.set_rows != nullptr) {
+        const ggml_tensor * idx = c.set_rows->src[1];
+        const ggml_tensor_extra_cl * extra_s = (const ggml_tensor_extra_cl *)c.set_rows->extra;
         const ggml_tensor_extra_cl * extra_i = (const ggml_tensor_extra_cl *)idx->extra;
         mem_d    = extra_s->data_device;
-        offset_d = extra_s->offset + set_rows->view_offs;
+        offset_d = extra_s->offset + c.set_rows->view_offs;
         mem_i    = extra_i->data_device;
         off_i    = extra_i->offset + idx->view_offs;
-        nb1      = ne00*sizeof(ggml_fp16_t);
-        nb2      = set_rows->nb[1];
+        nb1      = c.ne00*sizeof(ggml_fp16_t);
+        nb2      = c.set_rows->nb[1];
         nb3      = 0;
     }
 
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra_x->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset_x));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &c.offset_x));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra_w->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset_w));
+    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &c.offset_w));
     CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra_p->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset_p));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &c.offset_p));
     CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &mem_i));
     CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &off_i));
     CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_mem),   &mem_d));
     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &offset_d));
-    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &c.ne00));
     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb01));
     CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb02));
     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb03));
     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb1));
     CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb2));
     CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nb3));
-    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(float),    &eps));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(float),    &c.eps));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &nth));
     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &sgs));
-    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &n_ctx_orig));
-    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(float),    &freq_base));
-    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(float),    &freq_scale));
-    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),    &ext_factor));
-    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float),    &attn_factor));
-    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(float),    &beta_fast));
-    CL_CHECK(clSetKernelArg(kernel, 26, sizeof(float),    &beta_slow));
-    CL_CHECK(clSetKernelArg(kernel, 27, sizeof(int),      &neox));
+    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &c.n_ctx_orig));
+    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(float),    &c.freq_base));
+    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(float),    &c.freq_scale));
+    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),    &c.ext_factor));
+    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float),    &c.attn_factor));
+    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(float),    &c.beta_fast));
+    CL_CHECK(clSetKernelArg(kernel, 26, sizeof(float),    &c.beta_slow));
+    CL_CHECK(clSetKernelArg(kernel, 27, sizeof(int),      &c.neox));
     CL_CHECK(clSetKernelArg(kernel, 28, sizeof(int),      &dst_f16));
     CL_CHECK(clSetKernelArg(kernel, 29, sizeof(float)*sgs*rows, NULL));
-    CL_CHECK(clSetKernelArg(kernel, 30, sizeof(float)*ne00,     NULL));
+    CL_CHECK(clSetKernelArg(kernel, 30, sizeof(float)*c.ne00,   NULL));
 
-    size_t global_work_size[] = { (size_t)(ne01/rows)*rows*nth, (size_t)ne02, (size_t)ne03 };
+    size_t global_work_size[] = { (size_t)(c.ne01/rows)*rows*nth, (size_t)c.ne02, (size_t)c.ne03 };
     size_t local_work_size[]  = { (size_t)rows*nth, 1, 1 };
 
-    ggml_cl_attn_debug(backend_ctx, set_rows ? 2 : 1, set_rows ? "norm + rope + f16 cache rows" : "norm + rope", rope);
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, rope);
+    ggml_cl_attn_debug(backend_ctx, c.set_rows ? 2 : 1, c.set_rows ? "norm + rope + f16 cache rows" : "norm + rope", c.rope);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, c.rope);
 
     skip[i+1] = true;
     skip[i+2] = true;
-    if (set_rows != nullptr) {
+    if (c.set_rows != nullptr) {
         skip[i+4] = true;
     }
+    return true;
+}
+
+// the next node after node i that is not a view, within 8 nodes; -1 if there is none
+static int ggml_cl_next_compute_node(const ggml_cgraph * cgraph, int i) {
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8; j++) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE &&
+            t->op != GGML_OP_NONE) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+// One token: the Q chain at node i (norm + rope), the K chain right after it (norm + rope + f16 cache row) and the SET_ROWS
+// of V into its f16 cache right after that, with only views between them, as one kernel (kernel_qkv_norm_rope_f32). Q and
+// K are computed as by ggml_cl_qk_norm_rope and V converted as by kernel_set_rows_f16_i64, so the values do not change.
+// Every input of the three is computed before node i, as only views lie between them.
+static bool ggml_cl_qkv_norm_rope(ggml_backend_t backend, const ggml_cgraph * cgraph, int i, std::vector<bool> & skip) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    cl_kernel kernel = backend_ctx->kernel_qkv_norm_rope_f32;
+    ggml_cl_norm_rope q, k;
+    if (kernel == nullptr || backend_ctx->disable_qkv_post_fusion || backend_ctx->disable_qk_norm_rope ||
+        backend_ctx->disable_kv_write_fusion || backend_ctx->disable_qkv_norm_rope ||
+        !ggml_cl_norm_rope_at(backend_ctx, cgraph, i, q) || q.set_rows != nullptr || q.ne02 != 1 || q.ne03 != 1) {
+        return false;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i + 2);
+    if (j < 0 || !ggml_cl_norm_rope_at(backend_ctx, cgraph, j, k) || k.set_rows == nullptr || k.ne02 != 1 ||
+        k.ne00 != q.ne00 || k.pos != q.pos || k.neox != q.neox || k.n_ctx_orig != q.n_ctx_orig || k.eps != q.eps ||
+        k.freq_base != q.freq_base || k.freq_scale != q.freq_scale || k.ext_factor != q.ext_factor ||
+        k.attn_factor != q.attn_factor || k.beta_fast != q.beta_fast || k.beta_slow != q.beta_slow) {
+        return false;
+    }
+    // the V row: f32 [n, 1] into row idx[0] of an f16 tensor
+    const int m = ggml_cl_next_compute_node(cgraph, j + 4);
+    if (m < 0) {
+        return false;
+    }
+    const ggml_tensor * vs   = cgraph->nodes[m];
+    const ggml_tensor * v    = vs->src[0];
+    const ggml_tensor * vidx = vs->src[1];
+    if (vs->op != GGML_OP_SET_ROWS || (vs->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || vs->type != GGML_TYPE_F16 || !vs->extra ||
+        v == nullptr || vidx == nullptr || v->type != GGML_TYPE_F32 || !v->extra || vidx->type != GGML_TYPE_I64 || !vidx->extra ||
+        v->ne[1] != 1 || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) || v->ne[0] % 4 != 0 ||
+        ggml_nelements(vidx) != 1 || vs->ne[0] != v->ne[0] || vs->nb[0] != sizeof(ggml_fp16_t) || vs->ne[2] != 1 || vs->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor_extra_cl * extra_v  = (const ggml_tensor_extra_cl *)v->extra;
+    const ggml_tensor_extra_cl * extra_vs = (const ggml_tensor_extra_cl *)vs->extra;
+    const ggml_tensor_extra_cl * extra_vi = (const ggml_tensor_extra_cl *)vidx->extra;
+    cl_ulong off_v  = extra_v->offset + v->view_offs;
+    cl_ulong off_dv = extra_vs->offset + vs->view_offs;
+    cl_ulong off_iv = extra_vi->offset + vidx->view_offs;
+    cl_ulong nb1_v  = vs->nb[1];
+    if (off_v % 4 != 0 || off_dv % 8 != 0 || nb1_v % 8 != 0 || off_iv % 8 != 0) {
+        return false;
+    }
+
+    // nothing one part writes is read by another (each part's own overlaps are tested by ggml_cl_norm_rope_at)
+    const ggml_tensor * ks = k.set_rows;
+    const ggml_tensor * reads_q[] = { q.x, q.w, q.pos };
+    const ggml_tensor * reads_k[] = { k.x, k.w, ks->src[1] };
+    const ggml_tensor * reads_v[] = { v, vidx };
+    for (const ggml_tensor * t : reads_k) {
+        if (ggml_cl_tensors_overlap(q.rope, t) || ggml_cl_tensors_overlap(vs, t)) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : reads_v) {
+        if (ggml_cl_tensors_overlap(q.rope, t) || ggml_cl_tensors_overlap(ks, t)) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : reads_q) {
+        if (ggml_cl_tensors_overlap(ks, t) || ggml_cl_tensors_overlap(vs, t)) {
+            return false;
+        }
+    }
+    if (ggml_cl_tensors_overlap(q.rope, ks) || ggml_cl_tensors_overlap(q.rope, vs) || ggml_cl_tensors_overlap(ks, vs)) {
+        return false;
+    }
+
+    int nth, rows;
+    if (!ggml_cl_norm_rope_wg(backend_ctx, kernel, q.ne00, q.ne01, k.ne01, nth, rows)) {
+        return false;
+    }
+    const int sgs  = ggml_cl_attn_sgs(backend_ctx);
+    const int gq   = q.ne01/rows;
+    const int gk   = k.ne01/rows;
+    const int n4_v = v->ne[0]/4;
+    const int gv   = CEIL_DIV(n4_v, rows*nth);
+
+    const ggml_tensor_extra_cl * extra_xq = (const ggml_tensor_extra_cl *)q.x->extra;
+    const ggml_tensor_extra_cl * extra_wq = (const ggml_tensor_extra_cl *)q.w->extra;
+    const ggml_tensor_extra_cl * extra_dq = (const ggml_tensor_extra_cl *)q.rope->extra;
+    const ggml_tensor_extra_cl * extra_xk = (const ggml_tensor_extra_cl *)k.x->extra;
+    const ggml_tensor_extra_cl * extra_wk = (const ggml_tensor_extra_cl *)k.w->extra;
+    const ggml_tensor_extra_cl * extra_ik = (const ggml_tensor_extra_cl *)ks->src[1]->extra;
+    const ggml_tensor_extra_cl * extra_dk = (const ggml_tensor_extra_cl *)ks->extra;
+    const ggml_tensor_extra_cl * extra_p  = (const ggml_tensor_extra_cl *)q.pos->extra;
+    cl_ulong nb01_q = q.x->nb[1];
+    cl_ulong nb1_q  = q.rope->nb[1];
+    cl_ulong nb01_k = k.x->nb[1];
+    cl_ulong nb2_k  = ks->nb[1];
+    cl_ulong off_ik = extra_ik->offset + ks->src[1]->view_offs;
+    cl_ulong off_dk = extra_dk->offset + ks->view_offs;
+
+    int a = 0;
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_xq->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &q.offset_x));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_wq->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &q.offset_w));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_dq->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &q.offset_d));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb01_q));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb1_q));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_xk->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &k.offset_x));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_wk->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &k.offset_w));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_ik->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_ik));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_dk->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_dk));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb01_k));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb2_k));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_v->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_v));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_vi->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_iv));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_vs->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_dv));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n4_v));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb1_v));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_p->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &q.offset_p));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &gq));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &gk));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &q.ne00));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &q.eps));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &nth));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &sgs));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &q.n_ctx_orig));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &q.freq_base));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &q.freq_scale));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &q.ext_factor));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &q.attn_factor));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &q.beta_fast));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &q.beta_slow));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &q.neox));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float)*sgs*rows, NULL));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float)*q.ne00,   NULL));
+
+    size_t global_work_size[] = { (size_t)(gq + gk + gv)*rows*nth, 1, 1 };
+    size_t local_work_size[]  = { (size_t)rows*nth, 1, 1 };
+
+    ggml_cl_attn_debug(backend_ctx, 7, "norm + rope of Q and K, K and V cache rows", q.rope);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, q.rope);
+
+    skip[i+1] = true;
+    skip[i+2] = true;
+    skip[j]   = true;
+    skip[j+1] = true;
+    skip[j+2] = true;
+    skip[j+4] = true;
+    skip[m]   = true;
     return true;
 }
 
@@ -22119,7 +22327,7 @@ static bool ggml_cl_attn_prompt_node(ggml_backend_t backend, ggml_cgraph * cgrap
         return false;
     }
     switch (cgraph->nodes[i]->op) {
-        case GGML_OP_RMS_NORM: return ggml_cl_qk_norm_rope(backend, cgraph, i, skip);
+        case GGML_OP_RMS_NORM: return ggml_cl_qkv_norm_rope(backend, cgraph, i, skip) || ggml_cl_qk_norm_rope(backend, cgraph, i, skip);
         case GGML_OP_SET_ROWS: return ggml_cl_set_rows_vt(backend, cgraph->nodes[i]);
         case GGML_OP_SOFT_MAX: return ggml_cl_attn_soft_max_f16(backend, cgraph, i, skip);
         case GGML_OP_MUL_MAT:  return ggml_cl_attn_mul_mat(backend, cgraph, i, skip);
@@ -22371,6 +22579,68 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
         if (backend_ctx->kernel_set_rows_f16_vt != nullptr && !ok_vt) {
             GGML_LOG_WARN("ggml_opencl: set_rows in tiles failed its self-check on %s, disabled\n", dev);
             backend_ctx->kernel_set_rows_f16_vt = nullptr;
+        }
+    }
+
+    // the Q, K and V of one token in one launch, against the launches one by one: equal bit for bit
+    if (backend_ctx->kernel_qkv_norm_rope_f32 != nullptr) {
+        const int D = 128, HQ = 4, HK = 2, kv = 8;
+        ggml_init_params params = { 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        ggml_tensor * xq   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, HQ, 1);
+        ggml_tensor * xk   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, HK, 1);
+        ggml_tensor * xv   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, HK, 1);
+        ggml_tensor * wq   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+        ggml_tensor * wk   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+        ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * kc   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D*HK, kv);
+        ggml_tensor * vc   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D*HK, kv);
+        ggml_tensor * kidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        ggml_tensor * vidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+
+        ggml_tensor * q  = ggml_rope_ext(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, xq, 1e-6f), wq), pos, nullptr,
+                                         D, GGML_ROPE_TYPE_NEOX, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * k  = ggml_rope_ext(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, xk, 1e-6f), wk), pos, nullptr,
+                                         D, GGML_ROPE_TYPE_NEOX, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * ks = ggml_set_rows(ctx, kc, ggml_view_2d(ctx, k, D*HK, 1, k->nb[2], 0), kidx);
+        ggml_tensor * vs = ggml_set_rows(ctx, vc, ggml_reshape_2d(ctx, xv, D*HK, 1), vidx);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, q);
+        ggml_build_forward_expand(gf, ks);
+        ggml_build_forward_expand(gf, vs);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        bool ok = false;
+        if (buf) {
+            ggml_cl_check_fill(xq, 41, 2.0f);
+            ggml_cl_check_fill(xk, 42, 0.5f);
+            ggml_cl_check_fill(xv, 43, 8.0f);
+            ggml_cl_check_fill(wq, 44, 4.0f);
+            ggml_cl_check_fill(wk, 45, 1.0f);
+            // values that round to inf, to the largest f16, to a subnormal f16 and to zero
+            const float special[] = { 1.0e5f, -1.0e5f, 65519.0f, 6.0e-6f, -3.0e-7f, 1.0e-9f };
+            ggml_backend_tensor_set(xv, special, 7*sizeof(float), sizeof(special));
+            const int32_t p  = 1234;
+            const int64_t ki = 5, vi = 3;
+            ggml_backend_tensor_set(pos,  &p,  0, sizeof(p));
+            ggml_backend_tensor_set(kidx, &ki, 0, sizeof(ki));
+            ggml_backend_tensor_set(vidx, &vi, 0, sizeof(vi));
+
+            const std::vector<ggml_tensor *> caches = { kc, vc };
+            const std::vector<ggml_tensor *> outs   = { q, kc, vc };
+            const bool off = backend_ctx->disable_qkv_norm_rope;
+            backend_ctx->disable_qkv_norm_rope = true;
+            const bool ran_a = ggml_cl_check_run(backend, gf, caches, outs, a);
+            backend_ctx->disable_qkv_norm_rope = false;
+            const bool ran_b = ggml_cl_check_run(backend, gf, caches, outs, b);
+            backend_ctx->disable_qkv_norm_rope = off;
+            ok = ran_a && ran_b && a == b;
+            ggml_backend_buffer_free(buf);
+        }
+        ggml_free(ctx);
+        if (!ok) {
+            GGML_LOG_WARN("ggml_opencl: norm + rope of Q and K with the V cache row in one launch failed its self-check on %s, disabled\n", dev);
+            backend_ctx->kernel_qkv_norm_rope_f32 = nullptr;
         }
     }
 

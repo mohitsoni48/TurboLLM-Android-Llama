@@ -60,22 +60,14 @@ float2 rope_yarn_corr_dims(
 // All ne00 values are rotated (n_dims == ne00, no offset): neox pairs (i, i + ne00/2), else pairs (2i, 2i + 1).
 // With dst_f16 the result goes as f16 to row src3[token] of dst (SET_ROWS into the K cache), else as f32 to dst.
 // src0 is read before the barriers and dst written after them, so dst may be src0.
-#ifdef INTEL_GPU
-REQD_SUBGROUP_SIZE_32
-#elif defined (ADRENO_GPU)
-REQD_SUBGROUP_SIZE_64
-#endif
-kernel void kernel_qk_norm_rope_f32(
+// g0 is the work-group's place along the rows, i02 the token and i03 the last dimension; all work-items of the work-group
+// call this function.
+inline void qk_norm_rope_rows(
         global char * src0,
-        ulong offset0,
         global char * src1,
-        ulong offset1,
         global int * src2,
-        ulong offset2,
         global char * src3,
-        ulong offset3,
         global char * dst,
-        ulong offsetd,
         int ne00,
         ulong nb01,
         ulong nb02,
@@ -95,15 +87,12 @@ kernel void kernel_qk_norm_rope_f32(
         float beta_slow,
         int neox,
         int dst_f16,
-        local float * sum, // sgs values per row
-        local float * tab  // ne00 values: the cos of each pair, then the sin of each pair
+        local float * sum,
+        local float * tab,
+        int g0,
+        int i02,
+        int i03
 ) {
-    src0 = src0 + offset0;
-    src1 = src1 + offset1;
-    src2 = (global int *)((global char *)src2 + offset2);
-    src3 = src3 + offset3;
-    dst  = dst  + offsetd;
-
     const int row  = get_local_id(0) / nth;
     const int lid  = get_local_id(0) - row*nth;
     const int rows = get_local_size(0) / nth;
@@ -118,9 +107,7 @@ kernel void kernel_qk_norm_rope_f32(
         rsum[lid] = 0.0f;
     }
 
-    const int i03 = get_group_id(2);
-    const int i02 = get_group_id(1);
-    const int i01 = get_group_id(0)*rows + row;
+    const int i01 = g0*rows + row;
 
     global float4 * x = (global float4 *) (src0 + i03*nb03 + i02*nb02 + i01*nb01);
     global float4 * f = (global float4 *) src1;
@@ -200,5 +187,124 @@ kernel void kernel_qk_norm_rope_f32(
     } else {
         global float4 * out = (global float4 *) (dst + i03*nb3 + i02*nb2 + i01*nb1);
         out[lid] = r;
+    }
+}
+
+#ifdef INTEL_GPU
+REQD_SUBGROUP_SIZE_32
+#elif defined (ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_qk_norm_rope_f32(
+        global char * src0,
+        ulong offset0,
+        global char * src1,
+        ulong offset1,
+        global int * src2,
+        ulong offset2,
+        global char * src3,
+        ulong offset3,
+        global char * dst,
+        ulong offsetd,
+        int ne00,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03,
+        ulong nb1,
+        ulong nb2,
+        ulong nb3,
+        float eps,
+        int nth,
+        int sgs,
+        int n_ctx_orig,
+        float freq_base,
+        float freq_scale,
+        float ext_factor,
+        float attn_factor,
+        float beta_fast,
+        float beta_slow,
+        int neox,
+        int dst_f16,
+        local float * sum, // sgs values per row
+        local float * tab  // ne00 values: the cos of each pair, then the sin of each pair
+) {
+    qk_norm_rope_rows(src0 + offset0, src1 + offset1, (global int *)((global char *)src2 + offset2), src3 + offset3, dst + offsetd,
+                      ne00, nb01, nb02, nb03, nb1, nb2, nb3, eps, nth, sgs, n_ctx_orig, freq_base, freq_scale, ext_factor,
+                      attn_factor, beta_fast, beta_slow, neox, dst_f16, sum, tab, get_group_id(0), get_group_id(1), get_group_id(2));
+}
+
+//------------------------------------------------------------------------------
+// the Q, K and V of one token in one launch
+//------------------------------------------------------------------------------
+// Work-groups [0, gq) take the rows of Q (f32 to dst_q), [gq, gq + gk) those of K (f16 to row idx_k[0] of the K cache),
+// both as in kernel_qk_norm_rope_f32, and the others convert the V row to f16 in row idx_v[0] of the V cache, a float4 per
+// work-item, as kernel_set_rows_f16_i64 converts it.
+#ifdef INTEL_GPU
+REQD_SUBGROUP_SIZE_32
+#elif defined (ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_qkv_norm_rope_f32(
+        global char * src_q,
+        ulong off_q,
+        global char * w_q,
+        ulong off_wq,
+        global char * dst_q,
+        ulong off_dq,
+        ulong nb01_q,
+        ulong nb1_q,
+        global char * src_k,
+        ulong off_k,
+        global char * w_k,
+        ulong off_wk,
+        global char * idx_k,
+        ulong off_ik,
+        global char * dst_k,
+        ulong off_dk,
+        ulong nb01_k,
+        ulong nb2_k,
+        global char * src_v,
+        ulong off_v,
+        global char * idx_v,
+        ulong off_iv,
+        global char * dst_v,
+        ulong off_dv,
+        int n4_v,
+        ulong nb1_v,
+        global int * pos,
+        ulong off_p,
+        int gq,
+        int gk,
+        int ne00,
+        float eps,
+        int nth,
+        int sgs,
+        int n_ctx_orig,
+        float freq_base,
+        float freq_scale,
+        float ext_factor,
+        float attn_factor,
+        float beta_fast,
+        float beta_slow,
+        int neox,
+        local float * sum,
+        local float * tab
+) {
+    const int g = get_group_id(0);
+    pos = (global int *)((global char *)pos + off_p);
+    if (g < gq) {
+        qk_norm_rope_rows(src_q + off_q, w_q + off_wq, pos, src_q, dst_q + off_dq, ne00, nb01_q, 0, 0, nb1_q, 0, 0, eps, nth, sgs,
+                          n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, neox, 0, sum, tab,
+                          g, 0, 0);
+    } else if (g < gq + gk) {
+        qk_norm_rope_rows(src_k + off_k, w_k + off_wk, pos, idx_k + off_ik, dst_k + off_dk, ne00, nb01_k, 0, 0,
+                          ne00*sizeof(half), nb2_k, 0, eps, nth, sgs, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor,
+                          beta_fast, beta_slow, neox, 1, sum, tab, g - gq, 0, 0);
+    } else {
+        const int j = (g - gq - gk)*get_local_size(0) + get_local_id(0);
+        if (j < n4_v) {
+            const long i1 = ((global long *)(idx_v + off_iv))[0];
+            vstore_half4(vload4(j, (global float *)(src_v + off_v)), j, (global half *)(dst_v + off_dv + i1*nb1_v));
+        }
     }
 }
