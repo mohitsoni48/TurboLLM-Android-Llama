@@ -20425,8 +20425,9 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
     const char * dev = backend_ctx->device_name.c_str();
     const double tol = 1e-3;
 
-    // the 16-wide kernel variants on GPUs nothing here was written for: a single-token q4_0 matmul and softmax
-    if (backend_ctx->gpu_family == GENERIC) {
+    // the 16-wide kernel variants, which were written for Intel GPUs: a single-token q4_0 matmul, on Mali too, since Arm lists
+    // shader compiler defects for driver versions still in use (errata SDEN-3735689)
+    if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         const bool fused = backend_ctx->disable_fusion;
         backend_ctx->disable_fusion = true;
         if (!(ggml_cl_check_mul_mat(backend, GGML_TYPE_Q4_0, 256, 64, 1, 1) < tol)) {
