@@ -10969,19 +10969,28 @@ struct ggml_cl_cpu_repack_api {
     bool (*supports)(const ggml_tensor * t) = nullptr;
 };
 
+// set by the backend registry (proc "ggml_backend_set_cpu_reg"); empty until then, which keeps the in-place paths off
+static std::atomic<const ggml_cl_cpu_repack_api *> g_cl_cpu_repack { nullptr };
+
 static const ggml_cl_cpu_repack_api & ggml_cl_cpu_repack() {
-    static const ggml_cl_cpu_repack_api api = [] {
-        ggml_cl_cpu_repack_api res;
-        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
-        if (reg) {
-            auto get_buft = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_buffer_type");
-            res.buft       = get_buft ? get_buft() : nullptr;
-            res.get_layout = (decltype(res.get_layout)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_get_layout");
-            res.supports   = (decltype(res.supports))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_supports");
-        }
-        return res;
-    }();
-    return api;
+    static const ggml_cl_cpu_repack_api none;
+    const ggml_cl_cpu_repack_api * api = g_cl_cpu_repack.load(std::memory_order_acquire);
+    return api ? *api : none;
+}
+
+static void ggml_backend_opencl_set_cpu_reg(ggml_backend_reg_t cpu_reg) {
+    static std::once_flag once;
+    if (cpu_reg == nullptr) {
+        return;
+    }
+    std::call_once(once, [cpu_reg] {
+        static ggml_cl_cpu_repack_api api;
+        auto get_buft = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_type");
+        api.buft       = get_buft ? get_buft() : nullptr;
+        api.get_layout = (decltype(api.get_layout)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_get_layout");
+        api.supports   = (decltype(api.supports))   ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_supports");
+        g_cl_cpu_repack.store(&api, std::memory_order_release);
+    });
 }
 
 static bool ggml_cl_in_cpu_repack(const ggml_tensor * t) {
@@ -20624,6 +20633,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
     }
     if (strcmp(name, "ggml_backend_dev_borrows_host_alloc") == 0) {
         return (void *) (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_opencl_device_borrows_host_alloc;
+    }
+    if (strcmp(name, "ggml_backend_set_cpu_reg") == 0) {
+        return (void *) (ggml_backend_set_cpu_reg_t) ggml_backend_opencl_set_cpu_reg;
     }
     return nullptr;
 

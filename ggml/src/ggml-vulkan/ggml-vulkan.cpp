@@ -1,5 +1,7 @@
 #include "ggml-vulkan-common.h"
 
+#include <atomic>
+
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -288,19 +290,28 @@ struct vk_cpu_repack_api {
     bool (*supports)(const ggml_tensor * t) = nullptr;
 };
 
+// set by the backend registry (proc "ggml_backend_set_cpu_reg"); empty until then, which keeps the in-place paths off
+static std::atomic<const vk_cpu_repack_api *> vk_cpu_repack_api_ptr { nullptr };
+
 static const vk_cpu_repack_api & ggml_vk_cpu_repack() {
-    static const vk_cpu_repack_api api = [] {
-        vk_cpu_repack_api res;
-        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
-        if (reg) {
-            auto get_buft = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_buffer_type");
-            res.buft       = get_buft ? get_buft() : nullptr;
-            res.get_layout = (decltype(res.get_layout)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_get_layout");
-            res.supports   = (decltype(res.supports))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_repack_supports");
-        }
-        return res;
-    }();
-    return api;
+    static const vk_cpu_repack_api none;
+    const vk_cpu_repack_api * api = vk_cpu_repack_api_ptr.load(std::memory_order_acquire);
+    return api ? *api : none;
+}
+
+static void ggml_backend_vk_set_cpu_reg(ggml_backend_reg_t cpu_reg) {
+    static std::once_flag once;
+    if (cpu_reg == nullptr) {
+        return;
+    }
+    std::call_once(once, [cpu_reg] {
+        static vk_cpu_repack_api api;
+        auto get_buft = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_type");
+        api.buft       = get_buft ? get_buft() : nullptr;
+        api.get_layout = (decltype(api.get_layout)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_get_layout");
+        api.supports   = (decltype(api.supports))   ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_supports");
+        vk_cpu_repack_api_ptr.store(&api, std::memory_order_release);
+    });
 }
 
 // the A type of the MMQ pipeline that reads this CPU repacked weight in place, GGML_TYPE_COUNT if there is none
@@ -18855,6 +18866,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_borrows_buft") == 0) {
         return (void *) ggml_backend_vk_device_borrows_buft;
+    }
+    if (strcmp(name, "ggml_backend_set_cpu_reg") == 0) {
+        return (void *) (ggml_backend_set_cpu_reg_t) ggml_backend_vk_set_cpu_reg;
     }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
