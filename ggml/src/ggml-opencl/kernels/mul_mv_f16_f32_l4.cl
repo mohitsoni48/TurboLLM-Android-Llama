@@ -551,7 +551,7 @@ kernel void kernel_mul_mat_f16_f32_l4_y8(
 #define N_OUTS_PAIR  8
 #define N_PAIRS_PAIR (N_OUTS_PAIR / 2)
 
-// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host does not create the kernel
 #ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
@@ -642,7 +642,7 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_pair(
 #define LANES_PER_QH   8    // 64 / GQA_RATIO_GQA
 #define DK_VEC_GQA     32   // DK / 4 for DK=128
 
-// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host does not create the kernel
 #ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
@@ -846,7 +846,7 @@ kernel void kernel_mul_mat_f16_f32_l4_y8_gqa(
     }
 }
 
-// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host does not create the kernel
 #ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
@@ -1057,7 +1057,7 @@ kernel void kernel_mul_mat_f16_f32_l4_y8_gqa_img(
 #define LANES_PER_QH_R4   16    // = 64 / GQA_RATIO_R4
 #define DK_VEC_R4         32    // DK / 4 for DK=128
 
-// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host does not create the kernel
 #ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
@@ -1157,7 +1157,7 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img(
 #define LANES_PER_QH_R2         32    // = 64 / GQA_RATIO_R2
 #define DK_VEC_DK256            64    // DK / 4 for DK=256
 
-// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host does not create the kernel
 #ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
