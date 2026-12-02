@@ -551,6 +551,8 @@ kernel void kernel_mul_mat_f16_f32_l4_y8(
 #define N_OUTS_PAIR  8
 #define N_PAIRS_PAIR (N_OUTS_PAIR / 2)
 
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+#ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -633,12 +635,15 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_pair(
         }
     }
 }
+#endif // HAS_SUBGROUP_SHUFFLE
 
 #define N_K_ROWS_GQA   16
 #define GQA_RATIO_GQA  8
 #define LANES_PER_QH   8    // 64 / GQA_RATIO_GQA
 #define DK_VEC_GQA     32   // DK / 4 for DK=128
 
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+#ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -728,6 +733,7 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa4(
         }
     }
 }
+#endif // HAS_SUBGROUP_SHUFFLE
 
 #define N_DV_ROWS_Y8GQA  8
 #define GQA_RATIO_Y8GQA  8
@@ -840,6 +846,8 @@ kernel void kernel_mul_mat_f16_f32_l4_y8_gqa(
     }
 }
 
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+#ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -932,6 +940,7 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa4_img(
         }
     }
 }
+#endif // HAS_SUBGROUP_SHUFFLE
 
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
@@ -1048,6 +1057,8 @@ kernel void kernel_mul_mat_f16_f32_l4_y8_gqa_img(
 #define LANES_PER_QH_R4   16    // = 64 / GQA_RATIO_R4
 #define DK_VEC_R4         32    // DK / 4 for DK=128
 
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+#ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -1139,12 +1150,15 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img(
         }
     }
 }
+#endif // HAS_SUBGROUP_SHUFFLE
 
 #define N_K_ROWS_GQA_R2_DK256   16
 #define GQA_RATIO_R2            2
 #define LANES_PER_QH_R2         32    // = 64 / GQA_RATIO_R2
 #define DK_VEC_DK256            64    // DK / 4 for DK=256
 
+// needs a subgroup shuffle (cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle); without one the host finds no kernel
+#ifdef HAS_SUBGROUP_SHUFFLE
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -1235,3 +1249,4 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img(
         }
     }
 }
+#endif // HAS_SUBGROUP_SHUFFLE
