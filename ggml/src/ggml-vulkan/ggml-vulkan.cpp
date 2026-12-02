@@ -17898,6 +17898,120 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
     return ggml_backend_vk_init(ctx->device);
 }
 
+// The MMQ shader that reads weights in a layout of the CPU, run once on a small weight the CPU repacked, against a reference
+// in double precision from the same quantized rows: NMSE, INFINITY if the matmul fails, NAN if the check cannot run.
+static double ggml_vk_check_mul_mat_cpu_layout(vk_device & device, ggml_type type, uint32_t il) {
+    const int K = 256;
+    const int M = 64;
+    const int N = 64;
+    ggml_backend_buffer_type_t buft = ggml_vk_cpu_repack().buft;
+    if (buft == nullptr) {
+        return NAN;
+    }
+    ggml_init_params params = { 4*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, K, M);
+    // the weight at an offset the shader can bind, as a model's weights must be to be offloaded
+    const size_t align = device->properties.limits.minStorageBufferOffsetAlignment;
+    ggml_backend_buffer_t buf_w = ggml_backend_buft_alloc_buffer(buft, ggml_nbytes(w) + align);
+    if (buf_w) {
+        const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(buf_w);
+        if (ggml_backend_tensor_alloc(buf_w, w, (void *) ((base + align - 1) / align * align)) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf_w);
+            buf_w = nullptr;
+        }
+    }
+    ggml_backend_t backend = buf_w ? ggml_backend_vk_init(device->idx) : nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    double result = NAN;
+    if (backend != nullptr) {
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        uint32_t seed = 12345;
+        auto rnd = [&seed]() {
+            seed = seed*1664525u + 1013904223u;
+            return (float) (seed >> 8) / 8388608.0f - 1.0f;
+        };
+        std::vector<float> wf((size_t) M*K);
+        std::vector<float> xf((size_t) N*K);
+        for (float & v : wf) { v = rnd(); }
+        for (float & v : xf) { v = rnd(); }
+        std::vector<uint8_t> q(ggml_row_size(type, K)*M);
+        ggml_quantize_chunk(type, wf.data(), q.data(), 0, M, K, nullptr);
+        ggml_backend_tensor_set(w, q.data(), 0, q.size());
+        uint32_t w_il = 0;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        if (ggml_vk_cpu_repack_mmq_type(w, &w_il) == type && w_il == il && ggml_vk_host_import_buffer(device, buf_w) &&
+            (buf = ggml_backend_alloc_ctx_tensors(ctx, backend)) != nullptr) {
+            ggml_backend_tensor_set(x, xf.data(), 0, xf.size()*sizeof(float));
+            result = INFINITY;
+            if (ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS) {
+                std::vector<float> yf((size_t) M*N);
+                ggml_backend_tensor_get(y, yf.data(), 0, yf.size()*sizeof(float));
+                std::vector<float> wd((size_t) M*K);
+                ggml_get_type_traits(type)->to_float(q.data(), wd.data(), (int64_t) M*K);
+                double num = 0.0;
+                double den = 0.0;
+                for (int n = 0; n < N; n++) {
+                    for (int m = 0; m < M; m++) {
+                        double r = 0.0;
+                        for (int k = 0; k < K; k++) {
+                            r += (double) wd[(size_t) m*K + k] * xf[(size_t) n*K + k];
+                        }
+                        const double d = yf[(size_t) n*M + m] - r;
+                        num += d*d;
+                        den += r*r;
+                    }
+                }
+                result = den > 0.0 ? num/den : INFINITY;
+            }
+        }
+        ggml_backend_synchronize(backend);
+    }
+    if (buf) {
+        ggml_backend_buffer_free(buf);
+    }
+    if (buf_w) {
+        ggml_backend_buffer_free(buf_w);
+    }
+    if (backend) {
+        ggml_backend_free(backend);
+    }
+    ggml_free(ctx);
+    return result;
+}
+
+// whether the MMQ shader reads this layout of the CPU right on this device, checked before the first such weight is offloaded:
+// a shader that reads it wrong, or a driver that compiles it wrong, keeps these weights on the CPU
+static bool ggml_vk_cpu_layout_ok(vk_device & device, ggml_type type, uint32_t il) {
+    static std::recursive_mutex mutex;
+    static std::map<std::tuple<size_t, int, uint32_t>, bool> checked;
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto key = std::make_tuple(device->idx, (int) type, il);
+    const auto it = checked.find(key);
+    if (it != checked.end()) {
+        return it->second;
+    }
+    checked[key] = false;
+    const int64_t t0 = ggml_time_us();
+    const double err = ggml_vk_check_mul_mat_cpu_layout(device, type, il);
+    const bool ok = err < 1e-3;
+    if (ok) {
+        GGML_LOG_INFO("ggml_vulkan: %s weights in the CPU's layout (%u byte chunks) checked on %s: nmse %.1e, %.1f ms\n",
+                      ggml_type_name(type), il, device->name.c_str(), err, (ggml_time_us() - t0)/1000.0);
+    } else if (std::isnan(err)) {
+        GGML_LOG_WARN("ggml_vulkan: matmul on %s weights in the CPU's layout (%u byte chunks) could not be checked on %s, "
+                      "they stay on the CPU\n", ggml_type_name(type), il, device->name.c_str());
+    } else {
+        GGML_LOG_WARN("ggml_vulkan: matmul on %s weights in the CPU's layout (%u byte chunks) failed its self-check on %s (nmse %.1e), "
+                      "they stay on the CPU\n", ggml_type_name(type), il, device->name.c_str(), err);
+    }
+    checked[key] = ok;
+    return ok;
+}
+
 // MUL_MAT on weights repacked by the CPU backend, read in place by the matmul_*x4x8 / *x8x8 / *x4x4 / *x8x4 MMQ shaders
 static bool ggml_vk_mul_mat_cpu_repack_supported(vk_device & device, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
@@ -17921,6 +18035,9 @@ static bool ggml_vk_mul_mat_cpu_repack_supported(vk_device & device, const ggml_
           op->ne[1] > (int64_t) ggml_vk_mul_mat_vec_max_cols(device) && device->integer_dot_product &&
           ggml_nbytes(src0) <= device->properties.limits.maxStorageBufferRange &&
           device->pipeline_matmul.count({ type_a, GGML_TYPE_Q8_1, false, false, false, il }) != 0)) {
+        return false;
+    }
+    if (!ggml_vk_cpu_layout_ok(device, type_a, il)) {
         return false;
     }
     // import the weight buffer now, a failure keeps the op on the CPU

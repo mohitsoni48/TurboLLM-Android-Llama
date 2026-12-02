@@ -134,6 +134,8 @@ in [backend/OPENCL.md](backend/OPENCL.md).
 
 **Vulkan on Arm Mali.** The GPU imports the repacked Q4_0, Q4_K and Q6_K weights and the cache of the CPU layers and takes the
 matmuls of batches of 32 tokens or more on weights with both dimensions of at least 1024, and with them the rest of the layers.
+It reads the layouts of both CPU kinds above. Before the first such weight of a type is offloaded, a small matmul on a weight the
+CPU repacked is checked against a reference computed on the CPU; a type that fails (logged) stays on the CPU.
 `GGML_VK_DISABLE_HOST_IMPORT=1` turns the in-place reading off. Then nothing is offloaded on Arm GPUs unless
 `GGML_OP_OFFLOAD_MIN_BATCH=<n>` is set, because copying the weights for every graph costs more than it saves there.
 
