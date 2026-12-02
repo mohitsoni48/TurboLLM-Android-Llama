@@ -10683,8 +10683,16 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (strstr(ext_buffer.data(), "cl_arm_scheduling_controls") != NULL) {
         // CL_DEVICE_SCHEDULING_CONTROLS_CAPABILITIES_ARM and CL_DEVICE_SCHEDULING_REGISTER_ALLOCATION_ARM
         cl_bitfield caps = 0;
-        if (clGetDeviceInfo(device, 0x41E4, sizeof(caps), &caps, NULL) == CL_SUCCESS) {
-            backend_ctx->has_arm_register_allocation = (caps & (1 << 4)) != 0;
+        if (clGetDeviceInfo(device, 0x41E4, sizeof(caps), &caps, NULL) == CL_SUCCESS && (caps & (1 << 4)) != 0) {
+            // the kernels ask for 64 registers per work-item: it must be one of the values the driver lists
+            // (CL_DEVICE_SUPPORTED_REGISTER_ALLOCATIONS_ARM, an array of cl_uint)
+            size_t size = 0;
+            if (clGetDeviceInfo(device, 0x41EB, 0, NULL, &size) == CL_SUCCESS && size >= sizeof(cl_uint)) {
+                std::vector<cl_uint> allocs(size / sizeof(cl_uint));
+                backend_ctx->has_arm_register_allocation =
+                    clGetDeviceInfo(device, 0x41EB, allocs.size() * sizeof(cl_uint), allocs.data(), NULL) == CL_SUCCESS &&
+                    std::find(allocs.begin(), allocs.end(), 64u) != allocs.end();
+            }
         }
     }
 
