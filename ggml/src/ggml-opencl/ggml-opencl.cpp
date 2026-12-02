@@ -10929,9 +10929,14 @@ struct ggml_cl_host_alloc {
     size_t                n_extras = 0;
 };
 
+// Models and contexts can be loaded, grown and freed on one thread while another computes a graph: the list and the
+// mapping state of its entries (mapped, read_only) are guarded by g_cl_host_mutex. An entry itself lives as long as its
+// buffer, so a pointer found under the lock stays valid while a graph uses the buffer.
+static std::mutex                        g_cl_host_mutex;
 static std::vector<ggml_cl_host_alloc *> g_cl_host_allocs;
+static std::atomic<size_t>               g_cl_host_count { 0 };
 
-static ggml_cl_host_alloc * ggml_cl_host_find(const void * p) {
+static ggml_cl_host_alloc * ggml_cl_host_find_locked(const void * p) {
     for (ggml_cl_host_alloc * a : g_cl_host_allocs) {
         if ((const uint8_t *) p >= a->base && (const uint8_t *) p < a->base + a->size) {
             return a;
@@ -10940,14 +10945,23 @@ static ggml_cl_host_alloc * ggml_cl_host_find(const void * p) {
     return nullptr;
 }
 
-// the host allocation a tensor of a CPU-side buffer is in, nullptr otherwise
-static ggml_cl_host_alloc * ggml_cl_host_alloc_of(const ggml_tensor * t) {
-    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
-    if (g_cl_host_allocs.empty() || buffer == nullptr || t->data == nullptr ||
-        buffer->buft->iface.get_name == ggml_backend_opencl_buffer_type_get_name) {
+static ggml_cl_host_alloc * ggml_cl_host_find(const void * p) {
+    if (g_cl_host_count.load(std::memory_order_acquire) == 0) {
         return nullptr;
     }
-    return ggml_cl_host_find(t->data);
+    std::lock_guard<std::mutex> lock(g_cl_host_mutex);
+    return ggml_cl_host_find_locked(p);
+}
+
+static bool ggml_cl_host_alloc_candidate(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return g_cl_host_count.load(std::memory_order_acquire) != 0 && buffer != nullptr && t->data != nullptr &&
+           buffer->buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name;
+}
+
+// the host allocation a tensor of a CPU-side buffer is in, nullptr otherwise
+static ggml_cl_host_alloc * ggml_cl_host_alloc_of(const ggml_tensor * t) {
+    return ggml_cl_host_alloc_candidate(t) ? ggml_cl_host_find(t->data) : nullptr;
 }
 
 // where the data of a tensor of an OpenCL buffer or of a host allocation is: the buffer object and the offset in it
@@ -12995,14 +13009,15 @@ static void ggml_cl_attn_decode_fused(ggml_backend_t backend, const ggml_tensor 
 static bool ggml_cl_mul_mat_f16_img_multi(ggml_backend_opencl_context * backend_ctx, ggml_cgraph * cgraph, int i, std::vector<bool> & done);
 
 // Kernels must not use a buffer mapped for writing (OpenCL specification; on Mali the CPU then reads stale data): the host
-// allocations a graph uses are unmapped for it, which also makes the CPU's writes visible to the GPU. Returns whether it uses any.
-static bool ggml_cl_host_unmap_graph(const ggml_cgraph * cgraph) {
-    if (g_cl_host_allocs.empty()) {
-        return false;
+// allocations a graph uses are unmapped for it, which also makes the CPU's writes visible to the GPU. Returns those it unmapped.
+static std::vector<ggml_cl_host_alloc *> ggml_cl_host_unmap_graph(const ggml_cgraph * cgraph) {
+    std::vector<ggml_cl_host_alloc *> unmapped;
+    if (g_cl_host_count.load(std::memory_order_acquire) == 0) {
+        return unmapped;
     }
-    bool used = false;
-    auto unmap = [&used](const ggml_tensor * t) {
-        ggml_cl_host_alloc * a = ggml_cl_host_alloc_of(t);
+    std::lock_guard<std::mutex> lock(g_cl_host_mutex);
+    auto unmap = [&unmapped](const ggml_tensor * t) {
+        ggml_cl_host_alloc * a = ggml_cl_host_alloc_candidate(t) ? ggml_cl_host_find_locked(t->data) : nullptr;
         if (a == nullptr || a->read_only) {
             return;
         }
@@ -13019,10 +13034,10 @@ static bool ggml_cl_host_unmap_graph(const ggml_cgraph * cgraph) {
             a->read_only = true;
             return;
         }
-        used = true;
         if (a->mapped) {
             CL_CHECK(clEnqueueUnmapMemObject(a->queue, a->mem, a->base, 0, nullptr, nullptr));
             a->mapped = false;
+            unmapped.push_back(a);
         }
     };
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -13032,16 +13047,14 @@ static bool ggml_cl_host_unmap_graph(const ggml_cgraph * cgraph) {
             unmap(node->src[j]);
         }
     }
-    return used;
+    return unmapped;
 }
 
-// Maps the host allocations back for the CPU, after the queue has finished. The tensors in them hold CPU addresses, so a
-// mapping at another address cannot be used.
-static void ggml_cl_host_map(cl_command_queue queue) {
-    for (ggml_cl_host_alloc * a : g_cl_host_allocs) {
-        if (a->mapped || a->queue != queue) {
-            continue;
-        }
+// Maps the host allocations a graph unmapped back for the CPU, after the queue has finished. Other allocations on the same
+// queue may be in use by a graph of another context. The tensors in them hold CPU addresses, so a mapping at another
+// address cannot be used. The blocking maps wait for the queue without the lock: these allocations belong to the graph.
+static void ggml_cl_host_map(const std::vector<ggml_cl_host_alloc *> & allocs) {
+    for (ggml_cl_host_alloc * a : allocs) {
         cl_int err;
         void * p = clEnqueueMapBuffer(a->queue, a->mem, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, a->size, 0, nullptr, nullptr, &err);
         CL_CHECK(err);
@@ -13049,6 +13062,9 @@ static void ggml_cl_host_map(cl_command_queue queue) {
             GGML_ABORT("ggml_opencl: a host buffer of %zu bytes was mapped again at %p instead of %p, the tensors in it are lost; "
                        "set GGML_OPENCL_DISABLE_HOST_BUFFER=1", a->size, p, (void *) a->base);
         }
+    }
+    std::lock_guard<std::mutex> lock(g_cl_host_mutex);
+    for (ggml_cl_host_alloc * a : allocs) {
         a->mapped = true;
     }
 }
@@ -13057,11 +13073,10 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
 
 // a graph that uses host memory returns when it has finished, with the memory mapped for the CPU again
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
-    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
-    const bool host = ggml_cl_host_unmap_graph(cgraph);
+    const std::vector<ggml_cl_host_alloc *> unmapped = ggml_cl_host_unmap_graph(cgraph);
     const ggml_status status = ggml_backend_opencl_graph_compute_impl(backend, cgraph);
-    if (host) {
-        ggml_cl_host_map(backend_ctx->queue);
+    if (!unmapped.empty()) {
+        ggml_cl_host_map(unmapped);
     }
     return status;
 }
@@ -19837,14 +19852,19 @@ static ggml_backend_buffer_type_i ggml_backend_opencl_buffer_type_interface = {
 //
 
 static void ggml_backend_opencl_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    ggml_cl_host_alloc * a = ggml_cl_host_find(buffer->context);
-    GGML_ASSERT(a != nullptr);
+    ggml_cl_host_alloc * a = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_cl_host_mutex);
+        a = ggml_cl_host_find_locked(buffer->context);
+        GGML_ASSERT(a != nullptr);
+        g_cl_host_allocs.erase(std::find(g_cl_host_allocs.begin(), g_cl_host_allocs.end(), a));
+        g_cl_host_count.store(g_cl_host_allocs.size(), std::memory_order_release);
+    }
     if (a->mapped) {
         CL_CHECK(clEnqueueUnmapMemObject(a->queue, a->mem, a->base, 0, nullptr, nullptr));
     }
     CL_CHECK(clFinish(a->queue));
     CL_CHECK(clReleaseMemObject(a->mem));
-    g_cl_host_allocs.erase(std::find(g_cl_host_allocs.begin(), g_cl_host_allocs.end(), a));
     delete a;
 }
 
@@ -19942,7 +19962,9 @@ static ggml_backend_buffer_t ggml_backend_opencl_host_buffer_type_alloc_buffer(g
     a->buffer->iface.free_buffer = ggml_backend_opencl_host_buffer_free_buffer;
     a->buffer->iface.init_tensor = ggml_backend_opencl_host_buffer_init_tensor;
     a->buffer->iface.reset       = ggml_backend_opencl_host_buffer_reset;
+    std::lock_guard<std::mutex> lock(g_cl_host_mutex);
     g_cl_host_allocs.push_back(a);
+    g_cl_host_count.store(g_cl_host_allocs.size(), std::memory_order_release);
     return a->buffer;
 }
 
@@ -20574,6 +20596,7 @@ static bool ggml_backend_opencl_device_borrows_buft(ggml_backend_dev_t dev, ggml
         return false;
     }
     if (buft == nullptr) {
+        std::lock_guard<std::mutex> lock(g_cl_host_mutex);
         for (const ggml_cl_host_alloc * a : g_cl_host_allocs) {
             if (a->buffer->buft == ggml_cl_cpu_repack().buft) {
                 return true;
