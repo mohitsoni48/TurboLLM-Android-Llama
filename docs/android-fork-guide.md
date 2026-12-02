@@ -1,15 +1,15 @@
 # Android guide for this fork
 
 This fork carries Android work on top of upstream llama.cpp: a faster CPU backend whose results are unchanged, and GPU paths for
-phones that are switched on explicitly. This page is for people who put it into an app. Build instructions that are the same as
-upstream are in [android.md](android.md).
+phones, mainly Arm Mali through OpenCL and Vulkan. This page is for people who put it into an app. Build instructions that are the
+same as upstream are in [android.md](android.md).
 
 ## 1. What you can rely on
 
-**Same results as upstream by default.** For the same model, prompt, thread count and build options the fork computes the same bytes
-as upstream. The faster CPU kernels do the operations of the code they replace in the same order and only regroup the work.
-The one exception is the optional 8-bit cache, which has its own kernels (section 3); `GGML_CPU_EXACT=1` in the environment gives
-upstream's bytes there too.
+**Same results as upstream on the CPU.** For the same model, prompt, thread count and build options the fork computes the same
+bytes on the CPU as upstream. The faster CPU kernels do the operations of the code they replace in the same order and only regroup
+the work. The one exception is the optional 8-bit cache, which has its own kernels (section 3); `GGML_CPU_EXACT=1` in the
+environment gives upstream's bytes there too.
 Checked on a Tensor G4 phone against an upstream build of the same commit:
 
 - logits of 13 model files (Q4_0, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ4_XS; Qwen3, Llama 3.2, Gemma 3, Granite 4, LFM2, SmolLM2) for prompts
@@ -24,13 +24,16 @@ Checked on a Tensor G4 phone against an upstream build of the same commit:
 Not covered: the SME variants (armv9.2) could not be run on that phone, builds with KleidiAI were not compared (the fork does not touch
 the KleidiAI code), and other GPUs were not available.
 
-**Three defaults differ from upstream on purpose.** The first two are settings, not arithmetic:
+**These defaults differ from upstream on purpose:**
 
 | setting | upstream | this fork on Android | effect on results |
 |---|---|---|---|
 | default thread count of the tools (`common`) | physical cores | cores above the slowest class | none with the same `-t` |
 | `op_offload` | on | off | with layers on the CPU, results are those of a build without a GPU |
 | Vulkan paths on Arm Mali | fp16 cooperative matrix matmul | integer dot matmul, chosen at run time | last digits differ from upstream's Vulkan results on Mali (section 4.1) |
+| GPUs the OpenCL backend accepts | Adreno and Intel | also Mali and other GPUs with 16-wide subgroups, reported as integrated GPUs | a build with OpenCL and without Vulkan runs all layers on a Mali GPU when the app sets nothing (section 4.5): results close to the CPU's, not the same; `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses these GPUs |
+| OpenCL prompt matmul on Adreno and Intel | vendor kernels | the half precision matmul where it is faster (section 4.3) | last digits of prompt results can differ |
+| size of a cache on a GPU | `n_ctx` at once | grows with use (section 4.6) | none |
 
 On the CPU nothing that changes results is on by default.
 
@@ -160,8 +163,13 @@ the fastest way to process long prompts; with all layers on the GPU, generation 
 context and faster with a long one.
 
 Flash attention runs on the GPU on Mali (prompts in query tiles on the half precision matmul kernel, single tokens with their own
-kernel). `GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back. The paths used on Adreno and Intel GPUs
-are not meant to change; that was reviewed in the source but not run on such a device.
+kernel). `GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back.
+
+On Adreno and Intel GPUs the vendor kernels stay, except that the half precision prompt matmul and the prompt soft_max with the
+row in registers run there too. The matmul is timed against the vendor kernels for each weight type when the backend starts and
+takes over only where it is faster and passes its check (on Adreno only for weights not kept in the Adreno layouts), so prompt
+results can differ in the last digits; `GGML_OPENCL_DISABLE_F16_MATMUL=1` turns it off. None of this was run on such a device; it
+was reviewed in the source.
 
 ### 4.4 Two contexts: prompt on the GPU, generation on the CPU
 
