@@ -292,12 +292,13 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
-    // A is in the layout of the CPU repack
-    bool a_repacked = false;
+    // A is in a layout of the CPU repack, the rows interleaved in chunks of this many bytes (8 on CPUs with int8 matrix
+    // multiply, 4 on CPUs with only the dot product); 0: plain blocks
+    uint32_t a_repack_il = 0;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, a_repacked)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.a_repacked);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, a_repack_il)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.a_repack_il);
     }
 };
 

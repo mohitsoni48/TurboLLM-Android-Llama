@@ -61,17 +61,23 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(A_REPACK_IL)
+// byte offset of byte j of row r's plain block in the CPU repacked block of A_REPACK_ROWS rows, whose quants are chunks of
+// A_REPACK_IL bytes of the rows in turn
+#define A_REPACK_CHUNK(j, r) ((((j) / A_REPACK_IL) * A_REPACK_ROWS + (r)) * A_REPACK_IL + (j) % A_REPACK_IL)
+#endif
+
 #if defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1)
 // 2-byte loads for Q4_0 blocks (18 bytes)
 // 4-byte loads for Q4_1 blocks (20 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
-    #if defined(A_REPACK_4X8)
-        // block_q4_0x4 of the CPU repack: d of 4 rows, then 8 byte chunks of the 4 rows in turn, nibbles xor 8
+    #if defined(A_REPACK_IL) && defined(DATA_A_Q4_0)
+        // block_q4_0x4 of the CPU repack: d of 4 rows, then chunks of the 4 rows in turn, nibbles xor 8
         const uint blocks_per_row = p.stride_a / QUANT_K;
         const uint row = ib / blocks_per_row;
         const uint base = ((row / 4) * blocks_per_row + ib % blocks_per_row) * 36;
-        const uint qs_idx = base + 4 + (iqs / 2) * 16 + (row % 4) * 4 + (iqs % 2) * 2;
+        const uint qs_idx = base + 4 + A_REPACK_CHUNK(iqs * 4, row % 4) / 2;
         buf_a[buf_ib].qs[iqs] = pack32(u16vec2(data_a_raw16[qs_idx] ^ uint16_t(0x8888), data_a_raw16[qs_idx + 1] ^ uint16_t(0x8888)));
 
         if (iqs == 0) {
@@ -499,18 +505,19 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 // 4-byte loads for Q4_K blocks (144 bytes) and Q5_K blocks (176 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
-    #if defined(A_REPACK_8X8)
-        // block_q4_Kx8 of the CPU repack (1152 bytes): d[8], dmin[8], 12 scale bytes per sub-block for the 8 rows, then 8 byte chunks of the 8 rows in turn
+    #if defined(A_REPACK_IL) && defined(DATA_A_Q4_K)
+        // block_q4_Kx8 of the CPU repack (1152 bytes): d[8], dmin[8], 12 scale bytes per sub-block for the 8 rows, then chunks of the 8 rows in turn
         const uint subblocks_per_row = p.stride_a / 32;
         const uint row = ib / subblocks_per_row;
         const uint r = row % 8;
         const uint s = ib % 8;
         const uint base = ((row / 8) * (subblocks_per_row / 8) + (ib % subblocks_per_row) / 8) * 288;
-        const uint qs_idx = base + 32 + (((s / 2) * 4 + iqs) * 8 + r) * 2;
+        // bytes j .. j + 7 of the plain block's quants: the low nibbles are sub-block s for even s, the high ones for odd s
+        const uint j = (s / 2) * 32 + iqs * 8;
         const uint qs_shift = (s % 2) * 4;
 
-        const uint32_t vals0 = (data_a_raw32[qs_idx    ] >> qs_shift) & 0x0F0F0F0F;
-        const uint32_t vals1 = (data_a_raw32[qs_idx + 1] >> qs_shift) & 0x0F0F0F0F;
+        const uint32_t vals0 = (data_a_raw32[base + 32 + A_REPACK_CHUNK(j,     r) / 4] >> qs_shift) & 0x0F0F0F0F;
+        const uint32_t vals1 = (data_a_raw32[base + 32 + A_REPACK_CHUNK(j + 4, r) / 4] >> qs_shift) & 0x0F0F0F0F;
         buf_a[buf_ib].qs[iqs] = vals0 | (vals1 << 4);
 
         if (iqs == 0) {
@@ -599,8 +606,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 // 2-byte loads for Q6_K blocks (210 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
-    #if defined(A_REPACK_8X8)
-        // block_q6_Kx8 of the CPU repack (1680 bytes): d[8], scales[16][8], then ql and qh in 8 byte chunks of the 8 rows in turn
+    #if defined(A_REPACK_IL)
+        // block_q6_Kx8 of the CPU repack (1680 bytes): d[8], scales[16][8], then ql and qh in chunks of the 8 rows in turn
         const uint subblocks_per_row = p.stride_a / 32;
         const uint row = ib / subblocks_per_row;
         const uint r = row % 8;
@@ -610,8 +617,8 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         // byte offsets of these 4 quants in a plain q6_K block, then their place in the interleaved chunks
         const uint ql_o = ((iqs_k / 32) * 16 + iqs_k % 16) * 4;
         const uint qh_o = ((iqs_k / 32) * 8 + iqs) * 4;
-        const uint ql = data_a_raw32[base + 36  + (((ql_o / 8) * 8 + r) * 8 + ql_o % 8) / 4];
-        const uint qh = data_a_raw32[base + 292 + (((qh_o / 8) * 8 + r) * 8 + qh_o % 8) / 4];
+        const uint ql = data_a_raw32[base + 36  + A_REPACK_CHUNK(ql_o, r) / 4];
+        const uint qh = data_a_raw32[base + 292 + A_REPACK_CHUNK(qh_o, r) / 4];
         const uint ql_shift = ((iqs_k % 32) / 16) * 4;
         const uint qh_shift = ((iqs_k % 32) / 8) * 2;
         const i8vec4 vals = unpack8(int32_t(((ql >> ql_shift) & 0x0F0F0F0F) | (((qh >> qh_shift) & 0x03030303) << 4)));

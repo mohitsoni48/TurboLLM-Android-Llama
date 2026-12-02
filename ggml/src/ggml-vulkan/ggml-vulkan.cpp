@@ -314,12 +314,17 @@ static void ggml_backend_vk_set_cpu_reg(ggml_backend_reg_t cpu_reg) {
     });
 }
 
-// the A type of the MMQ pipeline that reads this CPU repacked weight in place, GGML_TYPE_COUNT if there is none
-static ggml_type ggml_vk_cpu_repack_mmq_type(const ggml_tensor * src0) {
+// the A type of the MMQ pipeline that reads this CPU repacked weight in place, GGML_TYPE_COUNT if there is none; *il is the
+// byte interleave of the layout (8 on CPUs with int8 matrix multiply, 4 on CPUs with only the dot product)
+static ggml_type ggml_vk_cpu_repack_mmq_type(const ggml_tensor * src0, uint32_t * il = nullptr) {
     int64_t nrows = 0;
     int64_t interleave = 0;
-    if (!ggml_vk_cpu_repack().get_layout || !ggml_vk_cpu_repack().get_layout(src0, &nrows, &interleave) || interleave != 8) {
+    if (!ggml_vk_cpu_repack().get_layout || !ggml_vk_cpu_repack().get_layout(src0, &nrows, &interleave) ||
+        (interleave != 8 && interleave != 4)) {
         return GGML_TYPE_COUNT;
+    }
+    if (il) {
+        *il = (uint32_t) interleave;
     }
     switch (src0->type) {
         case GGML_TYPE_Q4_0:
@@ -3482,9 +3487,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q5_k_q8_1", matmul_q5_k_q8_1_len, matmul_q5_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
                 sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q6_k_q8_1", matmul_q6_k_q8_1_len, matmul_q6_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
                 if (vk_instance.host_import_uma) {
-                    sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_int, "matmul_q4_0x4x8_q8_1", matmul_q4_0x4x8_q8_1_len, matmul_q4_0x4x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
-                    sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_int_k, "matmul_q4_kx8x8_q8_1", matmul_q4_kx8x8_q8_1_len, matmul_q4_kx8x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
-                    sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_int_k, "matmul_q6_kx8x8_q8_1", matmul_q6_kx8x8_q8_1_len, matmul_q6_kx8x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false, false, 8}, tc_mmq_int, "matmul_q4_0x4x8_q8_1", matmul_q4_0x4x8_q8_1_len, matmul_q4_0x4x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, 8}, tc_mmq_int_k, "matmul_q4_kx8x8_q8_1", matmul_q4_kx8x8_q8_1_len, matmul_q4_kx8x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false, false, 8}, tc_mmq_int_k, "matmul_q6_kx8x8_q8_1", matmul_q6_kx8x8_q8_1_len, matmul_q6_kx8x8_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false, false, 4}, tc_mmq_int, "matmul_q4_0x4x4_q8_1", matmul_q4_0x4x4_q8_1_len, matmul_q4_0x4x4_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, 4}, tc_mmq_int_k, "matmul_q4_kx8x4_q8_1", matmul_q4_kx8x4_q8_1_len, matmul_q4_kx8x4_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false, false, 4}, tc_mmq_int_k, "matmul_q6_kx8x4_q8_1", matmul_q6_kx8x4_q8_1_len, matmul_q6_kx8x4_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
                 }
                 sg_create_mmq({GGML_TYPE_IQ3_S, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_iq3_s_q8_1", matmul_iq3_s_q8_1_len, matmul_iq3_s_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
             }
@@ -7804,11 +7812,12 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const ggml_type mmp_type_b = y_kernel_type;
     const std::vector<vk_matmul_pipeline_pair> * mmp_map =
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
-    const ggml_type repack_type_a = vk_instance.host_import_uma && src0->buffer && src0->buffer->buft == ggml_vk_cpu_repack().buft ? ggml_vk_cpu_repack_mmq_type(src0) : GGML_TYPE_COUNT;
+    uint32_t repack_il = 0;
+    const ggml_type repack_type_a = vk_instance.host_import_uma && src0->buffer && src0->buffer->buft == ggml_vk_cpu_repack().buft ? ggml_vk_cpu_repack_mmq_type(src0, &repack_il) : GGML_TYPE_COUNT;
     if (repack_type_a != GGML_TYPE_COUNT) {
         // supports_op only accepts repacked weights for these pipelines
         GGML_ASSERT(src0_uma && quantize_y && !x_non_contig);
-        mmp_map = &ctx->device->pipeline_matmul.at({ repack_type_a, GGML_TYPE_Q8_1, false, false, false, true });
+        mmp_map = &ctx->device->pipeline_matmul.at({ repack_type_a, GGML_TYPE_Q8_1, false, false, false, repack_il });
     }
 
     const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
@@ -17888,11 +17897,12 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
     return ggml_backend_vk_init(ctx->device);
 }
 
-// MUL_MAT on weights repacked by the CPU backend, read in place by the matmul_*x4x8 / *x8x8 MMQ shaders
+// MUL_MAT on weights repacked by the CPU backend, read in place by the matmul_*x4x8 / *x8x8 / *x4x4 / *x8x4 MMQ shaders
 static bool ggml_vk_mul_mat_cpu_repack_supported(vk_device & device, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
-    const ggml_type type_a = op->op == GGML_OP_MUL_MAT && !src0->view_src ? ggml_vk_cpu_repack_mmq_type(src0) : GGML_TYPE_COUNT;
+    uint32_t il = 0;
+    const ggml_type type_a = op->op == GGML_OP_MUL_MAT && !src0->view_src ? ggml_vk_cpu_repack_mmq_type(src0, &il) : GGML_TYPE_COUNT;
     if (type_a == GGML_TYPE_COUNT || !ggml_vk_hybrid_mul_mat_worth(src0)) {
         return false;
     }
@@ -17909,7 +17919,7 @@ static bool ggml_vk_mul_mat_cpu_repack_supported(vk_device & device, const ggml_
           (src1->ne[0] * src1->ne[1]) % 4 == 0 && ggml_vk_src1_prec_allows_q8(op) &&
           op->ne[1] > (int64_t) ggml_vk_mul_mat_vec_max_cols(device) && device->integer_dot_product &&
           ggml_nbytes(src0) <= device->properties.limits.maxStorageBufferRange &&
-          device->pipeline_matmul.count({ type_a, GGML_TYPE_Q8_1, false, false, false, true }) != 0)) {
+          device->pipeline_matmul.count({ type_a, GGML_TYPE_Q8_1, false, false, false, il }) != 0)) {
         return false;
     }
     // import the weight buffer now, a failure keeps the op on the CPU

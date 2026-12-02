@@ -641,12 +641,17 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (!f16acc && !coopmat && !coopmat2 && !dot2 && (is_legacy_quant(tname) || is_k_quant(tname) || tname == "mxfp4" || tname == "iq3_s" || tname == "iq4_xs")) {
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
-            // read the weights in the layouts of the CPU repack (4 or 8 rows interleaved in 8 byte chunks)
+            // read the weights in the layouts of the CPU repack (4 or 8 rows interleaved in 8 byte chunks with int8 matrix
+            // multiply, in 4 byte chunks with only the dot product)
             if (tname == "q4_0" && shader_name == "matmul") {
-                string_to_spv(shader_name + "_" + tname + "x4x8_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"A_REPACK_4X8", "1"}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
+                for (const char * il : { "8", "4" }) {
+                    string_to_spv(shader_name + "_" + tname + "x4x" + il + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"A_REPACK_ROWS", "4"}, {"A_REPACK_IL", il}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
+                }
             }
             if ((tname == "q4_k" || tname == "q6_k") && shader_name == "matmul") {
-                string_to_spv(shader_name + "_" + tname + "x8x8_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"A_REPACK_8X8", "1"}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
+                for (const char * il : { "8", "4" }) {
+                    string_to_spv(shader_name + "_" + tname + "x8x" + il + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"A_REPACK_ROWS", "8"}, {"A_REPACK_IL", il}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
+                }
             }
         }
 #endif
