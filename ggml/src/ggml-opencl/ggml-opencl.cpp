@@ -773,8 +773,9 @@ struct ggml_backend_opencl_context {
     bool disable_fusion;
     bool disable_f16_matmul;  // GGML_OPENCL_DISABLE_F16_MATMUL: no kernel_mul_mm_f16_img for weight matmuls
     bool f16_matmul_type[GGML_TYPE_COUNT];  // weight types the fp16 matmul passed its self-check and timing for
-    bool self_checked      = false;
-    bool self_check_failed = false;  // the generic kernels gave wrong results: the backend takes no operations
+    std::atomic<bool> self_checked { false };  // set once the self-check has finished
+    bool self_check_running = false;            // guarded by g_cl_self_check_mutex
+    bool self_check_failed  = false;            // the generic kernels gave wrong results: the backend takes no operations
     bool host_buffer    = false;     // the host buffer type is offered (unified memory, GGML_OPENCL_DISABLE_HOST_BUFFER not set)
     bool host_offloaded = false;     // a matmul on weights in host memory was offloaded: host buffers are read in place from then on
     bool f16_cpu_type[GGML_TYPE_COUNT] = {};  // weight types whose CPU layout passed the self-check of the fp16 matmul
@@ -20477,12 +20478,17 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
     }
 }
 
+// the self-checks run once per device, from supports_op or backend creation on any thread: a thread that asks during them waits,
+// and the thread running them gets the answers of the state so far
+static std::recursive_mutex g_cl_self_check_mutex;
+
 static void ggml_cl_self_check(ggml_backend_t backend) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
-    if (backend_ctx->self_checked) {
+    std::lock_guard<std::recursive_mutex> lock(g_cl_self_check_mutex);
+    if (backend_ctx->self_checked || backend_ctx->self_check_running) {
         return;
     }
-    backend_ctx->self_checked = true;
+    backend_ctx->self_check_running = true;
     // the kernels are otherwise loaded with the first buffer
     if (!backend_ctx->program_cache_initialized) {
         backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
@@ -20533,12 +20539,15 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
     }
     ggml_cl_self_check_fa(backend);
     GGML_LOG_INFO("ggml_opencl: self-check of the generic paths took %.1f ms\n", (ggml_time_us() - t0)/1000.0);
+    backend_ctx->self_check_running = false;
+    backend_ctx->self_checked = true;
 }
 
 // The fp16 matmul on weights in the CPU's layouts in host memory, checked once the CPU has repacked weights into it (a model
 // with no layer on the GPU); until then, and for a type that fails, those weights stay on the CPU.
 static void ggml_cl_self_check_cpu_layouts(ggml_backend_t backend) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    std::lock_guard<std::recursive_mutex> lock(g_cl_self_check_mutex);
     if (backend_ctx->cpu_layouts_checked || !ggml_backend_opencl_device_borrows_buft(backend->device, nullptr)) {
         return;
     }
@@ -20621,6 +20630,12 @@ static ggml_backend_buffer_type_t ggml_backend_opencl_device_get_host_buffer_typ
 
 static bool ggml_backend_opencl_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     ggml_backend_opencl_context * backend_ctx = ggml_cl_init(dev);
+    // the model loader asks before any backend exists, and a failed self-check means no operations: run it first, so that
+    // weights are not placed on a device that will take none of their operations
+    if (!backend_ctx->self_checked) {
+        ggml_backend backend { ggml_backend_opencl_guid(), ggml_backend_opencl_i, dev, backend_ctx };
+        ggml_cl_self_check(&backend);
+    }
     if (backend_ctx->host_buffer) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             const ggml_tensor * src = op->src[i];
@@ -20638,9 +20653,10 @@ static bool ggml_backend_opencl_device_supports_op(ggml_backend_dev_t dev, const
                 if (i != 0 || op->op != GGML_OP_MUL_MAT || (ggml_cl_cpu_repack().supports && ggml_cl_cpu_repack().supports(src))) {
                     return false;
                 }
-                // while the model loads (no data yet), whether the kernels exist decides
+                // while the model loads (no data yet), whether the kernels exist and passed the self-check decides
                 if (src->data == nullptr) {
-                    return src->type == GGML_TYPE_Q4_1 && !backend_ctx->disable_f16_matmul &&
+                    return src->type == GGML_TYPE_Q4_1 && !backend_ctx->disable_f16_matmul && !backend_ctx->self_check_failed &&
+                           backend_ctx->kernel_mul_mm_f16_img != nullptr &&
                            ggml_cl_vendor_params_for(backend_ctx->gpu_family).f16_img_gemm;
                 }
                 return ggml_cl_f16_img_cpu_ok(backend_ctx, op);
