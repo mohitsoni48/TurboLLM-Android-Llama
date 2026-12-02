@@ -3180,6 +3180,10 @@ struct ggml_cplan ggml_graph_plan(
                         // Tiled flash attention scratch (tile sizes defined in common.h)
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
+                        // two heads that share K and V: Q_q and VKQ32 of the second head, after the scratch of all threads
+                        if ((neq2/node->src[1]->ne[2]) % 2 == 0 && (neq2/node->src[2]->ne[2]) % 2 == 0) {
+                            prefill += sizeof(float)*(GGML_FA_TILE_Q*DK + GGML_FA_TILE_Q*DV + CACHE_LINE_SIZE_F32)*n_tasks;
+                        }
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
