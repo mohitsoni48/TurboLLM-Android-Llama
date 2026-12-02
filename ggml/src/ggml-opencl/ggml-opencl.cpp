@@ -10502,6 +10502,17 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
             GGML_LOG_WARN("ggml_opencl: GPU with subgroup size %zu is not supported, 16 is required\n", subgroup_size);
             return false;
         }
+        // their launches take a global size that the local size need not divide (ggml_cl_clamp_local_size only handles a
+        // local size above the global size): non-uniform work-groups, mandatory in OpenCL 2.x and optional in 3.0
+#if CL_TARGET_OPENCL_VERSION >= 300
+        cl_bool non_uniform = CL_TRUE;
+        if (opencl_c_version.major >= 3 &&
+            (clGetDeviceInfo(dev_ctx->device, CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT, sizeof(non_uniform), &non_uniform, NULL) != CL_SUCCESS ||
+             !non_uniform)) {
+            GGML_LOG_WARN("ggml_opencl: GPU without non-uniform work-groups is not supported\n");
+            return false;
+        }
+#endif
     }
 
     cl_bool unified = CL_FALSE;
