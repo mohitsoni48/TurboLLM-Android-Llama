@@ -5,11 +5,12 @@
 //   whose largest magnitude would not fit is scaled by a power of two that is undone on the fp32 result;
 // - the weights are expanded to fp16 just before the GEMM, in groups of 4*F16_OB rows:
 //   [row / (4*F16_OB)][k / 4][F16_OB][4 inputs][4 outputs];
-// - a work-item computes F16_TB tokens x 4*F16_OB outputs in half4 sums over a range of inputs; longer inputs are
-//   split into ranges whose results are added up in fp32 in dst.
+// - a work-item computes 4 (kernel_mul_mm_f16_img) or 2 tokens (kernel_mul_mm_f16_img_tb2) x 4*F16_OB outputs in half4
+//   sums over a range of inputs, each output summed in the same order by both; longer inputs are split into ranges whose
+//   results are added up in fp32 in dst.
 // Built with -DDQ_Q4_0, -DDQ_Q4_1, -DDQ_Q8_0, -DDQ_Q4_K or -DDQ_Q6_K for the matching dequantize kernel.
 
-#define F16_TB 2
+#define F16_TB_MAX 4
 #define F16_OB 4
 
 // largest magnitude kept in fp16 without scaling the row
@@ -53,7 +54,9 @@ kernel void kernel_f16_act_to_image(
 // The weight rows can belong to up to three matrices that share the activations (Q/K/V, gate/up): groups of 4 rows
 // from m4_1 on go to dst1 and from m4_2 on to dst2.
 // Only the groups of 4 inputs [s0, s1) are summed in half; with acc set, the fp32 result is added to dst.
-kernel void kernel_mul_mm_f16_img(
+// tb tokens per work-item: more reuse every weight load (the loads limit this kernel), fewer leave work-groups idle.
+inline void f16_img_gemm(
+        const int tb,
         read_only image2d_t img,
         global const half4 * w,
         global const float * tscale,
@@ -75,7 +78,7 @@ kernel void kernel_mul_mm_f16_img(
         int s1,
         int acc_dst
 ) {
-    const int t0 = get_global_id(0)*F16_TB;
+    const int t0 = get_global_id(0)*tb;
     const int o0 = get_global_id(2)*F16_OB;
     if (o0 >= M4 || t0 >= N) {
         return;
@@ -97,8 +100,8 @@ kernel void kernel_mul_mm_f16_img(
         oo = o0 - m4_1;
     }
 
-    half4 acc[F16_TB][F16_OB];
-    for (int i = 0; i < F16_TB; i++) {
+    half4 acc[F16_TB_MAX][F16_OB];
+    for (int i = 0; i < tb; i++) {
         for (int j = 0; j < F16_OB; j++) {
             acc[i][j] = 0;
         }
@@ -106,8 +109,8 @@ kernel void kernel_mul_mm_f16_img(
 
     global const half4 * wp = w + ((size_t)o0*K4 + s0*F16_OB)*4;
     for (int s = s0; s < s1; s++) {
-        half4 a[F16_TB];
-        for (int i = 0; i < F16_TB; i++) {
+        half4 a[F16_TB_MAX];
+        for (int i = 0; i < tb; i++) {
             a[i] = read_imageh(img, smp_f16, (int2)(t0 + i, s));
         }
         for (int j = 0; j < F16_OB; j++) {
@@ -115,7 +118,7 @@ kernel void kernel_mul_mm_f16_img(
             const half4 w1 = wp[4*j + 1];
             const half4 w2 = wp[4*j + 2];
             const half4 w3 = wp[4*j + 3];
-            for (int i = 0; i < F16_TB; i++) {
+            for (int i = 0; i < tb; i++) {
                 acc[i][j] += w0*a[i].s0;
                 acc[i][j] += w1*a[i].s1;
                 acc[i][j] += w2*a[i].s2;
@@ -125,7 +128,7 @@ kernel void kernel_mul_mm_f16_img(
         wp += 4*F16_OB;
     }
 
-    for (int i = 0; i < F16_TB; i++) {
+    for (int i = 0; i < tb; i++) {
         const int t = t0 + i;
         if (t < N) {
             const float sc = tscale[t];
@@ -139,6 +142,22 @@ kernel void kernel_mul_mm_f16_img(
             }
         }
     }
+}
+
+#define F16_IMG_GEMM_ARGS \
+        read_only image2d_t img, global const half4 * w, global const float * tscale, \
+        global char * dst0, ulong offsetd0, int ldd0, global char * dst1, ulong offsetd1, int ldd1, \
+        global char * dst2, ulong offsetd2, int ldd2, int m4_1, int m4_2, int K4, int M4, int N, int s0, int s1, int acc_dst
+#define F16_IMG_GEMM_CALL(tb) \
+    f16_img_gemm(tb, img, w, tscale, dst0, offsetd0, ldd0, dst1, offsetd1, ldd1, dst2, offsetd2, ldd2, m4_1, m4_2, K4, M4, N, \
+                 s0, s1, acc_dst)
+
+kernel void kernel_mul_mm_f16_img(F16_IMG_GEMM_ARGS) {
+    F16_IMG_GEMM_CALL(4);
+}
+
+kernel void kernel_mul_mm_f16_img_tb2(F16_IMG_GEMM_ARGS) {
+    F16_IMG_GEMM_CALL(2);
 }
 
 // One work-item expands block ib (32 weights) of 4 consecutive rows starting at 4*get_global_id(0): for each group of

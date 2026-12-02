@@ -1404,7 +1404,9 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_mma_q4_K_scales = nullptr;
     cl_kernel kernel_mma_q6_K_scales = nullptr;
     // fp16 image GEMM for prefill weights (Mali): activations to an fp16 image, weights expanded to fp16 per GEMM
-    cl_kernel kernel_mul_mm_f16_img = nullptr;
+    cl_kernel kernel_mul_mm_f16_img = nullptr;      // f16_img_tb tokens per work-item
+    cl_kernel kernel_mul_mm_f16_img_tb2 = nullptr;  // 2 tokens per work-item (same sums), for GEMMs with few work-groups
+    int       f16_img_tb = 2;
     bool      has_arm_register_allocation = false;  // cl_arm_scheduling_controls with the register allocation control
     bool      image_support = false;                // CL_DEVICE_IMAGE_SUPPORT
     cl_kernel kernel_f16_act_to_image = nullptr;
@@ -4879,9 +4881,17 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                 }
             }
             if (backend_ctx->kernel_mul_mm_f16_img == nullptr) {
-                backend_ctx->kernel_mul_mm_f16_img = clCreateKernel(prog, "kernel_mul_mm_f16_img", &err);
+                const bool tb4 = ggml_cl_vendor_params_for(backend_ctx->gpu_family).f16_img_tb4;
+                backend_ctx->f16_img_tb = tb4 ? 4 : 2;
+                backend_ctx->kernel_mul_mm_f16_img = clCreateKernel(prog, tb4 ? "kernel_mul_mm_f16_img" : "kernel_mul_mm_f16_img_tb2", &err);
                 if (err != CL_SUCCESS) {
                     backend_ctx->kernel_mul_mm_f16_img = nullptr;
+                }
+                if (tb4) {
+                    backend_ctx->kernel_mul_mm_f16_img_tb2 = clCreateKernel(prog, "kernel_mul_mm_f16_img_tb2", &err);
+                    if (err != CL_SUCCESS) {
+                        backend_ctx->kernel_mul_mm_f16_img_tb2 = nullptr;
+                    }
                 }
                 backend_ctx->kernel_f16_act_to_image = clCreateKernel(prog, "kernel_f16_act_to_image", &err);
                 if (err != CL_SUCCESS) {
@@ -4893,6 +4903,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         // the work-group sizes these kernels are launched with (ggml_cl_f16_img_gemm, ggml_cl_f16_img_act, ggml_cl_f16_img_dequant,
         // ggml_cl_mma_scales_q4_K, ggml_cl_mma_scales_q6_K)
         ggml_cl_require_wg_size(backend_ctx, &backend_ctx->kernel_mul_mm_f16_img, 256, "kernel_mul_mm_f16_img");
+        ggml_cl_require_wg_size(backend_ctx, &backend_ctx->kernel_mul_mm_f16_img_tb2, 256, "kernel_mul_mm_f16_img_tb2");
         for (cl_kernel * k : { &backend_ctx->kernel_f16_act_to_image,
                                &backend_ctx->kernel_f16_dequant_q4_0, &backend_ctx->kernel_f16_dequant_q4_1, &backend_ctx->kernel_f16_dequant_q8_0,
                                &backend_ctx->kernel_f16_dequant_q4_K, &backend_ctx->kernel_f16_dequant_q6_K,
@@ -37715,9 +37726,13 @@ static void ggml_cl_f16_img_dequant(ggml_backend_opencl_context * backend_ctx, c
 // GEMM over m_rows expanded rows: rows from m_split[0] go to dst1, from m_split[1] to dst2
 static void ggml_cl_f16_img_gemm(ggml_backend_opencl_context * backend_ctx, int n, int k, int m_rows,
                                  cl_mem dsts[3], const cl_ulong offs[3], const int ldds[3], const int m_split[2], const ggml_tensor * t) {
-    cl_kernel gemm = backend_ctx->kernel_mul_mm_f16_img;
     const int k4   = k / 4;
     const int m4   = m_rows / 4;
+    // 4 tokens per work-item reuse each weight load (which limits this GEMM) twice as often but give half the work-groups:
+    // 2 when neither the outputs nor the batch give enough of them (Mali-G715: < 16 groups of 64 outputs and < 384 tokens)
+    const bool small = backend_ctx->kernel_mul_mm_f16_img_tb2 != nullptr && CEIL_DIV(m4, 4*16) < 16 && n < 384;
+    cl_kernel gemm = small ? backend_ctx->kernel_mul_mm_f16_img_tb2 : backend_ctx->kernel_mul_mm_f16_img;
+    const int tb   = small ? 2 : backend_ctx->f16_img_tb;
     const int m4_1 = m_split[0] / 4;
     const int m4_2 = m_split[1] / 4;
     CL_CHECK(clSetKernelArg(gemm,  0, sizeof(cl_mem), &backend_ctx->f16_act_image));
@@ -37741,8 +37756,8 @@ static void ggml_cl_f16_img_gemm(ggml_backend_opencl_context * backend_ctx, int 
         CL_CHECK(clSetKernelArg(gemm, 17, sizeof(int), &s0));
         CL_CHECK(clSetKernelArg(gemm, 18, sizeof(int), &s1));
         CL_CHECK(clSetKernelArg(gemm, 19, sizeof(int), &acc_dst));
-        // one work-item computes 2 tokens x 16 outputs
-        size_t global[] = { (size_t)CEIL_DIV(n, 2*16)*16, 1, (size_t)CEIL_DIV(m4, 4*16)*16 };
+        // one work-item computes tb tokens x 16 outputs
+        size_t global[] = { (size_t)CEIL_DIV(n, tb*16)*16, 1, (size_t)CEIL_DIV(m4, 4*16)*16 };
         size_t local[]  = { 16, 1, 16 };
         backend_ctx->enqueue_ndrange_kernel(gemm, 3, global, local, t);
     }
