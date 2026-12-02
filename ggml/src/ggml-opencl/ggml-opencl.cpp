@@ -20105,8 +20105,17 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
     cl_command_queue queue = backend_ctx->queue;
 
     ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
+    // a 16-byte pattern fills faster than a 1-byte one on Mali; the rest, if any, byte by byte
+    cl_uchar pattern[16];
+    memset(pattern, value, sizeof(pattern));
+    const size_t bulk = buffer->size / sizeof(pattern) * sizeof(pattern);
     for (cl_mem buf : ctx->buffer) {
-        CL_CHECK(clEnqueueFillBuffer(queue, buf, &value, sizeof(value), 0, buffer->size, 0, NULL, NULL));
+        if (bulk > 0) {
+            CL_CHECK(clEnqueueFillBuffer(queue, buf, pattern, sizeof(pattern), 0, bulk, 0, NULL, NULL));
+        }
+        if (bulk < buffer->size) {
+            CL_CHECK(clEnqueueFillBuffer(queue, buf, &value, sizeof(value), bulk, buffer->size - bulk, 0, NULL, NULL));
+        }
     }
     CL_CHECK(clFinish(queue));
 }
