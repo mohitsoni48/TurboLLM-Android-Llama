@@ -20414,8 +20414,10 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
     }
     std::string path;
     if (!backend_ctx->program_cache.dir.empty()) {
+        // per device, driver and build: another build may have other kernels or another rule
         char name[64];
-        snprintf(name, sizeof(name), "/f16-matmul-%016zx.txt", std::hash<std::string>{}(backend_ctx->program_cache.key_suffix));
+        snprintf(name, sizeof(name), "/f16-matmul-%016zx.txt",
+                 std::hash<std::string>{}(backend_ctx->program_cache.key_suffix + " " + ggml_commit()));
         path = backend_ctx->program_cache.dir + name;
         if (FILE * f = fopen(path.c_str(), "r")) {
             char tname[32];
@@ -20424,7 +20426,8 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
             while (fscanf(f, "%31s %d", tname, &on) == 2) {
                 for (ggml_type t : types) {
                     if (strcmp(tname, ggml_type_name(t)) == 0) {
-                        backend_ctx->f16_matmul_type[t] = on != 0;
+                        // a saved choice never turns on an fp16 matmul that failed the self-check of this process
+                        backend_ctx->f16_matmul_type[t] = backend_ctx->f16_matmul_type[t] && on != 0;
                         n++;
                     }
                 }
