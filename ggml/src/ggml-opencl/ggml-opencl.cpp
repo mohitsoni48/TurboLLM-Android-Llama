@@ -13401,7 +13401,9 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
-        if (!act_reuse.empty() && !act_reuse[i]) {
+        // the image stays valid over nodes that are not matmuls and over matmuls that already ran with an earlier node (a node
+        // that writes over the image's src1 makes act_reuse false for the next matmul on it)
+        if (!act_reuse.empty() && !act_reuse[i] && node->op == GGML_OP_MUL_MAT && (done.empty() || !done[i])) {
             backend_ctx->f16_act_src = nullptr;
         }
 
