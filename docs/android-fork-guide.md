@@ -48,6 +48,19 @@ variants contain the work of this fork; the i8mm variants (armv8.6 and later) ha
 (armv8.2) have their own.
 
 For the GPU add `-DGGML_VULKAN=ON` and/or `-DGGML_OPENCL=ON`. Nothing else is needed: the GPU paths below are chosen at run time.
+With OpenCL the build has two OpenCL plugins, `libggml-opencl.so` with Qualcomm's kernels for Adreno and
+`libggml-opencl-generic.so` for other GPUs; the loader loads the generic one on a phone whose GPU is not an Adreno, and
+`libggml-opencl.so` on a phone with an Adreno. On a phone without OpenCL neither loads, and the app runs as without it.
+
+An app that targets Android 12 (API level 31) or later can load the vendor's OpenCL library only if its manifest asks for it,
+inside `<application>`:
+
+```xml
+<uses-native-library android:name="libOpenCL.so" android:required="false"/>
+```
+
+With `android:required="false"` the app still installs on phones that do not have the library. A phone whose vendor does not list
+the library in `/vendor/etc/public.libraries.txt` does not let apps load it either; there, too, no OpenCL plugin loads.
 
 Environment variables named on this page must be set before the backends are loaded, e.g. with `setenv` in the native code before
 `llama_backend_init()`.
@@ -106,9 +119,10 @@ The idea: a long prompt is fastest on the GPU and single tokens are fastest on t
 GPU on unified memory that reads the CPU's buffers in place, one model and one context do both. There is one copy of the weights
 and one cache; nothing is handed over.
 
-**OpenCL on Arm Mali** (`GGML_OPENCL_MALI=1`, section 4.3; give the model the OpenCL device, e.g. `-dev GPUOpenCL`, when the build
-also has Vulkan). The CPU's repacked Q4_0, Q8_0, Q4_K and Q6_K weights, the cache and the CPU's compute buffer are allocated in
-memory that OpenCL owns and the CPU uses through a mapping. A batch of at least 128 tokens runs on the GPU as one chain of layers,
+**OpenCL on Arm Mali** (section 4.3). The app must name the OpenCL device in `llama_model_params.devices` (`-dev GPUOpenCL` on the
+command line): only then does the model put its weights where the GPU reads them. With the automatic device choice they stay in CPU
+memory, and the context runs on the CPU. The CPU's repacked Q4_0, Q8_0, Q4_K and Q6_K weights, the cache and the CPU's compute
+buffer are allocated in memory that OpenCL owns and the CPU uses through a mapping. A batch of at least 128 tokens runs on the GPU as one chain of layers,
 attention included; smaller batches and single tokens run on the CPU, as without a GPU. Flash attention stays on (the default).
 It needs a CPU with the int8 matrix multiply extension (armv8.6, Cortex-X2 / A710 / A510 and later): on others the CPU keeps its
 weights in other layouts, which the GPU does not read.
@@ -135,8 +149,9 @@ enabling it.
 
 ### 4.3 OpenCL on Arm Mali
 
-Upstream's OpenCL backend does not accept Mali. With `GGML_OPENCL_MALI=1` this fork does; without it the GPU is refused and the log
-says how to enable it. It is another implementation than the CPU path (half precision weights and activations in the prompt
+Upstream's OpenCL backend does not accept Mali. This fork accepts Mali and other GPUs that pass its hardware checks (OpenCL 2.0,
+half precision, 16-wide subgroups, which on Mali means Mali-G57, G77 and later; the older Bifrost and Midgard GPUs are refused) and
+runs them on its generic kernels. `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses them. It is another implementation than the CPU path (half precision weights and activations in the prompt
 matmuls and in the attention of prompts), so its results are close to those of the CPU but not the same. On the test phone it is
 the fastest way to process long prompts, and slower than the CPU for generation when the layers are on the GPU: use it through
 the hybrid of section 4.2 unless the CPU cores must stay free.
@@ -173,10 +188,22 @@ Free the GPU context and model when no further long prompt is expected.
 | goal | choice |
 |---|---|
 | results exactly as upstream, lowest memory | CPU (default) |
-| fastest prompts with generation as fast as the CPU, one copy of the weights (Mali) | OpenCL hybrid: `GGML_OPENCL_MALI=1`, `n_gpu_layers = 0`, `op_offload` |
+| fastest prompts with generation as fast as the CPU, one copy of the weights (Mali) | OpenCL hybrid: the OpenCL device in `devices`, `n_gpu_layers = 0`, `op_offload` |
 | the same with less memory for long contexts and faster generation in them | the OpenCL hybrid with the 8-bit cache |
-| CPU cores free during prompts and generation | OpenCL (`GGML_OPENCL_MALI=1`) or Vulkan with `n_gpu_layers` |
+| CPU cores free during prompts and generation | OpenCL or Vulkan with `n_gpu_layers` |
 | a GPU that cannot share memory with the CPU | two contexts (section 4.4) |
+
+**What llama picks when the app sets nothing.** `n_gpu_layers` is all layers, and the device is the first GPU found. Devices that
+report themselves as GPUs come first; integrated GPUs are used only when there is none, and then only those of the first backend
+(Vulkan before OpenCL). Vulkan reports Mali as integrated, and so does the OpenCL backend for Mali and the other GPUs on its generic
+kernels; it reports Adreno as a GPU. So on a Mali phone a build with Vulkan runs all layers on Vulkan and a build with OpenCL only
+runs them on OpenCL, and on an Adreno phone a build with OpenCL runs them on OpenCL. `op_offload` is off. Generation with all layers
+on a phone GPU can be slower than on the CPU, so an app should set `devices`, `n_gpu_layers` and `op_offload` itself. A policy by
+the description of the GPU (`ggml_backend_dev_description`):
+
+- Mali, with an OpenCL device: the OpenCL hybrid (`devices` = the OpenCL device, `n_gpu_layers = 0`, `op_offload = true`);
+- Adreno: measure OpenCL with all layers on the GPU against the CPU on the target phones;
+- any other GPU: the CPU (`devices` = a list with only the terminating `NULL`, `n_gpu_layers = 0`).
 
 ### 4.6 Memory of a context on the GPU
 
@@ -200,7 +227,7 @@ in this fork:
 | `GGML_VK_DISABLE_MALI_PATHS=1` | unset | upstream's Vulkan paths on Mali instead of the fast ones (section 4.1) | yes, back to upstream's |
 | `GGML_VK_DISABLE_HOST_IMPORT=1` | unset | no in-place reading of CPU buffers by Vulkan | only together with `op_offload` |
 | `GGML_VK_PIPELINE_CACHE_DIR=<dir>` or `off` | per-user cache directory with the Arm driver | where compiled Vulkan pipelines are kept | no |
-| `GGML_OPENCL_MALI=1` | unset | accept an Arm Mali GPU in the OpenCL backend | it is another backend |
+| `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` | unset | refuse Mali and the other GPUs on the generic kernels in the OpenCL backend (section 4.3) | where that GPU was used |
 | `GGML_OPENCL_DISABLE_HOST_BUFFER=1` | unset | no memory shared between OpenCL and the CPU (section 4.2); CPU memory as without OpenCL | only together with `op_offload` |
 | `GGML_OPENCL_DISABLE_FLASH_ATTN=1` | unset | no flash attention in the OpenCL backend on Mali (section 4.3) | yes, in the last digits |
 | `GGML_OPENCL_EAGER_KERNELS=1` | unset | build every OpenCL kernel at start instead of when it is first used (slower start, more memory) | no |

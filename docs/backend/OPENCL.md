@@ -127,6 +127,12 @@ the GPU and single tokens on the CPU, with one model and one context:
   and values are copied into the weight layout; the rotations that llama.cpp puts around a quantized cache run on the GPU with
   the rest of the layer. Single tokens are computed by the CPU.
 
+- The model allocates its weights in host buffers only when the application named the OpenCL device itself
+  (`llama_model_params.devices`, `-dev GPUOpenCL`); with the automatic device choice they stay in CPU memory.
+- The tensors in a host buffer keep their CPU addresses while the buffer is unmapped and mapped again, and OpenCL guarantees the same
+  address only for `CL_MEM_USE_HOST_PTR` buffers: each host buffer is therefore mapped twice when it is created, and if the driver
+  maps it at another address, the host buffers of the process stay in CPU memory (with a log line).
+
 `GGML_OPENCL_DISABLE_HOST_BUFFER=1` turns the mode off; the device then behaves as without it. It is off on Adreno and Intel
 GPUs, where it has not been measured.
 
@@ -182,6 +188,11 @@ The OpenCL backend has the following CMake options that control the behavior of 
 | `GGML_OPENCL_USE_ADRENO_KERNELS`       | `ON`           | Use kernels optimized for Adreno.                       |
 | `GGML_OPENCL_USE_ADRENO_BIN_KERNELS`   | `ON`           | Allow using binary kernel lib for Adreno.               |
 | `GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH` | `ON`           | Download the binary kernel lib for Adreno (Windows ARM64). |
+
+In a build with backend plugins (`GGML_BACKEND_DL=ON`) and `GGML_OPENCL_USE_ADRENO_KERNELS=ON`, the backend is built twice:
+`ggml-opencl` with the Adreno kernels (and the binary kernel library) and `ggml-opencl-generic` without them. The loader
+loads `ggml-opencl-generic` when the GPUs present are not Adreno, and `ggml-opencl` when an Adreno is present; with no GPU it
+loads neither.
 
 ## Decomposed Flash Attention
 
