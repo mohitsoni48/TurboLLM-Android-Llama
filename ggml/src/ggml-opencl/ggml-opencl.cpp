@@ -11980,6 +11980,11 @@ static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const g
 static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
     auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
 
+    // the scheduler waits before every input it copies, mostly on a queue that has finished (several times per token)
+    if (ggml_cl_vendor_params_for(backend_ctx->gpu_family).finish_sync) {
+        CL_CHECK(clFinish(backend_ctx->queue));
+        return;
+    }
     cl_event evt;
     CL_CHECK(clEnqueueBarrierWithWaitList(backend_ctx->queue, 0, nullptr, &evt));
     CL_CHECK(clWaitForEvents(1, &evt));
