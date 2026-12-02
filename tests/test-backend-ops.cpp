@@ -15615,6 +15615,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // q5_K and q6_K matmuls large enough for the large tile (Vulkan on Mali: the wide q8_0 tile), partial tiles in m and n
+    for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 600, 333, 1024, {1, 1}, {1, 1}));
+    }
+
     // one token, q4_0 gate and up of FFN sizes and an odd row count (OpenCL: one GEMV launch with the SwiGLU on the 16-wide family)
     for (auto [n, k] : std::vector<std::pair<int64_t, int64_t>>{{3072, 1024}, {1001, 1024}, {1024, 3072}}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU, 1, n, k,
