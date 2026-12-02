@@ -199,6 +199,10 @@ static ggml_cl_vendor_params ggml_cl_vendor_params_for(GPU_FAMILY gpu_family) {
     }
 }
 
+// Releases *k and sets it to nullptr if the device cannot run it in work-groups of n work-items: the limit of a kernel
+// (CL_KERNEL_WORK_GROUP_SIZE) can be below the device's under register pressure, and a launch above it fails
+static void ggml_cl_require_wg_size(ggml_backend_opencl_context * backend_ctx, cl_kernel * k, size_t n, const char * name);
+
 // Mali rejects a local size larger than the global size. The clamp gives the single partial work-group that non-uniform work-groups
 // give elsewhere (get_local_size() is the same either way), so it is applied on all GPUs of the generic kernels.
 static void ggml_cl_clamp_local_size(GPU_FAMILY gpu_family, cl_uint work_dim, const size_t * global_work_size, size_t * local_work_size) {
@@ -2830,6 +2834,20 @@ static std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_conte
     return compile_opts;
 }
 
+static void ggml_cl_require_wg_size(ggml_backend_opencl_context * backend_ctx, cl_kernel * k, size_t n, const char * name) {
+    if (*k == nullptr) {
+        return;
+    }
+    size_t max_wg = 0;
+    if (clGetKernelWorkGroupInfo(*k, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL) == CL_SUCCESS &&
+        max_wg >= n) {
+        return;
+    }
+    GGML_LOG_WARN("ggml_opencl: %s runs work-groups of at most %zu work-items, %zu are needed, disabled\n", name, max_wg, n);
+    CL_CHECK(clReleaseKernel(*k));
+    *k = nullptr;
+}
+
 static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     if (backend_ctx->kernels_loaded) {
         return;
@@ -4746,6 +4764,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                 }
                 CL_CHECK(clReleaseProgram(prog));
             }
+            // launched in work-groups of 4 subgroups of 16
+            ggml_cl_require_wg_size(backend_ctx, v.second, 64, "kernel_mul_mm_q8_1_mma");
         }
         GGML_LOG_CONT(".");
     }
@@ -4808,6 +4828,18 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                 }
             }
             CL_CHECK(clReleaseProgram(prog));
+        }
+        // the work-group sizes these kernels are launched with (ggml_cl_f16_img_gemm, ggml_cl_f16_img_act, ggml_cl_f16_img_dequant,
+        // ggml_cl_mma_scales_q4_K, ggml_cl_mma_scales_q6_K)
+        ggml_cl_require_wg_size(backend_ctx, &backend_ctx->kernel_mul_mm_f16_img, 256, "kernel_mul_mm_f16_img");
+        for (cl_kernel * k : { &backend_ctx->kernel_f16_act_to_image,
+                               &backend_ctx->kernel_f16_dequant_q4_0, &backend_ctx->kernel_f16_dequant_q4_1, &backend_ctx->kernel_f16_dequant_q8_0,
+                               &backend_ctx->kernel_f16_dequant_q4_K, &backend_ctx->kernel_f16_dequant_q6_K,
+                               &backend_ctx->kernel_f16_dequant_cpu_q4_0, &backend_ctx->kernel_f16_dequant_cpu_q4_1,
+                               &backend_ctx->kernel_f16_dequant_cpu_q8_0, &backend_ctx->kernel_f16_dequant_cpu_q4_K,
+                               &backend_ctx->kernel_f16_dequant_cpu_q6_K,
+                               &backend_ctx->kernel_mma_q4_K_scales, &backend_ctx->kernel_mma_q6_K_scales }) {
+            ggml_cl_require_wg_size(backend_ctx, k, 64, "a kernel of mul_mm_f16_img.cl");
         }
         GGML_LOG_CONT(".");
     }
