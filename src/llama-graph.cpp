@@ -1,6 +1,7 @@
 #include "llama-graph.h"
 
 #include "llama-impl.h"
+#include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -2406,6 +2408,50 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     );
 }
 
+// src[0]: the selected experts (I32 [n_expert_used, n_tokens]), src[1..]: expert weights [.., .., n_expert] in host memory.
+// The pages of the selected experts that are not in memory are read ahead all at once, so that the expert matmuls do not
+// fault on them one run at a time; the threads take the (weight, expert) slabs in turn. Skipped once the process has had no
+// major page fault for 64 calls (a few tokens), which is the case while the model stays in memory; a major fault turns it
+// on again. An I/O hint: the results do not change.
+static void llama_moe_prefetch_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(userdata);
+    static std::atomic<long> last_faults { -1 };
+    static std::atomic<int>  active { 0 };
+    if (ith == 0) {
+        const long faults = llama_major_faults();
+        if (faults < 0 || last_faults.exchange(faults) != faults) {
+            active = 64;
+        } else if (active.load() > 0) {
+            active--;
+        }
+    }
+    // the other threads may see the state of the previous call, which only delays the start by one call
+    if (active.load() <= 0) {
+        return;
+    }
+    const ggml_tensor * ids = dst->src[0];
+    const int64_t n_expert = dst->src[1]->ne[2];
+    thread_local std::vector<uint8_t> used;
+    used.assign(n_expert, 0);
+    for (int64_t t = 0; t < ids->ne[1]; ++t) {
+        for (int64_t j = 0; j < ids->ne[0]; ++j) {
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
+            if (e >= 0 && e < n_expert) {
+                used[e] = 1;
+            }
+        }
+    }
+    int64_t k = 0;
+    for (int s = 1; s < GGML_MAX_SRC && dst->src[s]; ++s) {
+        const ggml_tensor * w = dst->src[s];
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (used[e] && k++ % nth == ith) {
+                llama_prefetch_missing((const char *) w->data + e*w->nb[2], w->nb[2]);
+            }
+        }
+    }
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2586,6 +2632,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
+    }
+
+    // experts that the CPU reads from the mapped model file (llama_model::moe_prefetch): read the selected ones ahead while
+    // pages are missing (a model larger than the free memory)
+    if (moe_cache == nullptr && model.moe_prefetch() && model.is_mapped(down_exps)) {
+        ggml_tensor * args[5] = { selected_experts };
+        int n_args = 1;
+        for (ggml_tensor * w : { gate_up_exps, up_exps, gate_exps, down_exps }) {
+            if (w && w->ne[2] == down_exps->ne[2] && model.is_mapped(w)) {
+                args[n_args++] = w;
+            }
+        }
+        ggml_tensor * pf = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, args, n_args, llama_moe_prefetch_op, GGML_N_TASKS_MAX, nullptr);
+        cb(pf, "ffn_moe_prefetch", il);
+        ggml_build_forward_expand(gf, pf);
     }
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)

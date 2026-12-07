@@ -1458,6 +1458,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    bool moe_prefetch = false;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2230,6 +2231,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+#if defined(__linux__)
+    // experts read from the mapped file: pages the kernel dropped are read again while generating, so the MoE layers read
+    // the selected experts ahead while major page faults occur (an I/O hint, the results are the same)
+    {
+        size_t bytes_mapped = 0;
+        for (const auto & [name, t] : tensors_by_name) {
+            if (is_mapped(t) && name.find("_exps") != std::string::npos) {
+                bytes_mapped += ggml_nbytes(t);
+            }
+        }
+        pimpl->moe_prefetch = bytes_mapped > 0;
+        if (pimpl->moe_prefetch) {
+            LLAMA_LOG_INFO("%s: experts are read from the mapped file (%.0f MiB): the selected experts are read ahead while pages are missing\n",
+                __func__, bytes_mapped/1048576.0);
+        }
+    }
+#endif
+
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
@@ -2654,6 +2673,29 @@ llama_ftype llama_model::ftype() const {
 
 size_t llama_model::size() const {
     return pimpl->n_bytes;
+}
+
+bool llama_model::moe_prefetch() const {
+    return pimpl->moe_prefetch;
+}
+
+bool llama_model::is_mapped(const ggml_tensor * t) const {
+    if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+        return false;
+    }
+    // CPU memory only: a device buffer created from the mapped pages is read by its device
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+    const uintptr_t p = (uintptr_t) t->data;
+    for (const auto & mapping : pimpl->mappings) {
+        const uintptr_t addr = (uintptr_t) mapping->addr();
+        if (p >= addr && p + ggml_nbytes(t) <= addr + mapping->size()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t llama_model::n_tensors() const {

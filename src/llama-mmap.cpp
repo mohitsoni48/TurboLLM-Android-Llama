@@ -24,6 +24,10 @@
     #endif
 #endif
 
+#if defined(__linux__)
+    #include <sys/resource.h>
+#endif
+
 #if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
     #ifndef NOMINMAX
@@ -1081,6 +1085,57 @@ const bool llama_mlock::SUPPORTED = true;
 #else
 const bool llama_mlock::SUPPORTED = false;
 #endif
+
+size_t llama_prefetch_missing(const void * addr, size_t size) {
+#if defined(__linux__)
+    static const long page_size = sysconf(_SC_PAGESIZE);
+    if (!addr || size == 0 || page_size <= 0) {
+        return 0;
+    }
+    const uintptr_t page  = (uintptr_t) page_size;
+    const uintptr_t first = (uintptr_t) addr / page * page;
+    const uintptr_t last  = ((uintptr_t) addr + size + page - 1) / page * page;
+    const size_t n = (last - first) / page;
+    thread_local std::vector<unsigned char> resident;
+    resident.resize(n);
+    if (mincore((void *) first, last - first, resident.data()) != 0) {
+        return 0;
+    }
+    // one MADV_WILLNEED reads at most one readahead window (see llama_prefetch), so runs are hinted 128 KiB at a time
+    const size_t step = std::max<size_t>(1, 128*1024 / page);
+    size_t hinted = 0;
+    for (size_t i = 0; i < n; ) {
+        if (resident[i] & 1) {
+            i++;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n && j - i < step && !(resident[j] & 1)) {
+            j++;
+        }
+        if (madvise((void *) (first + i*page), (j - i)*page, MADV_WILLNEED) != 0) {
+            break;
+        }
+        hinted += (j - i)*page;
+        i = j;
+    }
+    return hinted;
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+    return 0;
+#endif
+}
+
+long llama_major_faults() {
+#if defined(__linux__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return ru.ru_majflt;
+    }
+#endif
+    return -1;
+}
 
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
