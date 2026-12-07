@@ -407,6 +407,9 @@ extern "C" {
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
+    // Set the number of tokens below which no op is offloaded (op_offload); 0 (default): the backends' offload_op decides alone
+    GGML_API void                 ggml_backend_sched_set_op_offload_min_batch(ggml_backend_sched_t sched, int64_t n_tokens);
+
     //
     // Meta backend
     //

@@ -192,6 +192,21 @@ static float op_offload_share(const llama_model & model, ggml_backend_dev_t dev,
     return total > 0 ? (float) taken / total : 0.0f;
 }
 
+// The prompt batch from which a device that reads CPU buffers in place takes the layers of a model with recurrent layers in the
+// hybrid mode, with their state in its host buffer and their convolutions following the matmuls; 0: the recurrent layers stay
+// on the CPU, and with them the whole model (their ops would cut every layer into splits). Below it the chain of a layer is
+// slower on the device than on the CPU (measured on Mali-G715 with LFM2-350M: slower at 128 tokens, faster from 192).
+static uint32_t op_offload_recurrent_min_batch(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_LFM2:
+            return 192;
+        case LLM_ARCH_QWEN35:
+            return 192;
+        default:
+            return 0;
+    }
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -376,6 +391,7 @@ llama_context::llama_context(
     }
 
     cparams.op_offload     = params.op_offload;
+    cparams.op_offload_min_batch = 0;
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
@@ -496,25 +512,33 @@ llama_context::llama_context(
 
         // With the layers on the CPU, a device that reads CPU buffers in place takes the weight matmuls of a prompt batch and
         // with them the rest of the layer (op_offload). If it reads only a part of the model's weights (other types or
-        // layouts), or if the model has recurrent layers, whose ops stay on the CPU, every layer goes back and forth between
-        // the two, which is slower than the CPU alone: the device is then not used.
+        // layouts), or if the model has recurrent layers whose ops stay on the CPU, every layer goes back and forth between
+        // the two, which is slower than the CPU alone: the device is then not used. The layers of a model with a recurrent
+        // floor move whole, from batches of that many tokens.
         if (cparams.op_offload && model.n_gpu_layers() == 0 && !backends.empty() && !model.has_tensor_overrides() && cparams.ctx_other == nullptr) {
             ggml_backend_dev_t gpu = model.devices[0].dev;
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu);
             auto borrows = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
             if (borrows && borrows(gpu, nullptr)) {
-                const bool  plain = !llm_arch_is_recurrent(model.arch) && !llm_arch_is_hybrid(model.arch);
-                const float share = plain ? op_offload_share(model, gpu, cparams.n_ubatch) : 0.0f;
+                const bool     recurrent = llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch);
+                const uint32_t floor     = recurrent ? op_offload_recurrent_min_batch(model.arch) : 0;
+                const bool     plain     = !recurrent || (floor > 0 && cparams.n_ubatch >= floor);
+                const float    share     = plain ? op_offload_share(model, gpu, cparams.n_ubatch) : 0.0f;
                 if (share < 0.9f) {
                     if (plain) {
                         LLAMA_LOG_INFO("%s: op_offload is not used: %s would take %.0f%% of the weight matmuls of a batch of %u tokens\n",
                                 __func__, ggml_backend_dev_name(gpu), 100.0f*share, cparams.n_ubatch);
+                    } else if (floor > 0) {
+                        LLAMA_LOG_INFO("%s: op_offload is not used: %s takes the layers of this model from batches of %u tokens (n_ubatch = %u)\n",
+                                __func__, ggml_backend_dev_name(gpu), floor, cparams.n_ubatch);
                     } else {
                         LLAMA_LOG_INFO("%s: op_offload is not used: the recurrent layers of the model stay on the CPU\n", __func__);
                     }
                     cparams.op_offload = false;
                     devices_unused     = true;
                     backends.clear();
+                } else {
+                    cparams.op_offload_min_batch = floor;
                 }
             }
         }
@@ -853,6 +877,7 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_op_offload_min_batch(sched.get(), cparams.op_offload_min_batch);
 
     sched_params_cur = params;
 }

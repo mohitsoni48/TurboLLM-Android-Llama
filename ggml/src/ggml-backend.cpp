@@ -1255,6 +1255,7 @@ struct ggml_backend_sched {
     size_t context_buffer_size;
 
     bool op_offload;
+    int64_t op_offload_min_batch; // ops of fewer tokens are not offloaded
 
     int debug;
 
@@ -1427,8 +1428,10 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             }
             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
-                // check if a backend with higher prio wants to offload the op
-                if (sched->op_offload && src_backend_id == sched->n_backends - 1) {
+                // check if a backend with higher prio wants to offload the op; its batch: the tokens of a MUL_MAT_ID are the third
+                // dimension of its input, those of the other ops (a matmul, a norm, a short convolution) the second of their result
+                const int64_t n_tokens = tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[1]->ne[2] : tensor->ne[1];
+                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && n_tokens >= sched->op_offload_min_batch) {
                     for (int b = 0; b < src_backend_id; b++) {
                         // a borrowed weight is read in place, a host one is copied
                         const bool readable = ggml_backend_buffer_is_host(src->buffer) || ggml_backend_sched_buft_borrowed(sched, src->buffer->buft, b);
@@ -1439,8 +1442,10 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                     }
                 }
                 // with borrowing, the small weight of an elementwise op (e.g. a norm) and the constant matrix of a rotation
-                // (the ones around a quantized KV cache) do not decide where the op runs, its neighbors do
+                // (the ones around a quantized KV cache) do not decide where the op runs, its neighbors do; nor, with a floor
+                // (the layers of a recurrent model move whole from that batch), the kernel of a short convolution
                 const bool small_weight = tensor->op == GGML_OP_MUL || tensor->op == GGML_OP_ADD ||
+                                          (tensor->op == GGML_OP_SSM_CONV && sched->op_offload_min_batch > 0) ||
                                           (tensor->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(tensor, 1) == GGML_HINT_SRC0_IS_HADAMARD);
                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && small_weight && ggml_backend_sched_borrowing(sched)) {
                     continue;
@@ -2713,6 +2718,11 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+void ggml_backend_sched_set_op_offload_min_batch(ggml_backend_sched_t sched, int64_t n_tokens) {
+    GGML_ASSERT(sched);
+    sched->op_offload_min_batch = n_tokens;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

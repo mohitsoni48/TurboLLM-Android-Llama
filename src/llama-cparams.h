@@ -50,6 +50,7 @@ struct llama_cparams {
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;
+    uint32_t op_offload_min_batch; // hybrid mode: prompt batches of fewer tokens run on the CPU alone (0: no floor)
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool pipeline_parallel;
