@@ -31,6 +31,12 @@ __constant sampler_t smp_fa = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | 
 // the fp16 sums of K x Q could overflow: every partial sum of a row is at most sum|q| * max|k| (kmax: max|k| of each kv
 // head, from kernel_fa_k_to_weights), which is kept below 2^15 (raw dot products overflow fp16 where Q and K are large and
 // the softmax scale is small, granite: 1/64). The scale is a power of two, so rows that cannot overflow are unchanged.
+// A row per work-group of 16 work-items. With subgroups the max and the sum are subgroup reductions (work-group
+// reductions are much slower on Mali); the sum only bounds the scale, which is a power of two.
+#if defined(cl_khr_subgroups) || defined(cl_intel_subgroups)
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#define FA_Q_SG
+#endif
 kernel void kernel_fa_q_to_image(
         global const char * q,
         ulong offset,
@@ -45,6 +51,9 @@ kernel void kernel_fa_q_to_image(
         global float * tscale,
         global const uint * kmax
 ) {
+#ifdef FA_Q_SG
+    local float part[2][16];
+#endif
     const int r  = get_group_id(0);
     const int rr = r % Nt;
     if (rr >= N) {
@@ -63,8 +72,26 @@ kernel void kernel_fa_q_to_image(
         amax = fmax(amax, fmax(fmax(v.s0, v.s1), fmax(v.s2, v.s3)));
         asum += (v.s0 + v.s1) + (v.s2 + v.s3);
     }
+#ifdef FA_Q_SG
+    amax = sub_group_reduce_max(amax);
+    asum = sub_group_reduce_add(asum);
+    if (get_num_sub_groups() > 1) {
+        if (get_sub_group_local_id() == 0) {
+            part[0][get_sub_group_id()] = amax;
+            part[1][get_sub_group_id()] = asum;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        amax = part[0][0];
+        asum = part[1][0];
+        for (int i = 1; i < (int)get_num_sub_groups(); i++) {
+            amax = fmax(amax, part[0][i]);
+            asum += part[1][i];
+        }
+    }
+#else
     amax = work_group_reduce_max(amax);
     asum = work_group_reduce_add(asum);
+#endif
 
     int e = 0;
     if (amax > F16_ACT_MAX) {

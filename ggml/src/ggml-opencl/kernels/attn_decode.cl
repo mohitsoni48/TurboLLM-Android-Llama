@@ -21,6 +21,21 @@ inline float wg_sum_ordered(float x, local float * part) {
     return s;
 }
 
+// the max of a work-group by subgroups (work_group_reduce_max is much slower on Mali); exact in any order
+inline float wg_max(float x, local float * part) {
+    x = sub_group_reduce_max(x);
+    if (get_sub_group_local_id() == 0) {
+        part[get_sub_group_id()] = x;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m = part[0];
+    for (uint i = 1; i < get_num_sub_groups(); i++) {
+        m = fmax(m, part[i]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return m;
+}
+
 kernel void kernel_attn_decode(
         global const char * k,
         ulong offset_k,
@@ -78,7 +93,7 @@ kernel void kernel_attn_decode(
         p_loc[j] = s;
         lmax = fmax(lmax, s);
     }
-    const float max = work_group_reduce_max(lmax);
+    const float max = wg_max(lmax, part);
 
     float lsum = 0.0f;
     for (int j = tid; j < n_kv; j += nth) {

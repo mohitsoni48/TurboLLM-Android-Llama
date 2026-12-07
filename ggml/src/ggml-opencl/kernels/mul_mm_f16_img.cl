@@ -18,6 +18,29 @@
 
 __constant sampler_t smp_f16 = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 
+// the largest magnitude of a row over the work-group: by subgroups where the device has them (work_group_reduce_max is
+// much slower on Mali), exact in any order; part holds one value per subgroup
+#if defined(cl_khr_subgroups) || defined(cl_intel_subgroups)
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#define F16_ACT_SG
+#endif
+inline float f16_act_amax(float x, local float * part) {
+#ifdef F16_ACT_SG
+    x = sub_group_reduce_max(x);
+    if (get_sub_group_local_id() == 0) {
+        part[get_sub_group_id()] = x;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m = part[0];
+    for (uint i = 1; i < get_num_sub_groups(); i++) {
+        m = fmax(m, part[i]);
+    }
+    return m;
+#else
+    return work_group_reduce_max(x);
+#endif
+}
+
 kernel void kernel_f16_act_to_image(
         global const char * src,
         ulong offset,
@@ -26,6 +49,7 @@ kernel void kernel_f16_act_to_image(
         write_only image2d_t img,
         global float * tscale
 ) {
+    local float part[64];
     const int t   = get_group_id(0);
     const int tid = get_local_id(0);
     const int nth = get_local_size(0);
@@ -36,7 +60,7 @@ kernel void kernel_f16_act_to_image(
         const float4 v = fabs(x[s]);
         amax = fmax(amax, fmax(fmax(v.s0, v.s1), fmax(v.s2, v.s3)));
     }
-    amax = work_group_reduce_max(amax);
+    amax = f16_act_amax(amax, part);
 
     int e = 0;
     if (amax > F16_ACT_MAX) {

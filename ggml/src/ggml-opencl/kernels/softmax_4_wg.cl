@@ -20,6 +20,21 @@ inline float wg_sum_ordered(float x, local float * part) {
     return s;
 }
 
+// the max of a work-group by subgroups (work_group_reduce_max is much slower on Mali); exact in any order
+inline float wg_max(float x, local float * part) {
+    x = sub_group_reduce_max(x);
+    if (get_sub_group_local_id() == 0) {
+        part[get_sub_group_id()] = x;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m = part[0];
+    for (uint i = 1; i < get_num_sub_groups(); i++) {
+        m = fmax(m, part[i]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return m;
+}
+
 // With SOFT_MAX_OUT_F16 the row is stored as f16 at the start of the f32 row of dst, for kernel_mul_mm_f16_f16_mma:
 // the values are rounded the way kernel_mul_mm_f16_f32_mma rounds the f32 values it reads.
 #ifdef SOFT_MAX_OUT_F16
@@ -105,7 +120,7 @@ kernel void SOFT_MAX_4_WG(
             lmax = fmax(lmax, fmax(fmax(v[k].s0, v[k].s1), fmax(v[k].s2, v[k].s3)));
         }
     }
-    const float max = work_group_reduce_max(lmax);
+    const float max = wg_max(lmax, part);
 
     float lsum = 0.0f;
     for (int k = 0; k < SOFT_MAX_WG_N4; k++) {

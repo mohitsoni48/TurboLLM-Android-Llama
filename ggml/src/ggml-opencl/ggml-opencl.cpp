@@ -23259,7 +23259,7 @@ static void load_cl_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx
             ok = false;
         }
     };
-    load(prog, &backend_ctx->kernel_fa_q_to_image,   "kernel_fa_q_to_image",   32);
+    load(prog, &backend_ctx->kernel_fa_q_to_image,   "kernel_fa_q_to_image",   16);
     load(prog, &backend_ctx->kernel_fa_k_to_weights, "kernel_fa_k_to_weights", 64);
     load(prog, &backend_ctx->kernel_fa_v_to_weights, "kernel_fa_v_to_weights", 64);
     load(prog, &backend_ctx->kernel_fa_bounds,       "kernel_fa_bounds",       256);
@@ -23624,8 +23624,8 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
             CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_mem),   &backend_ctx->fai_img_q));
             CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_mem),   &backend_ctx->fai_tscale.buffer));
             CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_mem),   &backend_ctx->fai_kmax.buffer));
-            size_t global[] = { rows*32 };
-            size_t local[]  = { 32 };
+            size_t global[] = { rows*16 };
+            size_t local[]  = { 16 };
             backend_ctx->enqueue_ndrange_kernel(kernel, 1, global, local, dst);
         }
 
