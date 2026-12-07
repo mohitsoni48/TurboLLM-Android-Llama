@@ -298,6 +298,7 @@ struct vk_matmul_pipeline_key {
 struct vk_matmul_pipeline_pair {
     vk_pipeline unaligned;
     vk_pipeline aligned;
+    vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
 };
@@ -829,6 +830,7 @@ struct vk_device_struct {
     bool coopmat2;
     bool coopmat2_bf16_support {};
     bool coopmat2_gdn_support {};
+    bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
     uint32_t coopmat2_reserved_shmem {};
 
@@ -1033,6 +1035,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_pool1d_f32;
+    vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_pool2d_subgroup_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
@@ -1047,6 +1050,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_f32_d96;
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
+    vk_pipeline pipeline_ssm_scan_prefill_f32_d96;
+    vk_pipeline pipeline_ssm_scan_prefill_f32_d128;
+    vk_pipeline pipeline_ssm_scan_prefill_f32_d256;
+    vk_pipeline pipeline_ssm_scan_cm2_f32_d96;
+    vk_pipeline pipeline_ssm_scan_cm2_f32_d128;
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
