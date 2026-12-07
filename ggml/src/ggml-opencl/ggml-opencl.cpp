@@ -1486,6 +1486,7 @@ struct ggml_backend_opencl_context {
     int       fai_bounds_tq = 0;
     ggml_cl_buffer fai_part;
     ggml_cl_buffer fai_tscale;
+    ggml_cl_buffer fai_kmax;            // max |k| of each kv head (float bits), for the scale of the Q rows
     ggml_cl_buffer fai_sums;
     cl_kernel kernel_mul_mm_q6_K_q8_1_mma = nullptr;
     cl_kernel kernel_quant_a_q8_1 = nullptr;          // plain activation q8_1 pre-pass
@@ -23547,6 +23548,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_p, (size_t)K4n*p_stride*sizeof(cl_half)*4);
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_part, (size_t)n_split*rows*dv_pad*sizeof(float));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_tscale, rows*sizeof(float));
+    backend_ctx->fai_kmax.allocate(backend_ctx->context, ggml_cl_fa_pad(n_head_kv*sizeof(cl_uint), 256));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_sums, rows*sizeof(float));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_bounds, (size_t)n_tiles*sizeof(int));
     ggml_cl_fa_image(backend_ctx, &backend_ctx->fai_img_q, backend_ctx->fai_img_q_wh, rows, K4);
@@ -23563,6 +23565,9 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &K4));
         CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &n_rows16));
         CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &k_q8));
+        CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_mem),   &backend_ctx->fai_kmax.buffer));
+        const cl_uint zero = 0;
+        CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, backend_ctx->fai_kmax.buffer, &zero, sizeof(zero), 0, n_head_kv*sizeof(cl_uint), 0, nullptr, nullptr));
         size_t global[] = { ggml_cl_fa_pad(K4, 16), ggml_cl_fa_pad(n_rows16, 4), (size_t)n_head_kv };
         size_t local[]  = { 16, 4, 1 };
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global, local, dst);
@@ -23618,6 +23623,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
             CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &q0));
             CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_mem),   &backend_ctx->fai_img_q));
             CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_mem),   &backend_ctx->fai_tscale.buffer));
+            CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_mem),   &backend_ctx->fai_kmax.buffer));
             size_t global[] = { rows*32 };
             size_t local[]  = { 32 };
             backend_ctx->enqueue_ndrange_kernel(kernel, 1, global, local, dst);

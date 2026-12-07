@@ -27,7 +27,10 @@
 #ifndef FA_DECODE_ONLY
 __constant sampler_t smp_fa = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 
-// Q rows of the tile to the activation image, a power-of-two scale per row as kernel_f16_act_to_image
+// Q rows of the tile to the activation image, a power-of-two scale per row as kernel_f16_act_to_image, and smaller where
+// the fp16 sums of K x Q could overflow: every partial sum of a row is at most sum|q| * max|k| (kmax: max|k| of each kv
+// head, from kernel_fa_k_to_weights), which is kept below 2^15 (raw dot products overflow fp16 where Q and K are large and
+// the softmax scale is small, granite: 1/64). The scale is a power of two, so rows that cannot overflow are unchanged.
 kernel void kernel_fa_q_to_image(
         global const char * q,
         ulong offset,
@@ -39,7 +42,8 @@ kernel void kernel_fa_q_to_image(
         int N,
         int q0,
         write_only image2d_t img,
-        global float * tscale
+        global float * tscale,
+        global const uint * kmax
 ) {
     const int r  = get_group_id(0);
     const int rr = r % Nt;
@@ -53,15 +57,22 @@ kernel void kernel_fa_q_to_image(
     const int nth = get_local_size(0);
 
     float amax = 0.0f;
+    float asum = 0.0f;
     for (int s = tid; s < K/4; s += nth) {
         const float4 v = fabs(vload4(s, x));
         amax = fmax(amax, fmax(fmax(v.s0, v.s1), fmax(v.s2, v.s3)));
+        asum += (v.s0 + v.s1) + (v.s2 + v.s3);
     }
     amax = work_group_reduce_max(amax);
+    asum = work_group_reduce_add(asum);
 
     int e = 0;
     if (amax > F16_ACT_MAX) {
         e = (int)ceil(log2(amax / F16_ACT_MAX));
+    }
+    const float bound = fmin(asum * as_float(kmax[r/Nt]), 1e30f);
+    if (bound > 32768.0f) {
+        e = max(e, (int)ceil(log2(bound / 32768.0f)));
     }
     const float scale = ldexp(1.0f, -e);
     for (int s = tid; s < K/4; s += nth) {
@@ -82,7 +93,8 @@ inline half4 fa_kv_load4(global const char * row, int i4, int q8) {
     return vload4(i4, (global const half *)row);
 }
 
-// K rows [0, n_kv) of every kv head to the weight layout, rows up to n_rows16*16 are zero
+// K rows [0, n_kv) of every kv head to the weight layout, rows up to n_rows16*16 are zero; the max |k| of each kv head into
+// kmax (float bits, zeroed by the host)
 kernel void kernel_fa_k_to_weights(
         global const char * k,
         ulong offset,
@@ -92,7 +104,8 @@ kernel void kernel_fa_k_to_weights(
         int n_kv,
         int K4,
         int n_rows16,
-        int q8
+        int q8,
+        global uint * kmax
 ) {
     const int s = get_global_id(0);
     const int G = get_global_id(1);
@@ -101,9 +114,16 @@ kernel void kernel_fa_k_to_weights(
         return;
     }
     half4 v[16];
+    half4 m = (half4)(0);
     for (int r = 0; r < 16; r++) {
         const int row = 16*G + r;
         v[r] = row < n_kv ? fa_kv_load4(k + offset + row*nb1 + h*nb2, s, q8) : (half4)(0);
+        m = fmax(m, fabs(v[r]));
+    }
+    // the bits of non-negative floats order as unsigned integers
+    const float mf = fmax(fmax((float)m.s0, (float)m.s1), fmax((float)m.s2, (float)m.s3));
+    if (mf > 0.0f) {
+        atomic_max(kmax + h, as_uint(mf));
     }
     global half4 * out = dst + ((size_t)h*n_rows16*K4 + (size_t)G*K4 + s)*16;
     for (int jq = 0; jq < 4; jq++) {
