@@ -356,7 +356,7 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         dev_ctx->gpu_family = GPU_FAMILY::INTEL;
     } else {
         // other GPUs run the generic kernels if they pass the hardware checks below; they are reported as integrated GPUs
-        // (ggml_backend_opencl_device_get_type), so llama uses them by default only when no other backend offers a GPU
+        // (ggml_backend_opencl_device_get_type), so llama uses them by default only when no backend offers a GPU
         if (getenv("GGML_OPENCL_DISABLE_GENERIC_GPUS") != nullptr) {
             GGML_LOG_INFO("ggml_opencl: GPU '%s' refused (GGML_OPENCL_DISABLE_GENERIC_GPUS)\n", dev_ctx->device_name.c_str());
             dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
@@ -3889,7 +3889,8 @@ static void ggml_backend_opencl_device_get_memory(ggml_backend_dev_t dev, size_t
 }
 
 // GPUs on the generic kernels are integrated GPUs of phones and SoCs, where the CPU is often faster at generation: as integrated
-// GPUs llama picks them by default only when no other backend offers a GPU (and Vulkan, which also reports them so, comes first)
+// GPUs llama picks them by default only when no backend offers a GPU (and then from OpenCL rather than from Vulkan, which also
+// offers them; see llama_igpu_from_opencl in src/llama.cpp)
 static enum ggml_backend_dev_type ggml_backend_opencl_device_get_type(ggml_backend_dev_t dev) {
     const ggml_backend_opencl_device_context * dev_ctx = (const ggml_backend_opencl_device_context *) dev->context;
     return ggml_cl_sg16_family(dev_ctx->gpu_family) ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;

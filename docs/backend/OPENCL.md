@@ -58,9 +58,11 @@ However, A6x GPUs in phones are likely not supported due to the outdated driver 
 
 ### Mali and other GPUs
 
-GPUs other than Adreno and Intel (Mali, and any other GPU with OpenCL 2.0+, `cl_khr_fp16` and 16-wide subgroups) run the
-generic kernels. They are accepted by default and reported as integrated GPUs, so llama uses them by default only when no
-backend offers another GPU (see `docs/android-fork-guide.md`, section 4.5); `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses them.
+GPUs other than Adreno and Intel (Mali, and any other GPU with OpenCL 2.0+, `cl_khr_fp16` and 16-wide subgroups) run the generic
+kernels. They are accepted by default (by the generic variant of the plugin build, and by a build without the Adreno kernels) and
+reported as integrated GPUs, so llama uses them by default only when no backend offers a GPU that reports itself as one, and then
+through OpenCL also where Vulkan offers the same GPU (see `docs/android-fork-guide.md`, section 4.5);
+`GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses them.
 On the phones measured so far (Mali-G715) the prompt runs faster than on the CPU, and token generation is about as fast as on the
 CPU with a short context and faster with a long one.
 
@@ -193,7 +195,8 @@ the GPU and single tokens on the CPU, with one model and one context:
   the rest of the layer. Single tokens are computed by the CPU.
 
 - The model allocates its weights in host buffers only when the application named the OpenCL device itself
-  (`llama_model_params.devices`, `-dev GPUOpenCL`); with the automatic device choice they stay in CPU memory.
+  (`llama_model_params.devices`, `-dev GPUOpenCL`; `llama_default_gpu_device()` returns the device llama would choose); with
+  the automatic device choice they stay in CPU memory.
 - The tensors in a host buffer keep their CPU addresses while the buffer is unmapped and mapped again, and OpenCL guarantees the same
   address only for `CL_MEM_USE_HOST_PTR` buffers: each host buffer is therefore mapped twice when it is created, and if the driver
   maps it at another address, the host buffers of the process stay in CPU memory (with a log line).
