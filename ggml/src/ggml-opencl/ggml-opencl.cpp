@@ -1299,6 +1299,11 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_mul_mv_q4_K_f32_flat;
     cl_kernel kernel_mul_mv_q4_K_f32_flat_multi = nullptr;  // 16-wide family: several GEMVs on one input in one launch
     cl_kernel kernel_mul_mv_q4_K_f32_flat_swiglu = nullptr; // the same, gate and up GEMVs with the SwiGLU after them
+    // 16-wide family: q4_0 / q4_K / q6_K weights times batches of a few tokens (mul_mv_q4_0_f32_ncol.cl and the q4_k, q6_k
+    // ones), one kernel per number of tokens a work-group takes, [n - 2] for 2, 3 and 4 (q4_K, q6_K: 2 and 3)
+    cl_kernel kernel_mul_mv_q4_0_f32_ncol[3] = { nullptr, nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q4_K_f32_ncol[3] = { nullptr, nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q6_K_f32_ncol[3] = { nullptr, nullptr, nullptr };
     cl_kernel kernel_mul_mv_q5_K_f32;
     cl_kernel kernel_mul_mv_q5_K_f32_flat;
     cl_kernel kernel_mul_mv_q6_K_f32;
@@ -4564,6 +4569,49 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             }
         }
         CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_q4_0_f32_ncol, mul_mv_q4_k_f32_ncol, mul_mv_q6_k_f32_ncol: q4_0 / q4_K / q6_K weights times batches of a few
+    // tokens on the 16-wide family
+    if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string src_q4_0 {
+            #include "mul_mv_q4_0_f32_ncol.cl.h"
+        };
+        const std::string src_q4_K {
+            #include "mul_mv_q4_k_f32_ncol.cl.h"
+        };
+        const std::string src_q6_K {
+            #include "mul_mv_q6_k_f32_ncol.cl.h"
+        };
+#else
+        const std::string src_q4_0 = read_file("mul_mv_q4_0_f32_ncol.cl");
+        const std::string src_q4_K = read_file("mul_mv_q4_k_f32_ncol.cl");
+        const std::string src_q6_K = read_file("mul_mv_q6_k_f32_ncol.cl");
+#endif
+        for (int n = 2; n <= 4; n++) {
+            const std::string opts = compile_opts + " -DNCOL_CT=" + std::to_string(n);
+            const struct { const std::string & src; const char * name; cl_kernel * k; } ks[] = {
+                { src_q4_0, "kernel_mul_mv_q4_0_f32_ncol", &backend_ctx->kernel_mul_mv_q4_0_f32_ncol[n - 2] },
+                { src_q4_K, "kernel_mul_mv_q4_K_f32_ncol", n <= 3 ? &backend_ctx->kernel_mul_mv_q4_K_f32_ncol[n - 2] : nullptr },
+                { src_q6_K, "kernel_mul_mv_q6_K_f32_ncol", n <= 3 ? &backend_ctx->kernel_mul_mv_q6_K_f32_ncol[n - 2] : nullptr },
+            };
+            for (const auto & k : ks) {
+                if (k.k == nullptr) {
+                    continue;
+                }
+                cl_program prog = build_program_from_source(backend_ctx, k.src.c_str(), opts, false);
+                if (prog) {
+                    *k.k = clCreateKernel(prog, k.name, &err);
+                    if (err != CL_SUCCESS) {
+                        *k.k = nullptr;
+                    }
+                    CL_CHECK(clReleaseProgram(prog));
+                }
+                ggml_cl_require_wg_size(backend_ctx, k.k, 16, k.name);
+            }
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -22433,6 +22481,9 @@ static std::string ggml_cl_check_fingerprint(const ggml_backend_opencl_context *
         c->kernel_f16_dequant_iq2_s, c->kernel_f16_dequant_ks_q4_K, c->kernel_f16_dequant_ks_q6_K,
         c->kernel_f16_dequant_ks_q5_K,
         c->kernel_mul_mv_q4_K_f32_flat_multi, c->kernel_mul_mv_q4_K_f32_flat_swiglu,
+        c->kernel_mul_mv_q4_0_f32_ncol[0], c->kernel_mul_mv_q4_0_f32_ncol[1], c->kernel_mul_mv_q4_0_f32_ncol[2],
+        c->kernel_mul_mv_q4_K_f32_ncol[0], c->kernel_mul_mv_q4_K_f32_ncol[1],
+        c->kernel_mul_mv_q6_K_f32_ncol[0], c->kernel_mul_mv_q6_K_f32_ncol[1],
     };
     const bool flags[] = {
         c->disable_fusion, c->disable_f16_matmul, c->fai_loaded, c->disable_gemv_norm, c->qk_norm_rope_rows,
@@ -22544,6 +22595,26 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
         GGML_CL_FAIL("ggml_opencl: batched single-token q4_K matmul failed its self-check on %s, disabled\n", dev);
         backend_ctx->kernel_mul_mv_q4_K_f32_flat_multi  = nullptr;
         backend_ctx->kernel_mul_mv_q4_K_f32_flat_swiglu = nullptr;
+    }
+    // the few-token kernels: 2 tokens, 5 (3 per work-group, the last one partial), 7 (q4_0: 4 per work-group)
+    for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        cl_kernel * ks = t == GGML_TYPE_Q4_0 ? backend_ctx->kernel_mul_mv_q4_0_f32_ncol :
+                         t == GGML_TYPE_Q4_K ? backend_ctx->kernel_mul_mv_q4_K_f32_ncol : backend_ctx->kernel_mul_mv_q6_K_f32_ncol;
+        if (ks[0] == nullptr && ks[1] == nullptr && ks[2] == nullptr) {
+            continue;
+        }
+        for (int n : { 2, 5, 7 }) {
+            if (!(ggml_cl_check_mul_mat(backend, t, 256, 64, n, 1) < tol)) {
+                GGML_CL_FAIL("ggml_opencl: few-token %s matmul failed its self-check on %s, disabled\n", ggml_type_name(t), dev);
+                for (int c = 0; c < 3; c++) {
+                    if (ks[c] != nullptr) {
+                        CL_CHECK(clReleaseKernel(ks[c]));
+                        ks[c] = nullptr;
+                    }
+                }
+                break;
+            }
+        }
     }
     if (backend_ctx->kernel_attn_decode != nullptr && !backend_ctx->disable_fusion &&
         !(ggml_cl_check_attention(backend, 1, false) < tol)) {
@@ -39578,14 +39649,126 @@ static cl_kernel ggml_cl_f16_dequant_cpu_kernel(ggml_backend_opencl_context * ba
 }
 
 // the shapes the fp16 matmul takes, the tensors may not be allocated yet
+// q4_0 / q4_K / q6_K weights times a batch of 2 to ggml_cl_ncol_max_n - 1 tokens on the 16-wide family
+// (mul_mv_q4_0_f32_ncol.cl and the q4_k, q6_k ones). The single-token kernels, which take such batches otherwise, convert
+// every weight once per token, these once for several tokens; below the limit they are faster than the fp16 matmul too,
+// which starts there for these types. Returns the kernel for the batch, with the tokens per work-group in *n_ct, or nullptr.
+// The limits are where the fp16 matmul became as fast on Mali-G715 with the shapes of small Q4_0 and Q4_K_M models; q4_0
+// stays below the 40 tokens of the fp16 matmul's accuracy check (ggml_cl_choose_f16_matmul), which must keep reaching the
+// fp16 matmul.
+static int ggml_cl_ncol_max_n(ggml_type type) {
+    return type == GGML_TYPE_Q4_0 ? 40 : type == GGML_TYPE_Q4_K ? 32 : 30;
+}
+
+static cl_kernel ggml_cl_mul_mat_ncol_kernel(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst, int * n_ct) {
+#ifdef GGML_OPENCL_SOA_Q
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (dst->op != GGML_OP_MUL_MAT || (src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K)) {
+        return nullptr;
+    }
+    const cl_kernel * ks = src0->type == GGML_TYPE_Q4_0 ? backend_ctx->kernel_mul_mv_q4_0_f32_ncol :
+                           src0->type == GGML_TYPE_Q4_K ? backend_ctx->kernel_mul_mv_q4_K_f32_ncol : backend_ctx->kernel_mul_mv_q6_K_f32_ncol;
+    const int64_t n = src1->ne[1];
+    if (n < 2 || n >= ggml_cl_ncol_max_n(src0->type) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src0->ne[1] % 2 != 0 ||
+        // weights in the flat layout of this backend (not a view, not in a layout of the CPU backend)
+        src0->view_src != nullptr || !ggml_is_contiguous(src0) || src0->buffer == nullptr ||
+        src0->buffer->buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name || ggml_cl_cpu_layout(src0) ||
+        src1->nb[0] != sizeof(float) || src1->nb[1] % sizeof(float) != 0 || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0) {
+        return nullptr;
+    }
+    // the fewest work-groups, weighted by their cost: the relative times of a work-group of 2, 3 and 4 tokens on Mali-G715
+    static const int cost[3] = { 10, 13, 16 };
+    cl_kernel k = nullptr;
+    int64_t best = 0;
+    for (int c = 2; c <= 4; c++) {
+        const int64_t w = (n + c - 1)/c*cost[c - 2];
+        if (ks[c - 2] != nullptr && (k == nullptr || w < best)) {
+            k = ks[c - 2];
+            best = w;
+            *n_ct = c;
+        }
+    }
+    return k;
+#else
+    GGML_UNUSED(backend_ctx);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(n_ct);
+    return nullptr;
+#endif
+}
+
+static bool ggml_cl_mul_mat_ncol(ggml_backend_opencl_context * backend_ctx, ggml_tensor * dst) {
+#ifdef GGML_OPENCL_SOA_Q
+    int n_ct = 0;
+    cl_kernel kernel = ggml_cl_mul_mat_ncol_kernel(backend_ctx, dst, &n_ct);
+    if (kernel == nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor_extra_cl * extra1 = (const ggml_tensor_extra_cl *) src1->extra;
+    const ggml_tensor_extra_cl * extrad = (const ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+    const int ne00 = (int) src0->ne[0];
+    const int ne01 = (int) src0->ne[1];
+    const int ne11 = (int) src1->ne[1];
+    const int ldy  = (int) (src1->nb[1]/sizeof(float));
+    const int ldd  = (int) (dst->nb[1]/sizeof(float));
+
+    cl_uint a = 0;
+    if (src0->type == GGML_TYPE_Q4_0) {
+        const ggml_tensor_extra_cl_q4_0 * e = (const ggml_tensor_extra_cl_q4_0 *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->q));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+    } else if (src0->type == GGML_TYPE_Q4_K) {
+        const ggml_tensor_extra_cl_q4_K * e = (const ggml_tensor_extra_cl_q4_K *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->q));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->s));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->dm));
+    } else {
+        const ggml_tensor_extra_cl_q6_K * e = (const ggml_tensor_extra_cl_q6_K *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->ql));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->qh));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->s));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+    }
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra1->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne11));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ldy));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ldd));
+
+    // a 16-wide work-group per 2 rows and n_ct tokens
+    size_t global_work_size[] = { (size_t) ne01/2*16, (size_t) (ne11 + n_ct - 1)/n_ct, 1 };
+    size_t local_work_size[]  = { 16, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    return true;
+#else
+    GGML_UNUSED(backend_ctx);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static bool ggml_cl_f16_img_shape_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+    int n_ct = 0;
     return dst->op == GGML_OP_MUL_MAT && backend_ctx->kernel_mul_mm_f16_img != nullptr && backend_ctx->kernel_f16_act_to_image != nullptr &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_prec_get_src(dst, 1) != GGML_PREC_F16 &&
         src1->ne[1] >= ggml_cl_vendor_params_for(backend_ctx->gpu_family).f16_img_min_n && src0->ne[1] % 16 == 0 && src0->ne[0] % 32 == 0 &&
         src0->ne[2]*src0->ne[3] == 1 && src1->ne[2]*src1->ne[3] == 1 &&
-        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        // batches the few-token kernels take (ggml_cl_mul_mat_ncol)
+        ggml_cl_mul_mat_ncol_kernel(backend_ctx, dst, &n_ct) == nullptr;
 }
 
 // a matmul on a weight in a layout of the CPU backend, which only the fp16 matmul reads: it must not fall back (see ggml_cl_mul_mat)
@@ -40017,6 +40200,11 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 
     // prompt weight matmuls in fp16, ahead of the vendor kernels: per weight type it runs only where it was faster
     if (!backend_ctx->disable_f16_matmul && ggml_cl_mul_mat_f16_img(backend_ctx, dst)) {
+        return;
+    }
+
+    // batches of a few tokens on q4_0 / q4_K / q6_K weights
+    if (ggml_cl_mul_mat_ncol(backend_ctx, dst)) {
         return;
     }
 
