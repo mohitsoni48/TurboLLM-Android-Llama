@@ -477,6 +477,45 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     *s = sumf;
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+void ggml_vec_dot_f16_f32_c4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * const * vy) {
+    const ggml_fp16_t * GGML_RESTRICT x = (const ggml_fp16_t *) vx;
+#if defined(GGML_SIMD)
+#if defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)
+    if (ggml_cpu_math_mode() == GGML_CPU_MATH_FAST) {
+        for (int c = 0; c < 4; ++c) {
+            ggml_vec_dot_f16_f32(n, s + c*bs, 0, x, 0, (const float *) vy[c], 0, 1);
+        }
+        return;
+    }
+#endif
+    // the chunks of ggml_vec_dot_f16_f32: each 64 values of x widened once, the same F32 dot for every row
+    ggml_float sumf[4] = { 0.0, 0.0, 0.0, 0.0 };
+    float tx[64];
+    int i = 0;
+    for (; i < n; i += 64) {
+        const int nr = n - i < 64 ? n - i : 64;
+        const ggml_fp16_t * GGML_RESTRICT xr = x + i;
+        for (int j = 0; j < nr; ++j) {
+            tx[j] = GGML_CPU_FP16_TO_FP32(xr[j]);
+        }
+        for (int c = 0; c < 4; ++c) {
+            float v;
+            ggml_vec_dot_f32(nr, &v, 0, tx, 0, (const float *) vy[c] + i, 0, 1);
+            sumf[c] += v;
+        }
+    }
+    for (int c = 0; c < 4; ++c) {
+        s[c*bs] = sumf[c];
+    }
+#else
+    for (int c = 0; c < 4; ++c) {
+        ggml_vec_dot_f16_f32(n, s + c*bs, 0, x, 0, (const float *) vy[c], 0, 1);
+    }
+#endif
+}
+#endif
+
 void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)

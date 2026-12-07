@@ -1223,6 +1223,62 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+typedef void (*ggml_vec_dot_c4_t)(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * const * vy);
+
+// the four-token form of vec_dot for weights of this type that are not repacked, or NULL: four activation rows against one
+// weight row, which is unpacked once for them; every result is still the vec_dot (nrc 1) of its row and token, computed
+// the same way
+static ggml_vec_dot_c4_t ggml_cpu_vec_dot_c4(enum ggml_type type, ggml_vec_dot_t vec_dot) {
+    if (type == GGML_TYPE_Q4_0 && vec_dot == ggml_vec_dot_q4_0_q8_0 && ggml_vec_dot_q4_0_q8_0_c4_supported()) {
+        return ggml_vec_dot_q4_0_q8_0_c4;
+    }
+    if (type == GGML_TYPE_Q5_0 && vec_dot == ggml_vec_dot_q5_0_q8_0 && ggml_vec_dot_q4_0_q8_0_c4_supported()) {
+        return ggml_vec_dot_q5_0_q8_0_c4;
+    }
+    if (type == GGML_TYPE_Q5_1 && vec_dot == ggml_vec_dot_q5_1_q8_1 && ggml_vec_dot_q4_0_q8_0_c4_supported()) {
+        return ggml_vec_dot_q5_1_q8_1_c4;
+    }
+    if (type == GGML_TYPE_Q3_K && vec_dot == ggml_vec_dot_q3_K_q8_K) {
+        return ggml_vec_dot_q3_K_q8_K_c4;
+    }
+    if (type == GGML_TYPE_IQ3_XXS && vec_dot == ggml_vec_dot_iq3_xxs_q8_K) {
+        return ggml_vec_dot_iq3_xxs_q8_K_c4;
+    }
+    if (type == GGML_TYPE_IQ3_S && vec_dot == ggml_vec_dot_iq3_s_q8_K) {
+        return ggml_vec_dot_iq3_s_q8_K_c4;
+    }
+    if (type == GGML_TYPE_Q2_K && vec_dot == ggml_vec_dot_q2_K_q8_K && ggml_vec_dot_q4_0_q8_0_c4_supported()) {
+        return ggml_vec_dot_q2_K_q8_K_c4;
+    }
+    if (type == GGML_TYPE_IQ2_XXS && vec_dot == ggml_vec_dot_iq2_xxs_q8_K) {
+        return ggml_vec_dot_iq2_xxs_q8_K_c4;
+    }
+    if (type == GGML_TYPE_IQ2_XS && vec_dot == ggml_vec_dot_iq2_xs_q8_K) {
+        return ggml_vec_dot_iq2_xs_q8_K_c4;
+    }
+    if (type == GGML_TYPE_IQ2_S && vec_dot == ggml_vec_dot_iq2_s_q8_K) {
+        return ggml_vec_dot_iq2_s_q8_K_c4;
+    }
+    if (type == GGML_TYPE_Q4_K && vec_dot == ggml_vec_dot_q4_K_q8_K) {
+        return ggml_vec_dot_q4_K_q8_K_c4;
+    }
+    if (type == GGML_TYPE_Q5_K && vec_dot == ggml_vec_dot_q5_K_q8_K) {
+        return ggml_vec_dot_q5_K_q8_K_c4;
+    }
+    if (type == GGML_TYPE_Q6_K && vec_dot == ggml_vec_dot_q6_K_q8_K) {
+        return ggml_vec_dot_q6_K_q8_K_c4;
+    }
+    if (type == GGML_TYPE_IQ4_XS && vec_dot == ggml_vec_dot_iq4_xs_q8_K) {
+        return ggml_vec_dot_iq4_xs_q8_K_c4;
+    }
+    if (type == GGML_TYPE_F16 && vec_dot == (ggml_vec_dot_t) ggml_vec_dot_f16_f32) {
+        return ggml_vec_dot_f16_f32_c4;
+    }
+    return NULL;
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1274,9 +1330,35 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t ir0_end_split = ir0_start + nr0_split;
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // types without a two-row vec_dot (q5_0, q5_1; any type when the rows or tokens are odd), 2-D weights and activations:
+    // four tokens at a time, each weight row unpacked once for them (the same results)
+    const ggml_vec_dot_c4_t c4 = num_rows_per_vec_dot == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 ?
+        ggml_cpu_vec_dot_c4(type, vec_dot) : NULL;
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
+            int64_t ir1_one = iir1; // the tokens from here on are done one by one
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (c4) {
+                const int64_t ir0_last = MIN(iir0 + blck_0, ir0_end);
+                for (; ir1_one + 4 <= MIN(iir1 + blck_1, ir1_end); ir1_one += 4) {
+                    const void * src1_cols[4];
+                    for (int c = 0; c < 4; ++c) {
+                        src1_cols[c] = (const char *) wdata + (ir1_one + c) * src1_col_stride;
+                    }
+                    float tmp4[4][16];
+                    for (int64_t ir0 = iir0; ir0 < ir0_last; ++ir0) {
+                        c4(ne00, &tmp4[0][ir0 - iir0], 16, (const char *) src0->data + ir0 * nb01, src1_cols);
+                    }
+                    for (int c = 0; c < 4; ++c) {
+                        memcpy((char *) dst->data + (ir1_one + c) * nb1 + iir0 * sizeof(float), tmp4[c], (ir0_last - iir0) * sizeof(float));
+                    }
+                }
+            }
+#endif
+            for (int64_t ir1 = ir1_one; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
                 const int64_t i13 = (ir1 / (ne12 * ne1));
                 const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
                 const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
@@ -1558,7 +1640,17 @@ UseGgmlGemm2:;
 
     // The number of elements in each chunk
     const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-    const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+    int64_t       dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // the four-token vec_dot (ggml_cpu_vec_dot_c4) takes the tokens of a chunk four at a time and the others one by one:
+    // chunks of a multiple of 4 tokens, so that only the last one has tokens left over (the results do not change)
+    if (vec_dot_num_rows == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && dr1 > 4 && dr1 % 4 != 0 &&
+        ggml_cpu_vec_dot_c4(src0->type, type_traits_cpu[src0->type].vec_dot) != NULL) {
+        dr1     = (dr1 + 3) / 4 * 4;
+        nchunk1 = (nr1 + dr1 - 1) / dr1;
+    }
+#endif
 
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
@@ -1630,9 +1722,42 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     float tmp[16];
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // weights that are not repacked: four tokens of the expert at a time (ggml_cpu_vec_dot_c4); the remaining tokens go one
+    // by one
+    const ggml_vec_dot_c4_t c4 = ggml_cpu_vec_dot_c4(type, vec_dot);
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+            int64_t ir1_one = iir1; // the tokens from here on are done one by one
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (c4) {
+                const int64_t ir0_last = MIN(iir0 + blck_0, ir0_end);
+                for (; ir1_one + 4 <= MIN(iir1 + blck_1, ir1_end); ir1_one += 4) {
+                    const void * src1_cols[4];
+                    float      * dst_cols[4];
+                    for (int c = 0; c < 4; ++c) {
+                        const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1_one + c);
+                        const int64_t i11 = row_mapping.i1 % ne11;
+                        const int64_t i12 = row_mapping.i2;
+                        src1_cols[c] = (const char *) wdata +
+                            (src1_cont || src1->type != vec_dot_type
+                            ? (i11      + i12*ne11)*row_size
+                            : (i11*nb11 + i12*nb12));
+                        dst_cols[c] = (float *) ((char *) dst->data + (row_mapping.i1*nb1 + i12*nb2));
+                    }
+                    float tmp4[4][16];
+                    for (int64_t ir0 = iir0; ir0 < ir0_last; ++ir0) {
+                        c4(ne00, &tmp4[0][ir0 - iir0], 16, src0_cur + ir0*nb01, src1_cols);
+                    }
+                    for (int c = 0; c < 4; ++c) {
+                        memcpy(&dst_cols[c][iir0], tmp4[c], (ir0_last - iir0)*sizeof(float));
+                    }
+                }
+            }
+#endif
+            for (int64_t ir1 = ir1_one; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
                 const int64_t _i12 = ir1; // logical row index for this expert
 
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
@@ -1885,7 +2010,15 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-        const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+        int64_t       dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        // tokens of the expert in chunks of a multiple of 4 for the four-token vec_dot, as in ggml_compute_forward_mul_mat
+        if (dr1 > 4 && dr1 % 4 != 0 && ggml_cpu_vec_dot_c4(type, type_traits_cpu[type].vec_dot) != NULL) {
+            dr1     = (dr1 + 3) / 4 * 4;
+            nchunk1 = (nr1 + dr1 - 1) / dr1;
+        }
+#endif
 
         int current_chunk = ith;
 
