@@ -1292,6 +1292,11 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        // a prompt batch reads the logits of its last token only, a generation step those of its one token: reserve one
+        // output row instead of one per token of a batch (n_vocab floats each, allocated at once by a GPU backend)
+        if (!embeddings) {
+            cparams.n_outputs_max = 1;
+        }
 
         return cparams;
     }

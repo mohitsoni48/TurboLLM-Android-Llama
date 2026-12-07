@@ -73,7 +73,7 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_load(JNIEnv *env, jobject, jstr
     return 0;
 }
 
-static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT_CONTEXT_SIZE) {
+static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT_CONTEXT_SIZE, const int n_outputs = 1) {
     if (!model) {
         LOGe("%s: model cannot be null", __func__);
         return nullptr;
@@ -95,6 +95,9 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
     ctx_params.n_ctx = n_ctx;
     ctx_params.n_batch = BATCH_SIZE;
     ctx_params.n_ubatch = BATCH_SIZE;
+    // a chat decode reads the logits of at most one token, the benchmark those of its pl tokens per step; by default the
+    // context reserves an output row of n_vocab floats for every token of a batch, which a GPU backend allocates at once
+    ctx_params.n_outputs_max = std::max(1, n_outputs);
     ctx_params.n_threads = n_threads;
     ctx_params.n_threads_batch = n_threads;
     auto *context = llama_init_from_model(g_model, ctx_params);
@@ -144,7 +147,7 @@ extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_arm_aichat_internal_InferenceEngineImpl_benchModel(JNIEnv *env, jobject /*unused*/, jint pp, jint tg,
                                                       jint pl, jint nr) {
-    auto *context = init_context(g_model, pp);
+    auto *context = init_context(g_model, pp, pl);
     if (!context) {
         const auto *const err_msg = "Fail to init_context! Bench aborted.";
         LOGe(err_msg);
