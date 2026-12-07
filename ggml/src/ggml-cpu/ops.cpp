@@ -10992,6 +10992,45 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
+#if defined(GGML_FA_BATCHED)
+        if (use_batched && nth > 1 && nek2 == nev2 && neq2 % nek2 == 0) {
+            // the same nth chunks, but handed out by (chunk, KV head) as threads become free, so that faster cores take more
+            // of them; each unit is the heads of one KV head over one chunk, computed as in the per-thread chunk below
+            const int64_t n_kvh          = nek2;
+            const int64_t g              = neq2/nek2;
+            const int64_t n_unit         = nth*n_kvh;
+            const int64_t partial_stride = nth*partial_size;
+
+            float * scratch = partials_base + neq2*partial_stride + ith*((2*neq2 + 1)*chunk_size + CACHE_LINE_SIZE_F32);
+
+            int64_t u = ith;
+            while (u < n_unit) {
+                const int64_t c        = u/n_kvh;
+                const int64_t h0       = (u % n_kvh)*g;
+                const int64_t ic_start = c*chunk_size;
+                const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+
+                float * unit_partials = partials_base + h0*partial_stride + c*partial_size;
+
+                if (ic_start < nek1) {
+                    ggml_compute_forward_flash_attn_ext_f16_one_chunk_batched(dst, 0, h0, h0 + g, ic_start, ic_end, unit_partials, partial_stride, scratch, true);
+                } else {
+                    for (int64_t h = 0; h < g; h++) {
+                        unit_partials[h*partial_stride + 0] = -INFINITY; // M
+                        unit_partials[h*partial_stride + 1] = 0.0f;      // S
+                    }
+                }
+
+                u = nth + ggml_threadpool_chunk_nb_next(params->threadpool);
+            }
+            ggml_threadpool_chunk_nb_done(params->threadpool, nth);
+
+            ggml_barrier(params->threadpool);
+            ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
+            return;
+        }
+#endif
+
         const int64_t ic_start = ith * chunk_size;
         const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
 
