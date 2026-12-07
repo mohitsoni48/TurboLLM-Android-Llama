@@ -747,6 +747,155 @@ kernel void kernel_mma_q6_K_scales(
 }
 #endif
 
+// MUL_MAT_ID of a prompt batch (ggml_cl_mul_mat_id_f16_img). The (token, slot) pairs routed to each expert are sorted into
+// tiles of 32 positions (moe_sort_by_expert.cl): post_router[p] = token*topk + slot, or -1 for an unused position, and
+// emap[tile] = the tile's expert. Column p of the activation image holds the activation row of position p, converted as
+// kernel_f16_act_to_image converts a token; the GEMM multiplies it by the weights of the tile's expert, which must lie in
+// [e0, e1) (the experts expanded into the weight buffer, M4 groups of 4 rows each), and writes the outputs to the dst row of
+// (token, slot). Every output is summed as in f16_img_gemm.
+kernel void kernel_f16_act_to_image_moe(
+        global const char * src,
+        ulong offset,
+        ulong nb11,
+        ulong nb12,
+        int ne11,
+        int K,
+        write_only image2d_t img,
+        global float * tscale,
+        global const int * post_router,
+        global const int * total_tiles,
+        int topk
+) {
+    local float part[64];
+    const int p = get_group_id(0);
+    if (p >= total_tiles[0]*32) {
+        return;
+    }
+    const int r = post_router[p];
+    if (r < 0) {
+        return;
+    }
+    const int tok  = r / topk;
+    const int slot = r - tok*topk;
+    const int tid = get_local_id(0);
+    const int nth = get_local_size(0);
+    global const float4 * x = (global const float4 *)(src + offset + (ulong)(slot % ne11)*nb11 + (ulong)tok*nb12);
+
+    float amax = 0.0f;
+    for (int s = tid; s < K/4; s += nth) {
+        const float4 v = fabs(x[s]);
+        amax = fmax(amax, fmax(fmax(v.s0, v.s1), fmax(v.s2, v.s3)));
+    }
+    amax = f16_act_amax(amax, part);
+
+    int e = 0;
+    if (amax > F16_ACT_MAX) {
+        e = (int)ceil(log2(amax / F16_ACT_MAX));
+    }
+    const float scale = ldexp(1.0f, -e);
+    for (int s = tid; s < K/4; s += nth) {
+        write_imageh(img, (int2)(p, s), convert_half4(x[s] * scale));
+    }
+    if (tid == 0) {
+        tscale[p] = ldexp(1.0f, e);
+    }
+}
+
+inline void f16_img_gemm_moe(
+        const int tb,
+        read_only image2d_t img,
+        global const half4 * w,
+        global const float * tscale,
+        global char * dst,
+        ulong offsetd,
+        int ld1,
+        int ld2,
+        int topk,
+        global const int * post_router,
+        global const ushort * emap,
+        global const int * total_tiles,
+        int e0,
+        int e1,
+        int K4,
+        int M4,
+        int s0,
+        int s1,
+        int acc_dst
+) {
+    const int t0 = get_global_id(0)*tb;
+    const int o0 = get_global_id(2)*F16_OB;
+    const int tile = t0 / 32;
+    if (o0 >= M4 || tile >= total_tiles[0]) {
+        return;
+    }
+    const int e = emap[tile];
+    if (e < e0 || e >= e1) {
+        return;
+    }
+
+    half4 acc[F16_TB_MAX][F16_OB];
+    for (int i = 0; i < tb; i++) {
+        for (int j = 0; j < F16_OB; j++) {
+            acc[i][j] = 0;
+        }
+    }
+
+    global const half4 * wp = w + ((size_t)((e - e0)*M4 + o0)*K4 + s0*F16_OB)*4;
+    for (int s = s0; s < s1; s++) {
+        half4 a[F16_TB_MAX];
+        for (int i = 0; i < tb; i++) {
+            a[i] = read_imageh(img, smp_f16, (int2)(t0 + i, s));
+        }
+        for (int j = 0; j < F16_OB; j++) {
+            const half4 w0 = wp[4*j + 0];
+            const half4 w1 = wp[4*j + 1];
+            const half4 w2 = wp[4*j + 2];
+            const half4 w3 = wp[4*j + 3];
+            for (int i = 0; i < tb; i++) {
+                acc[i][j] += w0*a[i].s0;
+                acc[i][j] += w1*a[i].s1;
+                acc[i][j] += w2*a[i].s2;
+                acc[i][j] += w3*a[i].s3;
+            }
+        }
+        wp += 4*F16_OB;
+    }
+
+    for (int i = 0; i < tb; i++) {
+        const int pos = t0 + i;
+        const int r = post_router[pos];
+        if (r >= 0) {
+            const int tok  = r / topk;
+            const int slot = r - tok*topk;
+            const float sc = tscale[pos];
+            global float * dr = (global float *)(dst + offsetd) + (size_t)tok*ld2 + (size_t)slot*ld1;
+            for (int j = 0; j < F16_OB; j++) {
+                float4 v = convert_float4(acc[i][j])*sc;
+                if (acc_dst) {
+                    v += vload4(o0 + j, dr);
+                }
+                vstore4(v, o0 + j, dr);
+            }
+        }
+    }
+}
+
+#define F16_IMG_GEMM_MOE_ARGS \
+        read_only image2d_t img, global const half4 * w, global const float * tscale, global char * dst, ulong offsetd, \
+        int ld1, int ld2, int topk, global const int * post_router, global const ushort * emap, global const int * total_tiles, \
+        int e0, int e1, int K4, int M4, int s0, int s1, int acc_dst
+#define F16_IMG_GEMM_MOE_CALL(tb) \
+    f16_img_gemm_moe(tb, img, w, tscale, dst, offsetd, ld1, ld2, topk, post_router, emap, total_tiles, e0, e1, K4, M4, s0, s1, \
+                     acc_dst)
+
+kernel void kernel_mul_mm_f16_img_moe(F16_IMG_GEMM_MOE_ARGS) {
+    F16_IMG_GEMM_MOE_CALL(4);
+}
+
+kernel void kernel_mul_mm_f16_img_moe_tb2(F16_IMG_GEMM_MOE_ARGS) {
+    F16_IMG_GEMM_MOE_CALL(2);
+}
+
 #if defined(DQ_Q4_K) || defined(DQ_Q5_K) || defined(DQ_Q6_K)
 // kernel_f16_dequant for q4_K, q5_K and q6_K with the sub-block scales decoded here instead of read from the pre-multiplied
 // scale buffer (kernel_mma_q4_K_scales, kernel_mma_q6_K_scales), which would cost 4 bytes per 32 weights of every weight; the
