@@ -193,6 +193,21 @@ static inline bool ggml_cl_sg16_family(GPU_FAMILY gpu_family) {
     return gpu_family == GPU_FAMILY::MALI || gpu_family == GPU_FAMILY::GENERIC;
 }
 
+// blocks of 32 weights per work-item of the fp16 dequantize kernels (F16_DQ_NB of mul_mm_f16_img.cl), passed to the build and
+// used for the launch; measured on Mali-G715 (q3_K is slower with two)
+static int ggml_cl_f16_dq_nb(ggml_type type) {
+    return type == GGML_TYPE_Q3_K ? 1 : 2;
+}
+
+// the launch of a dequantize kernel of mul_mm_f16_img.cl for rows x k weights: 8 work-items (one per group of 4 inputs of a
+// block) per 4 rows, ggml_cl_f16_dq_nb blocks each
+static void ggml_cl_f16_dq_range(ggml_type type, int rows, int k, size_t global[2], size_t local[2]) {
+    global[0] = (size_t)((rows/4*8 + 63)/64)*64;
+    global[1] = (size_t)((k/32 + ggml_cl_f16_dq_nb(type) - 1)/ggml_cl_f16_dq_nb(type));
+    local[0]  = 64;
+    local[1]  = 1;
+}
+
 // Per-vendor choices among the generic paths.
 // - Mali: measured on Mali-G715 (fp16 image GEMM 1.3-2x the l4_lm / int8 paths at >= 32 tokens, FA kernels spill).
 // - Adreno: the fp16 matmul runs only for weight types where it beats the Qualcomm kernels when timed on the device
@@ -1441,14 +1456,41 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_f16_act_to_image = nullptr;
     cl_kernel kernel_f16_dequant_q4_0 = nullptr;
     cl_kernel kernel_f16_dequant_q4_1 = nullptr;
+    cl_kernel kernel_f16_dequant_q5_0 = nullptr;
+    cl_kernel kernel_f16_dequant_q5_1 = nullptr;
+    cl_kernel kernel_f16_dequant_q5_K = nullptr;
+    cl_kernel kernel_f16_dequant_iq4_xs = nullptr;
+    cl_kernel kernel_f16_dequant_q2_K = nullptr;
+    cl_kernel kernel_f16_dequant_q3_K = nullptr;
+    cl_kernel kernel_f16_dequant_iq3_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_iq3_s = nullptr;
+    cl_kernel kernel_f16_dequant_iq4_nl = nullptr;
+    cl_kernel kernel_f16_dequant_iq2_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_iq2_xs = nullptr;
+    cl_kernel kernel_f16_dequant_iq2_s = nullptr;
     cl_kernel kernel_f16_dequant_q8_0 = nullptr;
     cl_kernel kernel_f16_dequant_q4_K = nullptr;
     cl_kernel kernel_f16_dequant_q6_K = nullptr;
     cl_kernel kernel_f16_dequant_cpu_q4_0 = nullptr;  // the same from the CPU backend's layouts
     cl_kernel kernel_f16_dequant_cpu_q4_1 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q5_0 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q5_1 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q5_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq4_xs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q2_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q3_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq3_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq3_s = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq4_nl = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq2_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq2_xs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq2_s = nullptr;
     cl_kernel kernel_f16_dequant_cpu_q8_0 = nullptr;
     cl_kernel kernel_f16_dequant_cpu_q4_K = nullptr;
     cl_kernel kernel_f16_dequant_cpu_q6_K = nullptr;
+    cl_kernel kernel_f16_dequant_ks_q4_K = nullptr;  // q4_K / q5_K / q6_K with the scales decoded in the kernel
+    cl_kernel kernel_f16_dequant_ks_q5_K = nullptr;
+    cl_kernel kernel_f16_dequant_ks_q6_K = nullptr;
     cl_mem    f16_act_image = nullptr;
     const ggml_tensor * f16_act_src = nullptr;  // src1 whose fp16 copy is in f16_act_image, set only inside a graph
     int       f16_act_image_w = 0;
@@ -5111,17 +5153,37 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mm_f16_img.cl");
 #endif
-        const std::pair<const char *, cl_kernel *> variants[] = {
-            { " -DDQ_Q4_0", &backend_ctx->kernel_f16_dequant_q4_0 },
-            { " -DDQ_Q4_1", &backend_ctx->kernel_f16_dequant_q4_1 },
-            { " -DDQ_Q8_0", &backend_ctx->kernel_f16_dequant_q8_0 },
-            { " -DDQ_Q4_K", &backend_ctx->kernel_f16_dequant_q4_K },
-            { " -DDQ_Q6_K", &backend_ctx->kernel_f16_dequant_q6_K },
+        struct dq_variant { const char * first; ggml_type type; cl_kernel * second; };
+        const dq_variant variants[] = {
+            { " -DDQ_Q4_0", GGML_TYPE_Q4_0, &backend_ctx->kernel_f16_dequant_q4_0 },
+            { " -DDQ_Q4_1", GGML_TYPE_Q4_1, &backend_ctx->kernel_f16_dequant_q4_1 },
+            { " -DDQ_Q5_0", GGML_TYPE_Q5_0, &backend_ctx->kernel_f16_dequant_q5_0 },
+            { " -DDQ_Q5_1", GGML_TYPE_Q5_1, &backend_ctx->kernel_f16_dequant_q5_1 },
+            { " -DDQ_Q8_0", GGML_TYPE_Q8_0, &backend_ctx->kernel_f16_dequant_q8_0 },
+            { " -DDQ_Q4_K", GGML_TYPE_Q4_K, &backend_ctx->kernel_f16_dequant_q4_K },
+            { " -DDQ_Q5_K", GGML_TYPE_Q5_K, &backend_ctx->kernel_f16_dequant_q5_K },
+            { " -DDQ_Q6_K", GGML_TYPE_Q6_K, &backend_ctx->kernel_f16_dequant_q6_K },
+            { " -DDQ_IQ4_XS", GGML_TYPE_IQ4_XS, &backend_ctx->kernel_f16_dequant_iq4_xs },
+            { " -DDQ_Q2_K", GGML_TYPE_Q2_K, &backend_ctx->kernel_f16_dequant_q2_K },
+            { " -DDQ_Q3_K", GGML_TYPE_Q3_K, &backend_ctx->kernel_f16_dequant_q3_K },
+            { " -DDQ_IQ3_XXS", GGML_TYPE_IQ3_XXS, &backend_ctx->kernel_f16_dequant_iq3_xxs },
+            { " -DDQ_IQ3_S", GGML_TYPE_IQ3_S, &backend_ctx->kernel_f16_dequant_iq3_s },
+            { " -DDQ_IQ4_NL", GGML_TYPE_IQ4_NL, &backend_ctx->kernel_f16_dequant_iq4_nl },
+            { " -DDQ_IQ2_XXS", GGML_TYPE_IQ2_XXS, &backend_ctx->kernel_f16_dequant_iq2_xxs },
+            { " -DDQ_IQ2_XS", GGML_TYPE_IQ2_XS, &backend_ctx->kernel_f16_dequant_iq2_xs },
+            { " -DDQ_IQ2_S", GGML_TYPE_IQ2_S, &backend_ctx->kernel_f16_dequant_iq2_s },
         };
         // a register budget of 64 per work-item, when the driver exposes the control
         const std::string opts = compile_opts + (backend_ctx->has_arm_register_allocation ? " -fregister-allocation=64" : "");
         for (const auto & v : variants) {
-            cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + v.first, false);
+            // the iq2 and iq3 variants read the grids
+            const std::string src = v.second == &backend_ctx->kernel_f16_dequant_iq3_xxs ? iq3_xxs_grid_src + kernel_src :
+                                    v.second == &backend_ctx->kernel_f16_dequant_iq3_s   ? iq3_s_grid_src + kernel_src :
+                                    v.second == &backend_ctx->kernel_f16_dequant_iq2_xxs ? iq2_xxs_grid_src + kernel_src :
+                                    v.second == &backend_ctx->kernel_f16_dequant_iq2_xs  ? iq2_xs_grid_src + kernel_src :
+                                    v.second == &backend_ctx->kernel_f16_dequant_iq2_s   ? iq2_s_grid_src + kernel_src : kernel_src;
+            cl_program prog = build_program_from_source(backend_ctx, src.c_str(), opts + v.first + " -DF16_DQ_NB=" +
+                                                        std::to_string(ggml_cl_f16_dq_nb(v.type)), false);
             if (!prog) {
                 continue;
             }
@@ -5138,10 +5200,32 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                     *k = nullptr;
                 }
             }
+            if (v.second == &backend_ctx->kernel_f16_dequant_q4_K || v.second == &backend_ctx->kernel_f16_dequant_q5_K ||
+                v.second == &backend_ctx->kernel_f16_dequant_q6_K) {
+                cl_kernel * ks = v.second == &backend_ctx->kernel_f16_dequant_q4_K ? &backend_ctx->kernel_f16_dequant_ks_q4_K :
+                                 v.second == &backend_ctx->kernel_f16_dequant_q5_K ? &backend_ctx->kernel_f16_dequant_ks_q5_K :
+                                                                                    &backend_ctx->kernel_f16_dequant_ks_q6_K;
+                *ks = clCreateKernel(prog, "kernel_f16_dequant_ks", &err);
+                if (err != CL_SUCCESS) {
+                    *ks = nullptr;
+                }
+            }
             cl_kernel * cpu = v.second == &backend_ctx->kernel_f16_dequant_q4_0 ? &backend_ctx->kernel_f16_dequant_cpu_q4_0 :
                               v.second == &backend_ctx->kernel_f16_dequant_q4_1 ? &backend_ctx->kernel_f16_dequant_cpu_q4_1 :
+                              v.second == &backend_ctx->kernel_f16_dequant_q5_0 ? &backend_ctx->kernel_f16_dequant_cpu_q5_0 :
+                              v.second == &backend_ctx->kernel_f16_dequant_q5_1 ? &backend_ctx->kernel_f16_dequant_cpu_q5_1 :
                               v.second == &backend_ctx->kernel_f16_dequant_q8_0 ? &backend_ctx->kernel_f16_dequant_cpu_q8_0 :
                               v.second == &backend_ctx->kernel_f16_dequant_q4_K ? &backend_ctx->kernel_f16_dequant_cpu_q4_K :
+                              v.second == &backend_ctx->kernel_f16_dequant_q5_K ? &backend_ctx->kernel_f16_dequant_cpu_q5_K :
+                              v.second == &backend_ctx->kernel_f16_dequant_iq4_xs ? &backend_ctx->kernel_f16_dequant_cpu_iq4_xs :
+                              v.second == &backend_ctx->kernel_f16_dequant_q2_K ? &backend_ctx->kernel_f16_dequant_cpu_q2_K :
+                              v.second == &backend_ctx->kernel_f16_dequant_q3_K ? &backend_ctx->kernel_f16_dequant_cpu_q3_K :
+                              v.second == &backend_ctx->kernel_f16_dequant_iq3_xxs ? &backend_ctx->kernel_f16_dequant_cpu_iq3_xxs :
+                              v.second == &backend_ctx->kernel_f16_dequant_iq3_s ? &backend_ctx->kernel_f16_dequant_cpu_iq3_s :
+                              v.second == &backend_ctx->kernel_f16_dequant_iq4_nl ? &backend_ctx->kernel_f16_dequant_cpu_iq4_nl :
+                              v.second == &backend_ctx->kernel_f16_dequant_iq2_xxs ? &backend_ctx->kernel_f16_dequant_cpu_iq2_xxs :
+                              v.second == &backend_ctx->kernel_f16_dequant_iq2_xs ? &backend_ctx->kernel_f16_dequant_cpu_iq2_xs :
+                              v.second == &backend_ctx->kernel_f16_dequant_iq2_s ? &backend_ctx->kernel_f16_dequant_cpu_iq2_s :
                               v.second == &backend_ctx->kernel_f16_dequant_q6_K ? &backend_ctx->kernel_f16_dequant_cpu_q6_K : nullptr;
             if (cpu && backend_ctx->host_buffer) {
                 *cpu = clCreateKernel(prog, "kernel_f16_dequant_cpu", &err);
@@ -5175,11 +5259,25 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         ggml_cl_require_wg_size(backend_ctx, &backend_ctx->kernel_mul_mm_f16_img_tb2, 256, "kernel_mul_mm_f16_img_tb2");
         for (cl_kernel * k : { &backend_ctx->kernel_f16_act_to_image,
                                &backend_ctx->kernel_f16_dequant_q4_0, &backend_ctx->kernel_f16_dequant_q4_1, &backend_ctx->kernel_f16_dequant_q8_0,
+                               &backend_ctx->kernel_f16_dequant_q5_0, &backend_ctx->kernel_f16_dequant_cpu_q5_0,
+                               &backend_ctx->kernel_f16_dequant_q5_1, &backend_ctx->kernel_f16_dequant_cpu_q5_1,
                                &backend_ctx->kernel_f16_dequant_q4_K, &backend_ctx->kernel_f16_dequant_q6_K,
+                               &backend_ctx->kernel_f16_dequant_q5_K, &backend_ctx->kernel_f16_dequant_cpu_q5_K,
+                               &backend_ctx->kernel_f16_dequant_iq4_xs, &backend_ctx->kernel_f16_dequant_cpu_iq4_xs,
+                               &backend_ctx->kernel_f16_dequant_q2_K, &backend_ctx->kernel_f16_dequant_cpu_q2_K,
+                               &backend_ctx->kernel_f16_dequant_q3_K, &backend_ctx->kernel_f16_dequant_cpu_q3_K,
+                               &backend_ctx->kernel_f16_dequant_iq3_xxs, &backend_ctx->kernel_f16_dequant_cpu_iq3_xxs,
+                               &backend_ctx->kernel_f16_dequant_iq3_s, &backend_ctx->kernel_f16_dequant_cpu_iq3_s,
+                               &backend_ctx->kernel_f16_dequant_iq4_nl, &backend_ctx->kernel_f16_dequant_cpu_iq4_nl,
+                               &backend_ctx->kernel_f16_dequant_iq2_xxs, &backend_ctx->kernel_f16_dequant_cpu_iq2_xxs,
+                               &backend_ctx->kernel_f16_dequant_iq2_xs, &backend_ctx->kernel_f16_dequant_cpu_iq2_xs,
+                               &backend_ctx->kernel_f16_dequant_iq2_s, &backend_ctx->kernel_f16_dequant_cpu_iq2_s,
                                &backend_ctx->kernel_f16_dequant_cpu_q4_0, &backend_ctx->kernel_f16_dequant_cpu_q4_1,
                                &backend_ctx->kernel_f16_dequant_cpu_q8_0, &backend_ctx->kernel_f16_dequant_cpu_q4_K,
                                &backend_ctx->kernel_f16_dequant_cpu_q6_K,
-                               &backend_ctx->kernel_mma_q4_K_scales, &backend_ctx->kernel_mma_q6_K_scales }) {
+                               &backend_ctx->kernel_mma_q4_K_scales, &backend_ctx->kernel_mma_q6_K_scales,
+                               &backend_ctx->kernel_f16_dequant_ks_q4_K, &backend_ctx->kernel_f16_dequant_ks_q5_K,
+                               &backend_ctx->kernel_f16_dequant_ks_q6_K }) {
             ggml_cl_require_wg_size(backend_ctx, k, 64, "a kernel of mul_mm_f16_img.cl");
         }
         GGML_LOG_CONT(".");
@@ -11881,6 +11979,8 @@ struct ggml_tensor_extra_cl_q5_K {
     // Built from s/d/dm at set_tensor; q/qh are reused as-is.
     cl_mem scale = nullptr;
     cl_mem min   = nullptr;
+    // Sub-block scales and mins multiplied by d and dmin (the q4_K table), for the fp16 GEMM.
+    cl_mem dm_mma = nullptr;
 
     size_t size_q  = 0;
     size_t size_qh = 0;
@@ -11924,6 +12024,10 @@ struct ggml_tensor_extra_cl_q5_K {
         if (min != nullptr) {
             CL_CHECK(clReleaseMemObject(min));
             min = nullptr;
+        }
+        if (dm_mma != nullptr) {
+            CL_CHECK(clReleaseMemObject(dm_mma));
+            dm_mma = nullptr;
         }
 
         size_q  = 0;
@@ -20835,6 +20939,37 @@ static float ggml_cl_check_value(uint32_t i, uint32_t seed) {
     return (float)(x % 2001) / 1000.0f - 1.0f;
 }
 
+// quantizes check values; a type that needs an importance matrix gets a uniform one. The iq2 and iq3 types get pseudo-random
+// blocks made from the values instead: quantizing to them first builds lookup maps of their grids, which takes seconds per
+// process, and every bit pattern of their grid indices, signs and scales is a valid block (the reference dequantizes the
+// same blocks).
+static void ggml_cl_check_quantize(ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
+    if (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS ||
+        type == GGML_TYPE_IQ3_S) {
+        const int64_t qk = ggml_blck_size(type);
+        const size_t  bs = ggml_type_size(type); // the fp16 scale first, then indices, signs and scales
+        GGML_ASSERT(bs <= (size_t) qk);
+        for (int64_t b = 0; b < nrows*n_per_row/qk; b++) {
+            const float * v   = src + b*qk;
+            uint8_t     * blk = (uint8_t *) dst + b*bs;
+            for (size_t j = 2; j < bs; j++) {
+                uint32_t u;
+                memcpy(&u, &v[j], sizeof(u));
+                blk[j] = (uint8_t) ((u*2654435761u) >> 24);
+            }
+            // weights of about the size of the check values
+            const ggml_fp16_t d = ggml_fp32_to_fp16(0.0005f + 0.02f*fabsf(v[0]));
+            memcpy(blk, &d, sizeof(d));
+        }
+        return;
+    }
+    std::vector<float> imatrix;
+    if (ggml_quantize_requires_imatrix(type)) {
+        imatrix.assign(n_per_row, 1.0f);
+    }
+    ggml_quantize_chunk(type, src, dst, 0, nrows, n_per_row, imatrix.empty() ? nullptr : imatrix.data());
+}
+
 static void ggml_cl_check_fill(ggml_tensor * t, uint32_t seed, float scale) {
     const int64_t n = ggml_nelements(t);
     std::vector<float> f(n);
@@ -20849,7 +20984,7 @@ static void ggml_cl_check_fill(ggml_tensor * t, uint32_t seed, float scale) {
         ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
     } else {
         std::vector<uint8_t> q(ggml_nbytes(t));
-        ggml_quantize_chunk(t->type, f.data(), q.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
+        ggml_cl_check_quantize(t->type, f.data(), q.data(), ggml_nrows(t), t->ne[0]);
         ggml_backend_tensor_set(t, q.data(), 0, q.size());
     }
 }
@@ -20881,7 +21016,10 @@ static double ggml_cl_check_nmse(const std::vector<float> & x, const std::vector
 }
 
 // n_mats matmuls of type x [K, M] weights with one [K, N] input; NMSE against the CPU, INFINITY on failure
-static double ggml_cl_check_mul_mat(ggml_backend_t backend, ggml_type type, int K, int M, int N, int n_mats, double * ms = nullptr) {
+// With ms: no check, the time of the path disable_f16_matmul selects (best of 3 rounds of 5 runs); with ms_other too, each
+// round also times the other path on the same weights (filling them is slower than the matmuls for the iq types).
+static double ggml_cl_check_mul_mat(ggml_backend_t backend, ggml_type type, int K, int M, int N, int n_mats, double * ms = nullptr,
+                                    double * ms_other = nullptr) {
     ggml_init_params params = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(params);
     ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
@@ -20904,11 +21042,31 @@ static double ggml_cl_check_mul_mat(ggml_backend_t backend, ggml_type type, int 
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
         if (ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS) {
             if (ms) {
-                const int64_t t0 = ggml_time_us();
-                for (int r = 0; r < 5; r++) {
-                    ggml_backend_graph_compute(backend, gf);
+                ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+                const bool f16_off = backend_ctx->disable_f16_matmul;
+                auto time5 = [&]() {
+                    const int64_t t0 = ggml_time_us();
+                    for (int r = 0; r < 5; r++) {
+                        ggml_backend_graph_compute(backend, gf);
+                    }
+                    return (ggml_time_us() - t0) / 5000.0;
+                };
+                *ms = INFINITY;
+                bool other_ok = false;
+                if (ms_other) {
+                    *ms_other = INFINITY;
+                    backend_ctx->disable_f16_matmul = !f16_off;
+                    other_ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+                    backend_ctx->disable_f16_matmul = f16_off;
                 }
-                *ms = (ggml_time_us() - t0) / 5000.0;
+                for (int round = 0; round < 3; round++) {
+                    *ms = std::min(*ms, time5());
+                    if (other_ok) {
+                        backend_ctx->disable_f16_matmul = !f16_off;
+                        *ms_other = std::min(*ms_other, time5());
+                        backend_ctx->disable_f16_matmul = f16_off;
+                    }
+                }
             }
             // the reference uses the same quantized weights and the input as stored on the device
             const std::vector<float> xf = ggml_cl_check_get(x);
@@ -20921,8 +21079,12 @@ static double ggml_cl_check_mul_mat(ggml_backend_t backend, ggml_type type, int 
                 for (size_t i = 0; i < f.size(); i++) {
                     f[i] = ggml_cl_check_value((uint32_t)i, 2 + m) * 0.05f;
                 }
-                ggml_quantize_chunk(type, f.data(), wq.data(), 0, M, K, nullptr);
-                ggml_get_type_traits(type)->to_float(wq.data(), wf.data(), (int64_t)K*M);
+                if (type == GGML_TYPE_F32) {
+                    wf = f;
+                } else {
+                    ggml_cl_check_quantize(type, f.data(), wq.data(), M, K);
+                    ggml_get_type_traits(type)->to_float(wq.data(), wf.data(), (int64_t)K*M);
+                }
                 std::vector<double> ref((size_t)M*N);
                 for (int t = 0; t < N; t++) {
                     for (int o = 0; o < M; o++) {
@@ -20978,7 +21140,7 @@ static double ggml_cl_check_mul_mat_cpu(ggml_backend_t backend, ggml_type type, 
             }
             std::vector<uint8_t> wq(ggml_row_size(type, K)*M);
             std::vector<float>   wf((size_t)K*M);
-            ggml_quantize_chunk(type, f.data(), wq.data(), 0, M, K, nullptr);
+            ggml_cl_check_quantize(type, f.data(), wq.data(), M, K);
             ggml_get_type_traits(type)->to_float(wq.data(), wf.data(), (int64_t)K*M);
             const std::vector<float> xf = ggml_cl_check_get(x);
             const std::vector<float> yf = ggml_cl_check_get(y);
@@ -21097,7 +21259,10 @@ static double ggml_cl_check_attention(ggml_backend_t backend, int T, bool softma
 
 // the fp16 weight matmul against the kernels it replaces, timed once per device and weight type, cached
 static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_opencl_context * backend_ctx) {
-    static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K };
+    static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K,
+                                       GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                                       GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_XXS,
+                                       GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S };
     if (getenv("GGML_OPENCL_FORCE_F16_MATMUL") != nullptr) {
         GGML_LOG_INFO("ggml_opencl: fp16 weight matmul forced on by GGML_OPENCL_FORCE_F16_MATMUL\n");
         return;
@@ -21130,7 +21295,9 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
     }
 
     // the fp16 matmul must not be less accurate than the path it replaces: its NMSE against the exact result on the
-    // check problem may be at most twice the other path's (plus 1e-7 for paths that are both almost exact)
+    // check problem may be at most twice the other path's (plus 1e-7 for paths that are both almost exact); a path that is
+    // more accurate (it expands the weights to fp32) is replaced only by an fp16 matmul at least 1.5 times as fast whose
+    // error is the one it has on every type (the inputs rounded to fp16)
     std::string log;
     for (ggml_type t : types) {
         if (!backend_ctx->f16_matmul_type[t]) {
@@ -21138,17 +21305,12 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
         }
         double ms_f16 = INFINITY;
         double ms_old = INFINITY;
-        for (int r = 0; r < 3; r++) {
-            double ms = 0.0;
-            backend_ctx->disable_f16_matmul = false;
-            if (std::isfinite(ggml_cl_check_mul_mat(backend, t, 1024, 1024, 512, 1, &ms))) {
-                ms_f16 = std::min(ms_f16, ms);
-            }
-            backend_ctx->disable_f16_matmul = true;
-            if (std::isfinite(ggml_cl_check_mul_mat(backend, t, 1024, 1024, 512, 1, &ms))) {
-                ms_old = std::min(ms_old, ms);
-            }
+        backend_ctx->disable_f16_matmul = false;
+        if (!std::isfinite(ggml_cl_check_mul_mat(backend, t, 1024, 1024, 512, 1, &ms_f16, &ms_old))) {
+            ms_f16 = INFINITY;
+            ms_old = INFINITY;
         }
+        backend_ctx->disable_f16_matmul = true;
         const double err_old = ggml_cl_check_mul_mat(backend, t, 256, 64, 40, 1);
         backend_ctx->disable_f16_matmul = false;
         const double err_f16 = ggml_cl_check_mul_mat(backend, t, 256, 64, 40, 1);
@@ -21160,7 +21322,9 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
                           backend_ctx->device_name.c_str(), err_old);
         }
         // the timing runs while the process may still be busy loading, so the previous path needs a clear margin
-        backend_ctx->f16_matmul_type[t] = accurate && (ms_f16 < 1.1*ms_old || (!old_ok && err_f16 < 1e-3));
+        const bool fp16_level = err_f16 < 1e-5;
+        backend_ctx->f16_matmul_type[t] = (accurate && (ms_f16 < 1.1*ms_old || (!old_ok && err_f16 < 1e-3))) ||
+                                          (fp16_level && 1.5*ms_f16 < ms_old);
         char line[160];
         snprintf(line, sizeof(line), " %s %.2f/%.2f ms nmse %.1e/%.1e -> %s", ggml_type_name(t), ms_f16, ms_old, err_f16, err_old,
                  backend_ctx->f16_matmul_type[t] ? "fp16" : "previous");
@@ -21190,8 +21354,12 @@ static std::string ggml_cl_check_fingerprint(const ggml_backend_opencl_context *
         c->kernel_mul_mat_q4_0_f32_8x_flat_multi, c->kernel_mul_mat_q4_0_f32_sg16_add_norm, c->kernel_mul_mm_f16_f32_mma,
         c->kernel_soft_max_4_wg, c->kernel_attn_decode, c->kernel_rms_norm_mul_rows, c->kernel_qk_norm_rope_f32,
         c->kernel_qkv_norm_rope_f32, c->kernel_set_rows_f16_vt, c->kernel_soft_max_4_wg_f16, c->kernel_mul_mm_f16_img,
-        c->kernel_f16_dequant_q4_0, c->kernel_f16_dequant_q4_1, c->kernel_f16_dequant_q8_0, c->kernel_f16_dequant_q4_K,
-        c->kernel_f16_dequant_q6_K,
+        c->kernel_f16_dequant_q4_0, c->kernel_f16_dequant_q4_1, c->kernel_f16_dequant_q5_0, c->kernel_f16_dequant_q5_1,
+        c->kernel_f16_dequant_q8_0, c->kernel_f16_dequant_q4_K, c->kernel_f16_dequant_q5_K, c->kernel_f16_dequant_q6_K,
+        c->kernel_f16_dequant_iq4_xs, c->kernel_f16_dequant_q2_K, c->kernel_f16_dequant_q3_K, c->kernel_f16_dequant_iq3_xxs,
+        c->kernel_f16_dequant_iq3_s, c->kernel_f16_dequant_iq4_nl, c->kernel_f16_dequant_iq2_xxs, c->kernel_f16_dequant_iq2_xs,
+        c->kernel_f16_dequant_iq2_s, c->kernel_f16_dequant_ks_q4_K, c->kernel_f16_dequant_ks_q6_K,
+        c->kernel_f16_dequant_ks_q5_K,
     };
     const bool flags[] = {
         c->disable_fusion, c->disable_f16_matmul, c->fai_loaded, c->disable_gemv_norm, c->qk_norm_rope_rows,
@@ -21309,7 +21477,10 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
     }
     ggml_cl_self_check_attn(backend);
     if (backend_ctx->kernel_mul_mm_f16_img != nullptr && !backend_ctx->disable_f16_matmul) {
-        static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K };
+        static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K,
+                                       GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                                       GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_XXS,
+                                       GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S };
         for (ggml_type t : types) {
             // two matmuls on one input cover the single and the shared-input GEMM
             if (!(ggml_cl_check_mul_mat(backend, t, 256, 64, 40, 2) < tol)) {
@@ -21346,10 +21517,15 @@ static void ggml_cl_self_check_cpu_layouts(ggml_backend_t backend) {
     }
     // the CPU repacks into host memory only while a model loads, so the test weights are put there on this thread for the check
     const ggml_cl_cpu_repack_api & cpu = ggml_cl_cpu_repack();
-    static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K };
+    static const ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K,
+                                       GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                                       GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_XXS,
+                                       GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S };
     for (ggml_type t : types) {
         backend_ctx->f16_cpu_type[t] = true;
-        const bool repack = t != GGML_TYPE_Q4_1;
+        const bool repack = t != GGML_TYPE_Q4_1 && t != GGML_TYPE_Q5_0 && t != GGML_TYPE_Q5_1 && t != GGML_TYPE_IQ4_XS &&
+                            t != GGML_TYPE_Q2_K && t != GGML_TYPE_Q3_K && t != GGML_TYPE_IQ3_XXS && t != GGML_TYPE_IQ3_S &&
+                            t != GGML_TYPE_IQ2_XXS && t != GGML_TYPE_IQ2_XS && t != GGML_TYPE_IQ2_S;
         ggml_backend_buffer_type_t buft = repack ? cpu.buft : ggml_backend_opencl_host_buffer_type(backend->device);
         if (repack && cpu.set_host_buft) {
             cpu.set_host_buft(ggml_backend_opencl_host_buffer_type(backend->device));
@@ -21445,7 +21621,20 @@ static bool ggml_backend_opencl_device_supports_op(ggml_backend_dev_t dev, const
                 }
                 // while the model loads (no data yet), whether the kernels exist and passed the self-check decides
                 if (src->data == nullptr) {
-                    return src->type == GGML_TYPE_Q4_1 && !backend_ctx->disable_f16_matmul && !backend_ctx->self_check_failed &&
+                    // q5_0 / q5_1 (the fallbacks of q4_K / q5_K for rows not a multiple of 256 wide), iq4_xs and the 2- and
+                    // 3-bit types (k-quants, iq2, iq3) for dense matmuls only
+                    const bool q5 = (src->type == GGML_TYPE_Q5_0 && backend_ctx->kernel_f16_dequant_cpu_q5_0 != nullptr) ||
+                                    (src->type == GGML_TYPE_Q5_1 && backend_ctx->kernel_f16_dequant_cpu_q5_1 != nullptr) ||
+                                    (src->type == GGML_TYPE_IQ4_XS && backend_ctx->kernel_f16_dequant_cpu_iq4_xs != nullptr) ||
+                                    (src->type == GGML_TYPE_Q2_K && backend_ctx->kernel_f16_dequant_cpu_q2_K != nullptr) ||
+                                    (src->type == GGML_TYPE_Q3_K && backend_ctx->kernel_f16_dequant_cpu_q3_K != nullptr) ||
+                                    (src->type == GGML_TYPE_IQ3_XXS && backend_ctx->kernel_f16_dequant_cpu_iq3_xxs != nullptr) ||
+                                    (src->type == GGML_TYPE_IQ3_S && backend_ctx->kernel_f16_dequant_cpu_iq3_s != nullptr) ||
+                                    (src->type == GGML_TYPE_IQ2_XXS && backend_ctx->kernel_f16_dequant_cpu_iq2_xxs != nullptr) ||
+                                    (src->type == GGML_TYPE_IQ2_XS && backend_ctx->kernel_f16_dequant_cpu_iq2_xs != nullptr) ||
+                                    (src->type == GGML_TYPE_IQ2_S && backend_ctx->kernel_f16_dequant_cpu_iq2_s != nullptr);
+                    return (src->type == GGML_TYPE_Q4_1 || (q5 && op->op == GGML_OP_MUL_MAT)) &&
+                           !backend_ctx->disable_f16_matmul && !backend_ctx->self_check_failed &&
                            backend_ctx->kernel_mul_mm_f16_img != nullptr &&
                            ggml_cl_vendor_params_for(backend_ctx->gpu_family).f16_img_gemm;
                 }
@@ -37955,6 +38144,26 @@ static cl_mem ggml_cl_mma_scales_q6_K(ggml_backend_opencl_context * backend_ctx,
     return extra->d_mma;
 }
 
+// q5_K packs its sub-block scales and mins as q4_K does
+static cl_mem ggml_cl_mma_scales_q5_K(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
+    ggml_tensor_extra_cl_q5_K * extra = (ggml_tensor_extra_cl_q5_K *)t->extra;
+    cl_kernel kernel = backend_ctx->kernel_mma_q4_K_scales;
+    if (extra->dm_mma == nullptr && kernel != nullptr) {
+        cl_int err;
+        cl_ulong n_blk = ggml_nelements(t)/ggml_blck_size(t->type);
+        CL_CHECK((extra->dm_mma = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, n_blk*8*2*sizeof(cl_half), NULL, &err), err));
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra->s));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra->d));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra->dm));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extra->dm_mma));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &n_blk));
+        size_t global[] = { (size_t)CEIL_DIV(n_blk, 64)*64, 1, 1 };
+        size_t local[]  = { 64, 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global, local, t);
+    }
+    return extra->dm_mma;
+}
+
 static cl_kernel ggml_cl_f16_dequant_args(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, cl_mem args[5]) {
     for (int i = 0; i < 5; i++) {
         args[i] = nullptr;
@@ -37973,22 +38182,160 @@ static cl_kernel ggml_cl_f16_dequant_args(ggml_backend_opencl_context * backend_
             args[3] = extra0->m;
             return backend_ctx->kernel_f16_dequant_q4_1;
         }
+        case GGML_TYPE_Q5_0: {
+            ggml_tensor_extra_cl_q5_0 * extra0 = (ggml_tensor_extra_cl_q5_0 *)src0->extra;
+            args[0] = extra0->qs;
+            args[1] = extra0->qh;
+            args[2] = extra0->d;
+            return backend_ctx->kernel_f16_dequant_q5_0;
+        }
+        case GGML_TYPE_Q5_1: {
+            ggml_tensor_extra_cl_q5_1 * extra0 = (ggml_tensor_extra_cl_q5_1 *)src0->extra;
+            args[0] = extra0->qs;
+            args[1] = extra0->qh;
+            args[2] = extra0->d;
+            args[3] = extra0->m;
+            return backend_ctx->kernel_f16_dequant_q5_1;
+        }
         case GGML_TYPE_Q8_0: {
             ggml_tensor_extra_cl_q8_0 * extra0 = (ggml_tensor_extra_cl_q8_0 *)src0->extra;
             args[0] = extra0->q;
             args[2] = extra0->d;
             return backend_ctx->kernel_f16_dequant_q8_0;
         }
+        // the k-quants: the kernel that decodes the sub-block scales itself (kernel_f16_dequant_ks), else the one that reads
+        // them from a table of pre-multiplied f16 scales made per weight (one bit per weight, kept with the weight)
         case GGML_TYPE_Q4_K: {
             ggml_tensor_extra_cl_q4_K * extra0 = (ggml_tensor_extra_cl_q4_K *)src0->extra;
             args[0] = extra0->q;
+            if (backend_ctx->kernel_f16_dequant_ks_q4_K != nullptr) {
+                args[2] = extra0->s;
+                args[3] = extra0->d;
+                args[4] = extra0->dm;
+                return backend_ctx->kernel_f16_dequant_ks_q4_K;
+            }
             args[4] = ggml_cl_mma_scales_q4_K(backend_ctx, src0);
             return args[4] ? backend_ctx->kernel_f16_dequant_q4_K : nullptr;
+        }
+        case GGML_TYPE_Q5_K: {
+            ggml_tensor_extra_cl_q5_K * extra0 = (ggml_tensor_extra_cl_q5_K *)src0->extra;
+            if (backend_ctx->kernel_f16_dequant_q5_K == nullptr) {
+                return nullptr;
+            }
+            args[0] = extra0->q;
+            args[1] = extra0->qh;
+            if (backend_ctx->kernel_f16_dequant_ks_q5_K != nullptr) {
+                args[2] = extra0->s;
+                args[3] = extra0->d;
+                args[4] = extra0->dm;
+                return backend_ctx->kernel_f16_dequant_ks_q5_K;
+            }
+            args[4] = ggml_cl_mma_scales_q5_K(backend_ctx, src0);
+            return args[4] ? backend_ctx->kernel_f16_dequant_q5_K : nullptr;
+        }
+        case GGML_TYPE_IQ4_XS: {
+            ggml_tensor_extra_cl_iq4_xs * extra0 = (ggml_tensor_extra_cl_iq4_xs *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[1] = extra0->sl;
+            args[2] = extra0->d;
+            args[3] = extra0->sh;
+            return backend_ctx->kernel_f16_dequant_iq4_xs;
+        }
+        case GGML_TYPE_Q2_K: {
+            ggml_tensor_extra_cl_q2_K * extra0 = (ggml_tensor_extra_cl_q2_K *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[1] = extra0->sc;
+            args[2] = extra0->dm;
+            return backend_ctx->kernel_f16_dequant_q2_K;
+        }
+        case GGML_TYPE_Q3_K: {
+            ggml_tensor_extra_cl_q3_K * extra0 = (ggml_tensor_extra_cl_q3_K *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[1] = extra0->hm;
+            args[2] = extra0->d;
+            args[3] = extra0->sc;
+            return backend_ctx->kernel_f16_dequant_q3_K;
+        }
+        case GGML_TYPE_IQ3_XXS: {
+            ggml_tensor_extra_cl_iq3_xxs * extra0 = (ggml_tensor_extra_cl_iq3_xxs *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[1] = extra0->sas;
+            args[2] = extra0->d;
+            return backend_ctx->kernel_f16_dequant_iq3_xxs;
+        }
+        case GGML_TYPE_IQ3_S: {
+            ggml_tensor_extra_cl_iq3_s * extra0 = (ggml_tensor_extra_cl_iq3_s *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[1] = extra0->qh;
+            args[2] = extra0->d;
+            args[3] = extra0->sg;
+            args[4] = extra0->sc;
+            return backend_ctx->kernel_f16_dequant_iq3_s;
+        }
+        case GGML_TYPE_IQ2_XXS: {
+            ggml_tensor_extra_cl_iq2_xxs * extra0 = (ggml_tensor_extra_cl_iq2_xxs *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[1] = extra0->sas;
+            args[2] = extra0->d;
+            return backend_ctx->kernel_f16_dequant_iq2_xxs;
+        }
+        case GGML_TYPE_IQ2_XS: {
+            ggml_tensor_extra_cl_iq2_xs * extra0 = (ggml_tensor_extra_cl_iq2_xs *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[2] = extra0->d;
+            args[4] = extra0->sc;
+            return backend_ctx->kernel_f16_dequant_iq2_xs;
+        }
+        case GGML_TYPE_IQ2_S: {
+            ggml_tensor_extra_cl_iq2_s * extra0 = (ggml_tensor_extra_cl_iq2_s *)src0->extra;
+            if (extra0->noshuffle) {
+                return nullptr;
+            }
+            args[0] = extra0->qs;
+            args[1] = extra0->qh;
+            args[2] = extra0->d;
+            args[3] = extra0->sg;
+            args[4] = extra0->sc;
+            return backend_ctx->kernel_f16_dequant_iq2_s;
+        }
+        case GGML_TYPE_IQ4_NL: {
+            // the q4_0 layout (on Adreno, weights in its own layout are refused in ggml_cl_f16_img_supported)
+            ggml_tensor_extra_cl_iq4_nl * extra0 = (ggml_tensor_extra_cl_iq4_nl *)src0->extra;
+            args[0] = extra0->q;
+            args[2] = extra0->d;
+            return backend_ctx->kernel_f16_dequant_iq4_nl;
         }
         case GGML_TYPE_Q6_K: {
             ggml_tensor_extra_cl_q6_K * extra0 = (ggml_tensor_extra_cl_q6_K *)src0->extra;
             args[0] = extra0->ql;
             args[1] = extra0->qh;
+            if (backend_ctx->kernel_f16_dequant_ks_q6_K != nullptr) {
+                args[2] = extra0->s;
+                args[3] = extra0->d;
+                args[4] = extra0->d;
+                return backend_ctx->kernel_f16_dequant_ks_q6_K;
+            }
             args[4] = ggml_cl_mma_scales_q6_K(backend_ctx, src0);
             return args[4] ? backend_ctx->kernel_f16_dequant_q6_K : nullptr;
         }
@@ -38008,7 +38355,20 @@ static cl_kernel ggml_cl_f16_dequant_cpu_kernel(ggml_backend_opencl_context * ba
         *ils = 3;
     }
     if (!ggml_cl_in_cpu_repack(src0)) {
-        return src0->type == GGML_TYPE_Q4_1 && ggml_cl_cpu_layout(src0) ? backend_ctx->kernel_f16_dequant_cpu_q4_1 : nullptr;
+        if (!ggml_cl_cpu_layout(src0)) {
+            return nullptr;
+        }
+        return src0->type == GGML_TYPE_Q4_1   ? backend_ctx->kernel_f16_dequant_cpu_q4_1 :
+               src0->type == GGML_TYPE_Q5_0   ? backend_ctx->kernel_f16_dequant_cpu_q5_0 :
+               src0->type == GGML_TYPE_Q5_1   ? backend_ctx->kernel_f16_dequant_cpu_q5_1 :
+               src0->type == GGML_TYPE_IQ4_XS ? backend_ctx->kernel_f16_dequant_cpu_iq4_xs :
+               src0->type == GGML_TYPE_Q2_K    ? backend_ctx->kernel_f16_dequant_cpu_q2_K :
+               src0->type == GGML_TYPE_Q3_K    ? backend_ctx->kernel_f16_dequant_cpu_q3_K :
+               src0->type == GGML_TYPE_IQ3_XXS ? backend_ctx->kernel_f16_dequant_cpu_iq3_xxs :
+               src0->type == GGML_TYPE_IQ3_S   ? backend_ctx->kernel_f16_dequant_cpu_iq3_s :
+               src0->type == GGML_TYPE_IQ2_XXS ? backend_ctx->kernel_f16_dequant_cpu_iq2_xxs :
+               src0->type == GGML_TYPE_IQ2_XS  ? backend_ctx->kernel_f16_dequant_cpu_iq2_xs :
+               src0->type == GGML_TYPE_IQ2_S   ? backend_ctx->kernel_f16_dequant_cpu_iq2_s : nullptr;
     }
     int64_t nrows = 0;
     int64_t interleave = 0;
@@ -38021,8 +38381,10 @@ static cl_kernel ggml_cl_f16_dequant_cpu_kernel(ggml_backend_opencl_context * ba
     }
     switch (src0->type) {
         case GGML_TYPE_Q4_0: return nrows == 4 ? backend_ctx->kernel_f16_dequant_cpu_q4_0 : nullptr;
+        case GGML_TYPE_IQ4_NL: return nrows == 4 ? backend_ctx->kernel_f16_dequant_cpu_iq4_nl : nullptr;
         case GGML_TYPE_Q8_0: return nrows == 4 ? backend_ctx->kernel_f16_dequant_cpu_q8_0 : nullptr;
         case GGML_TYPE_Q4_K: return nrows == 8 ? backend_ctx->kernel_f16_dequant_cpu_q4_K : nullptr;
+        case GGML_TYPE_Q5_K: return nrows == 8 ? backend_ctx->kernel_f16_dequant_cpu_q5_K : nullptr;
         case GGML_TYPE_Q6_K: return nrows == 8 ? backend_ctx->kernel_f16_dequant_cpu_q6_K : nullptr;
         default:             return nullptr;
     }
@@ -38134,8 +38496,9 @@ static void ggml_cl_f16_img_dequant(ggml_backend_opencl_context * backend_ctx, c
                                     const ggml_tensor * t) {
     const int k = src0->ne[0];
     const cl_ulong dst_off = (cl_ulong)dst_row*(k/4);
-    size_t global[] = { (size_t)CEIL_DIV(rows/4, 16)*16, (size_t)CEIL_DIV(k/32, 4)*4 };
-    size_t local[]  = { 16, 4 };
+    size_t global[2];
+    size_t local[2];
+    ggml_cl_f16_dq_range(src0->type, rows, k, global, local);
     if (ggml_cl_cpu_layout(src0)) {
         int       ils     = 3;
         cl_kernel dequant = ggml_cl_f16_dequant_cpu_kernel(backend_ctx, src0, &ils);
