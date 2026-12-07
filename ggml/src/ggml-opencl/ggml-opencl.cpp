@@ -1037,6 +1037,9 @@ struct ggml_backend_opencl_context {
               kernel_geglu_erf_f16, kernel_geglu_quick_f16;
     cl_kernel kernel_norm, kernel_norm_mul_add;
     cl_kernel kernel_rms_norm, kernel_rms_norm_mul;
+    cl_kernel kernel_rms_norm_scale2 = nullptr;            // RMS_NORM + SCALE of one or two tensors (gated delta net q and k)
+    cl_kernel kernel_add_softplus_mul_row_f32_4 = nullptr; // ADD of a row + SOFTPLUS + MUL by a row (gated delta net gate)
+    cl_kernel kernel_silu_mul_f32_4 = nullptr;             // SILU + MUL by it
     cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
     cl_kernel kernel_l2_norm_f32;
     cl_kernel kernel_group_norm, kernel_group_norm_mul_add;
@@ -5674,6 +5677,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK((backend_ctx->kernel_rms_norm     = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm", &err), err));
         CL_CHECK((backend_ctx->kernel_rms_norm_mul = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul", &err), err));
         CL_CHECK((backend_ctx->kernel_rms_norm_mul_add = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_add", &err), err));
+        CL_CHECK((backend_ctx->kernel_rms_norm_scale2 = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_scale2", &err), err));
         GGML_LOG_CONT(".");
     }
 
@@ -5764,6 +5768,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 
         CL_CHECK((backend_ctx->kernel_silu   = clCreateKernel(backend_ctx->program_silu, "kernel_silu", &err), err));
         CL_CHECK((backend_ctx->kernel_silu_4 = clCreateKernel(backend_ctx->program_silu, "kernel_silu_4", &err), err));
+        CL_CHECK((backend_ctx->kernel_silu_mul_f32_4 = clCreateKernel(backend_ctx->program_silu, "kernel_silu_mul_f32_4", &err), err));
         CL_CHECK((backend_ctx->kernel_silu_nc = clCreateKernel(backend_ctx->program_silu, "kernel_silu_nc", &err), err));
         CL_CHECK((backend_ctx->kernel_silu_f16    = clCreateKernel(backend_ctx->program_silu, "kernel_silu_f16", &err), err));
         CL_CHECK((backend_ctx->kernel_silu_f16_4  = clCreateKernel(backend_ctx->program_silu, "kernel_silu_f16_4", &err), err));
@@ -6264,6 +6269,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->kernel_softplus_f32    = clCreateKernel(prog, "kernel_softplus_f32", &err), err));
         CL_CHECK((backend_ctx->kernel_softplus_f32_4  = clCreateKernel(prog, "kernel_softplus_f32_4", &err), err));
+        CL_CHECK((backend_ctx->kernel_add_softplus_mul_row_f32_4 = clCreateKernel(prog, "kernel_add_softplus_mul_row_f32_4", &err), err));
         CL_CHECK((backend_ctx->kernel_softplus_f32_nc = clCreateKernel(prog, "kernel_softplus_f32_nc", &err), err));
         CL_CHECK((backend_ctx->kernel_softplus_f16    = clCreateKernel(prog, "kernel_softplus_f16", &err), err));
         CL_CHECK((backend_ctx->kernel_softplus_f16_4  = clCreateKernel(prog, "kernel_softplus_f16_4", &err), err));
@@ -14025,6 +14031,314 @@ static void ggml_cl_upload_release(ggml_cl_uploads & up) {
     }
 }
 
+// uses of a tensor in the whole graph (views count as uses of their source); 0 if the graph does not have it
+static int32_t ggml_cl_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, pos) || cgraph->visited_hash_set.keys[pos] != t) {
+        return 0;
+    }
+    return cgraph->use_counts[pos];
+}
+
+// the next node from j on that the graph loop computes (skipping views and empty nodes), or n_nodes
+static int ggml_cl_next_run_node(const ggml_cgraph * cgraph, int j) {
+    for (; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_is_empty(n) || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_VIEW ||
+            n->op == GGML_OP_PERMUTE || n->op == GGML_OP_NONE || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        break;
+    }
+    return j;
+}
+
+// true if x and y are the same f32 elements in the same order: same memory and offset, and the strides given match
+static bool ggml_cl_same_mem(const ggml_tensor * x, const ggml_tensor * y) {
+    cl_mem mx, my;
+    cl_ulong ox, oy;
+    ggml_cl_tensor_mem(x, &mx, &ox);
+    ggml_cl_tensor_mem(y, &my, &oy);
+    return mx == my && ox == oy;
+}
+
+// t is in OpenCL memory of this backend (a device buffer or a host allocation it maps)
+static bool ggml_cl_has_mem(const ggml_tensor * t) {
+    return ggml_cl_host_alloc_of(t) != nullptr || (t->extra != nullptr && !ggml_cl_in_cpu_repack(t));
+}
+
+// the offset of t in its OpenCL memory is a multiple of 16 (whole float4 from the start)
+static bool ggml_cl_mem_aligned16(const ggml_tensor * t) {
+    cl_mem m;
+    cl_ulong o;
+    ggml_cl_tensor_mem(t, &m, &o);
+    return o % 16 == 0;
+}
+
+// RMS_NORM of x at node i and SCALE of it as the next node the loop computes (ggml_scale(ggml_rms_norm(x, eps), s)), in
+// the form kernel_rms_norm_scale2 takes: f32 rows of whole float4 at 16-byte aligned addresses, the RMS_NORM output used
+// only by the SCALE, a contiguous SCALE output. Returns the index of the SCALE, or -1.
+static int ggml_cl_rms_scale_at(const ggml_cgraph * cgraph, int i) {
+    if (i >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * rms = cgraph->nodes[i];
+    if (rms->op != GGML_OP_RMS_NORM || rms->type != GGML_TYPE_F32 || (rms->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        ggml_cl_use_count(cgraph, rms) != 1) {
+        return -1;
+    }
+    const int j = ggml_cl_next_run_node(cgraph, i + 1);
+    if (j >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * sc = cgraph->nodes[j];
+    const ggml_tensor * x  = rms->src[0];
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != rms || sc->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(sc, x) || !ggml_is_contiguous(sc) || x->ne[0] % 4 != 0 || x->nb[0] != sizeof(float) ||
+        x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 || x->nb[3] % 16 != 0 || !ggml_cl_has_mem(x) || !ggml_cl_has_mem(sc) ||
+        !ggml_cl_mem_aligned16(x) || !ggml_cl_mem_aligned16(sc)) {
+        return -1;
+    }
+    return j;
+}
+
+// The l2 norms of q and k in a gated delta net layer: RMS_NORM and SCALE at node_idx and the next node the loop computes,
+// and the same for a second tensor of the same shape and strides when its RMS_NORM is the next node after that. Runs them
+// as kernel_rms_norm_scale2, which has the arithmetic of the kernels of the unfused nodes (kernel_rms_norm, then
+// kernel_scale_f32_4), and returns the index of the last node taken, or -1 (nothing run).
+static int ggml_cl_rms_norm_scale(ggml_backend_t backend, const ggml_cgraph * cgraph, int node_idx) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    if (backend_ctx->kernel_rms_norm_scale2 == nullptr) {
+        return -1;
+    }
+    const int j0 = ggml_cl_rms_scale_at(cgraph, node_idx);
+    if (j0 < 0) {
+        return -1;
+    }
+    const ggml_tensor * r0 = cgraph->nodes[node_idx];
+    const ggml_tensor * x0 = r0->src[0];
+    const ggml_tensor * s0 = cgraph->nodes[j0];
+    // a work-group reads its rows of x again after the sum: the outputs must not overlap any input
+    if (ggml_cl_tensors_overlap(s0, x0)) {
+        return -1;
+    }
+    const ggml_tensor * r1 = nullptr;
+    const ggml_tensor * x1 = nullptr;
+    const ggml_tensor * s1 = nullptr;
+    int last = j0;
+    {
+        const int i1 = ggml_cl_next_run_node(cgraph, j0 + 1);
+        const int j1 = ggml_cl_rms_scale_at(cgraph, i1);
+        if (j1 >= 0) {
+            const ggml_tensor * r = cgraph->nodes[i1];
+            const ggml_tensor * x = r->src[0];
+            const ggml_tensor * s = cgraph->nodes[j1];
+            if (ggml_are_same_shape(x0, x) && x0->nb[1] == x->nb[1] && x0->nb[2] == x->nb[2] && x0->nb[3] == x->nb[3] &&
+                !ggml_cl_tensors_overlap(s, x0) && !ggml_cl_tensors_overlap(s, x) && !ggml_cl_tensors_overlap(s0, x) &&
+                !ggml_cl_tensors_overlap(s, s0)) {
+                r1 = r; x1 = x; s1 = s;
+                last = j1;
+            }
+        }
+    }
+    const int nt = s1 ? 2 : 1;
+    if (!s1) {
+        r1 = r0; x1 = x0; s1 = s0;
+    }
+
+    float eps0, eps1;
+    memcpy(&eps0, r0->op_params, sizeof(float));
+    memcpy(&eps1, r1->op_params, sizeof(float));
+    const float sc0 = ggml_get_op_params_f32(s0, 0), b0 = ggml_get_op_params_f32(s0, 1);
+    const float sc1 = ggml_get_op_params_f32(s1, 0), b1 = ggml_get_op_params_f32(s1, 1);
+
+    const int ne00 = x0->ne[0];
+    const int ne01 = x0->ne[1];
+    const int ne02 = x0->ne[2];
+    const int ne03 = x0->ne[3];
+    const cl_ulong nb01 = x0->nb[1], nb02 = x0->nb[2], nb03 = x0->nb[3];
+
+    // the work-group size and subgroup size of ggml_cl_rms_norm
+    const int nth = 64;
+    size_t sgs;
+    if (backend_ctx->gpu_family == ADRENO) {
+        sgs = 64;
+    } else if (backend_ctx->gpu_family == INTEL) {
+        sgs = 32;
+    } else {
+        sgs = 16;
+    }
+
+    cl_mem m_x0, m_x1, m_s0, m_s1;
+    cl_ulong o_x0, o_x1, o_s0, o_s1;
+    ggml_cl_tensor_mem(x0, &m_x0, &o_x0);
+    ggml_cl_tensor_mem(x1, &m_x1, &o_x1);
+    ggml_cl_tensor_mem(s0, &m_s0, &o_s0);
+    ggml_cl_tensor_mem(s1, &m_s1, &o_s1);
+    const int zero = 0;
+
+    cl_kernel k = backend_ctx->kernel_rms_norm_scale2;
+    CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &m_x0));
+    CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &o_x0));
+    CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &m_x1));
+    CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &o_x1));
+    CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_mem),   &m_s0));
+    CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), &o_s0));
+    CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_mem),   &m_s1));
+    CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &o_s1));
+    CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(k,  9, sizeof(int),      &ne01));
+    CL_CHECK(clSetKernelArg(k, 10, sizeof(int),      &ne02));
+    CL_CHECK(clSetKernelArg(k, 11, sizeof(int),      &ne03));
+    CL_CHECK(clSetKernelArg(k, 12, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(k, 13, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(k, 14, sizeof(cl_ulong), &nb03));
+    CL_CHECK(clSetKernelArg(k, 15, sizeof(float),    &eps0));
+    CL_CHECK(clSetKernelArg(k, 16, sizeof(float),    &sc0));
+    CL_CHECK(clSetKernelArg(k, 17, sizeof(float),    &b0));
+    CL_CHECK(clSetKernelArg(k, 18, sizeof(float),    &eps1));
+    CL_CHECK(clSetKernelArg(k, 19, sizeof(float),    &sc1));
+    CL_CHECK(clSetKernelArg(k, 20, sizeof(float),    &b1));
+    CL_CHECK(clSetKernelArg(k, 21, sizeof(int),      &zero));
+    CL_CHECK(clSetKernelArg(k, 22, sizeof(float)*nth/sgs, NULL));
+
+    size_t gws[] = {(size_t) ne01*nth, (size_t) ne02, (size_t) ne03*nt};
+    size_t lws[] = {(size_t) nth, 1, 1};
+    backend_ctx->enqueue_ndrange_kernel(k, 3, gws, lws, const_cast<ggml_tensor *>(s1));
+    return last;
+}
+
+// The gate of a gated delta net layer: ADD of a row at node_idx, SOFTPLUS and MUL by a row as the next nodes the loop
+// computes (softplus(alpha + dt_bias) * a). Runs them as kernel_add_softplus_mul_row_f32_4, which has the arithmetic of the
+// kernels of the unfused nodes (kernel_add_row, kernel_softplus_f32_4, kernel_mul_row), and returns the index of the MUL,
+// or -1 (nothing run).
+static int ggml_cl_add_softplus_mul(ggml_backend_t backend, const ggml_cgraph * cgraph, int node_idx) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * add = cgraph->nodes[node_idx];
+    if (backend_ctx->kernel_add_softplus_mul_row_f32_4 == nullptr || add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 ||
+        (add->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cl_use_count(cgraph, add) != 1) {
+        return -1;
+    }
+    const int j = ggml_cl_next_run_node(cgraph, node_idx + 1);
+    if (j >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * sp = cgraph->nodes[j];
+    if (sp->op != GGML_OP_UNARY || ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || sp->src[0] != add ||
+        sp->type != GGML_TYPE_F32 || (sp->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cl_use_count(cgraph, sp) != 1) {
+        return -1;
+    }
+    const int k = ggml_cl_next_run_node(cgraph, j + 1);
+    if (k >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * mul = cgraph->nodes[k];
+    if (mul->op != GGML_OP_MUL || mul->src[0] != sp || mul->type != GGML_TYPE_F32) {
+        return -1;
+    }
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    const ggml_tensor * m = mul->src[1];
+    const int64_t ne0 = a->ne[0];
+    // the kernels of the unfused nodes: kernel_add_row (a contiguous, b a contiguous row), kernel_softplus_f32_4 (contiguous,
+    // whole float4), kernel_mul_row (m a contiguous row); here both rows have ne0 values
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F32 || ne0 % 4 != 0 ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(m) || !ggml_is_contiguous(add) ||
+        !ggml_is_contiguous(sp) || !ggml_is_contiguous(mul) || ggml_nelements(b) != ne0 || ggml_nelements(m) != ne0 ||
+        !ggml_are_same_shape(add, a) || !ggml_are_same_shape(mul, a) ||
+        !ggml_cl_has_mem(a) || !ggml_cl_has_mem(b) || !ggml_cl_has_mem(m) || !ggml_cl_has_mem(mul) ||
+        !ggml_cl_mem_aligned16(a) || !ggml_cl_mem_aligned16(b) || !ggml_cl_mem_aligned16(m) || !ggml_cl_mem_aligned16(mul)) {
+        return -1;
+    }
+    // a work-item reads its own float4 of a before it writes it: the output may be a itself; no other overlap
+    if ((ggml_cl_tensors_overlap(mul, a) && !ggml_cl_same_mem(mul, a)) || ggml_cl_tensors_overlap(mul, b) ||
+        ggml_cl_tensors_overlap(mul, m)) {
+        return -1;
+    }
+
+    cl_mem m_a, m_b, m_m, m_d;
+    cl_ulong o_a, o_b, o_m, o_d;
+    ggml_cl_tensor_mem(a, &m_a, &o_a);
+    ggml_cl_tensor_mem(b, &m_b, &o_b);
+    ggml_cl_tensor_mem(m, &m_m, &o_m);
+    ggml_cl_tensor_mem(mul, &m_d, &o_d);
+    const int ne4 = (int) (ne0/4);
+
+    cl_kernel kr = backend_ctx->kernel_add_softplus_mul_row_f32_4;
+    CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &m_a));
+    CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_ulong), &o_a));
+    CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_mem),   &m_b));
+    CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_ulong), &o_b));
+    CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_mem),   &m_m));
+    CL_CHECK(clSetKernelArg(kr, 5, sizeof(cl_ulong), &o_m));
+    CL_CHECK(clSetKernelArg(kr, 6, sizeof(cl_mem),   &m_d));
+    CL_CHECK(clSetKernelArg(kr, 7, sizeof(cl_ulong), &o_d));
+    CL_CHECK(clSetKernelArg(kr, 8, sizeof(int),      &ne4));
+
+    const size_t n = (size_t) ggml_nelements(a)/4;
+    size_t gws[] = {n, 1, 1};
+    size_t lws[] = {64, 1, 1};
+    backend_ctx->enqueue_ndrange_kernel(kr, 1, gws, n % 64 != 0 && !backend_ctx->non_uniform_workgroups ? nullptr : lws,
+                                        const_cast<ggml_tensor *>(mul));
+    return k;
+}
+
+// SILU of z at node_idx and the MUL of g by it as the next node the loop computes (the gated output of a gated delta net
+// layer, g * silu(z)). Runs them as kernel_silu_mul_f32_4, which has the arithmetic of the kernels of the unfused nodes
+// (kernel_silu_4, then one fp32 product in kernel_mul or kernel_mul_row), and returns the index of the MUL, or -1.
+static int ggml_cl_silu_mul(ggml_backend_t backend, const ggml_cgraph * cgraph, int node_idx) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * silu = cgraph->nodes[node_idx];
+    if (backend_ctx->kernel_silu_mul_f32_4 == nullptr || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        silu->type != GGML_TYPE_F32 || (silu->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cl_use_count(cgraph, silu) != 1) {
+        return -1;
+    }
+    const int k = ggml_cl_next_run_node(cgraph, node_idx + 1);
+    if (k >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * mul = cgraph->nodes[k];
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || (mul->src[0] == silu) == (mul->src[1] == silu)) {
+        return -1;
+    }
+    const ggml_tensor * z = silu->src[0];
+    const ggml_tensor * g = mul->src[0] == silu ? mul->src[1] : mul->src[0];
+    // kernel_silu_4: z and its output contiguous, whole float4; the MUL: g of the same shape (no broadcast)
+    if (z->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || ggml_nelements(z) % 4 != 0 || !ggml_is_contiguous(z) ||
+        !ggml_is_contiguous(silu) || !ggml_is_contiguous(g) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(g, z) ||
+        !ggml_are_same_shape(mul, z) || !ggml_cl_has_mem(z) || !ggml_cl_has_mem(g) || !ggml_cl_has_mem(mul) ||
+        !ggml_cl_mem_aligned16(z) || !ggml_cl_mem_aligned16(g) || !ggml_cl_mem_aligned16(mul)) {
+        return -1;
+    }
+    // a work-item reads its own float4 of z and g before it writes it: the output may be either of them; no other overlap
+    if ((ggml_cl_tensors_overlap(mul, z) && !ggml_cl_same_mem(mul, z)) || (ggml_cl_tensors_overlap(mul, g) && !ggml_cl_same_mem(mul, g))) {
+        return -1;
+    }
+
+    cl_mem m_z, m_g, m_d;
+    cl_ulong o_z, o_g, o_d;
+    ggml_cl_tensor_mem(z, &m_z, &o_z);
+    ggml_cl_tensor_mem(g, &m_g, &o_g);
+    ggml_cl_tensor_mem(mul, &m_d, &o_d);
+    const int zero = 0;
+
+    cl_kernel kr = backend_ctx->kernel_silu_mul_f32_4;
+    CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &m_z));
+    CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_ulong), &o_z));
+    CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_mem),   &m_g));
+    CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_ulong), &o_g));
+    CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_mem),   &m_d));
+    CL_CHECK(clSetKernelArg(kr, 5, sizeof(cl_ulong), &o_d));
+    CL_CHECK(clSetKernelArg(kr, 6, sizeof(int),      &zero));
+
+    const size_t n = (size_t) ggml_nelements(z)/4;
+    size_t gws[] = {n, 1, 1};
+    size_t lws[] = {64, 1, 1};
+    backend_ctx->enqueue_ndrange_kernel(kr, 1, gws, n % 64 != 0 && !backend_ctx->non_uniform_workgroups ? nullptr : lws,
+                                        const_cast<ggml_tensor *>(mul));
+    return k;
+}
+
 static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
 
 // a graph that uses host memory returns when it has finished, with the memory mapped for the CPU again
@@ -14120,6 +14434,21 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
 
         if (ggml_cl_attn_prompt_node(backend, cgraph, i, attn_skip)) {
             continue;
+        }
+
+        if (!backend_ctx->disable_fusion) {
+            int last = -1;
+            if (node->op == GGML_OP_RMS_NORM) {
+                last = ggml_cl_rms_norm_scale(backend, cgraph, i);
+            } else if (node->op == GGML_OP_ADD) {
+                last = ggml_cl_add_softplus_mul(backend, cgraph, i);
+            } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
+                last = ggml_cl_silu_mul(backend, cgraph, i);
+            }
+            if (last >= 0) {
+                i = last;
+                continue;
+            }
         }
 
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
