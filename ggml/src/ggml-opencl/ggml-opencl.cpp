@@ -1343,11 +1343,14 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_upscale;
     cl_kernel kernel_upscale_bilinear;
     cl_kernel kernel_concat_b1, kernel_concat_b2, kernel_concat_b4, kernel_concat_b8, kernel_concat_b4_pack;
+    cl_kernel kernel_concat_b4_tr = nullptr;            // dim 0, transposed src1: 16 x 16 local-memory tile
     cl_kernel kernel_conv_2d_f16;
     cl_kernel kernel_conv_2d_f32;
     cl_kernel kernel_conv_2d_f16_f32;
     cl_kernel kernel_conv2d_dw_f32_f32, kernel_conv2d_dwf16_f32;
     cl_kernel kernel_ssm_conv_f32_f32, kernel_ssm_conv_f32_f32_4;
+    cl_kernel kernel_ssm_conv_f32_f32_4_tile = nullptr; // 4-wide kernel, prompts: 16 channels x 64 tokens per work-group
+    cl_kernel kernel_ssm_conv_cat_dec = nullptr;        // one token: CONCAT + state CPY + SSM_CONV (+ SILU), ggml_cl_conv_dec
     // [size_idx][kda][tgpp][replay] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
     // tgpp 0 = TG variant (COLS_PER_LANE_GROUP=1), tgpp 1 = prefill variant (COLS_PER_LANE_GROUP=4).
     cl_kernel kernel_gated_delta_net_f32[4][2][2][2] = {};
@@ -6342,6 +6345,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK((backend_ctx->kernel_concat_b4 = clCreateKernel(prog, "kernel_concat_b4", &err), err));
         CL_CHECK((backend_ctx->kernel_concat_b8 = clCreateKernel(prog, "kernel_concat_b8", &err), err));
         CL_CHECK((backend_ctx->kernel_concat_b4_pack = clCreateKernel(prog, "kernel_concat_b4_pack", &err), err));
+        CL_CHECK((backend_ctx->kernel_concat_b4_tr = clCreateKernel(prog, "kernel_concat_b4_tr", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -6467,6 +6471,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 
         CL_CHECK((backend_ctx->kernel_ssm_conv_f32_f32   = clCreateKernel(prog, "kernel_ssm_conv_f32_f32", &err), err));
         CL_CHECK((backend_ctx->kernel_ssm_conv_f32_f32_4 = clCreateKernel(prog, "kernel_ssm_conv_f32_f32_4", &err), err));
+        CL_CHECK((backend_ctx->kernel_ssm_conv_f32_f32_4_tile = clCreateKernel(prog, "kernel_ssm_conv_f32_f32_4_tile", &err), err));
+        CL_CHECK((backend_ctx->kernel_ssm_conv_cat_dec = clCreateKernel(prog, "kernel_ssm_conv_cat_dec", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -14138,6 +14144,138 @@ static bool ggml_cl_same_mem(const ggml_tensor * x, const ggml_tensor * y) {
     return mx == my && ox == oy;
 }
 
+// One token of the short conv: CONCAT(state, transpose(x), dim 0) at node_idx, then (optionally) the CPY of its last
+// d_conv - 1 columns into the cache, SSM_CONV (d_conv 4) of it and (optionally) SILU of that, as the next nodes the loop
+// computes. Runs them as one kernel and returns the index of the last node taken, or -1 (nothing run).
+static int ggml_cl_conv_dec(ggml_backend_t backend, const ggml_cgraph * cgraph, int node_idx) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * cat = cgraph->nodes[node_idx];
+    if (backend_ctx->kernel_ssm_conv_cat_dec == nullptr || cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 ||
+        cat->type != GGML_TYPE_F32 || (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || cat->ne[0] != 4 || cat->ne[3] != 1 ||
+        cat->ne[1] % 4 != 0 || !ggml_is_contiguous(cat)) {
+        return -1;
+    }
+    const ggml_tensor * st = cat->src[0];
+    const ggml_tensor * xt = cat->src[1];
+    if (st->type != GGML_TYPE_F32 || xt->type != GGML_TYPE_F32 || st->ne[0] != 3 || xt->ne[0] != 1 || st->nb[0] != sizeof(float)) {
+        return -1;
+    }
+    const int64_t C   = cat->ne[1];
+    const int64_t n_s = cat->ne[2];
+
+    int j = ggml_cl_next_run_node(cgraph, node_idx + 1);
+    const ggml_tensor * cpy = nullptr;
+    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CPY) {
+        cpy = cgraph->nodes[j];
+        const ggml_tensor * last = cpy->src[0];
+        const ggml_tensor * cd   = cpy->src[1];
+        if ((cpy->flags & GGML_TENSOR_FLAG_OUTPUT) || last->op != GGML_OP_VIEW || last->view_src != cat ||
+            last->view_offs != sizeof(float) || last->ne[0] != 3 || last->ne[1] != C || last->ne[2] != n_s ||
+            last->nb[1] != cat->nb[1] || last->nb[2] != cat->nb[2] || ggml_cl_use_count(cgraph, last) != 1 ||
+            cd->type != GGML_TYPE_F32 || ggml_nelements(cd) != 3*C*n_s || cd->ne[0] != 3*C || cd->nb[0] != sizeof(float) ||
+            (n_s > 1 && cd->ne[1] != n_s)) {
+            return -1;
+        }
+        j = ggml_cl_next_run_node(cgraph, j + 1);
+    }
+    if (j >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * conv = cgraph->nodes[j];
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != cat || conv->type != GGML_TYPE_F32 || !ggml_is_contiguous(conv) ||
+        conv->ne[0] != C || conv->ne[1] != 1 || conv->ne[2] != n_s) {
+        return -1;
+    }
+    const ggml_tensor * w = conv->src[1];
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || w->nb[0] != sizeof(float)) {
+        return -1;
+    }
+    // nothing else reads the concat result: it is not written
+    if (ggml_cl_use_count(cgraph, cat) != (cpy ? 2 : 1)) {
+        return -1;
+    }
+    int last_idx = j;
+    const ggml_tensor * silu = nullptr;
+    {
+        const int k = ggml_cl_next_run_node(cgraph, j + 1);
+        if (k < cgraph->n_nodes && !(conv->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_cl_use_count(cgraph, conv) == 1) {
+            const ggml_tensor * u = cgraph->nodes[k];
+            if (u->op == GGML_OP_UNARY && ggml_get_unary_op(u) == GGML_UNARY_OP_SILU && u->src[0] == conv &&
+                u->type == GGML_TYPE_F32 && ggml_is_contiguous(u) && ggml_are_same_shape(u, conv)) {
+                silu = u;
+                last_idx = k;
+            }
+        }
+    }
+    const ggml_tensor * out = silu ? silu : conv;
+
+    // a work-item reads its own channels before it writes them: the cache rows may be the state itself, and the output
+    // may be x itself (same elements in the same order); no other overlap
+    if (cpy) {
+        const ggml_tensor * cd = cpy->src[1];
+        if (ggml_cl_tensors_overlap(st, cd) &&
+            !(ggml_cl_same_mem(st, cd) && st->nb[1] == 3*sizeof(float) && (n_s == 1 || st->nb[2] == cd->nb[1]))) {
+            return -1;
+        }
+        if (ggml_cl_tensors_overlap(xt, cd) || ggml_cl_tensors_overlap(w, cd) || ggml_cl_tensors_overlap(out, cd)) {
+            return -1;
+        }
+    }
+    if (ggml_cl_tensors_overlap(xt, out) &&
+        !(ggml_cl_same_mem(xt, out) && xt->nb[1] == sizeof(float) && (n_s == 1 || xt->nb[2] == out->nb[2]))) {
+        return -1;
+    }
+    if (ggml_cl_tensors_overlap(st, out) || ggml_cl_tensors_overlap(w, out)) {
+        return -1;
+    }
+
+    cl_mem m_st, m_x, m_w, m_c, m_o;
+    cl_ulong o_st, o_x, o_w, o_c, o_o;
+    ggml_cl_tensor_mem(st, &m_st, &o_st);
+    ggml_cl_tensor_mem(xt, &m_x, &o_x);
+    ggml_cl_tensor_mem(w, &m_w, &o_w);
+    ggml_cl_tensor_mem(out, &m_o, &o_o);
+    cl_ulong nbc1 = 0;
+    if (cpy) {
+        ggml_cl_tensor_mem(cpy->src[1], &m_c, &o_c);
+        nbc1 = cpy->src[1]->nb[1];
+    } else {
+        m_c = m_o; o_c = o_o;
+    }
+    const cl_ulong nbs1 = st->nb[1], nbs2 = st->nb[2], nbx1 = xt->nb[1], nbx2 = xt->nb[2], nbw1 = w->nb[1], nbo2 = out->nb[2];
+    const int n_c4  = (int) (C/4);
+    const int flags = (cpy ? 1 : 0) | (silu ? 4 : 2);
+
+    cl_kernel k = backend_ctx->kernel_ssm_conv_cat_dec;
+    CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &m_st));
+    CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &o_st));
+    CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_ulong), &nbs1));
+    CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &nbs2));
+    CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_mem),   &m_x));
+    CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), &o_x));
+    CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_ulong), &nbx1));
+    CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &nbx2));
+    CL_CHECK(clSetKernelArg(k,  8, sizeof(cl_mem),   &m_w));
+    CL_CHECK(clSetKernelArg(k,  9, sizeof(cl_ulong), &o_w));
+    CL_CHECK(clSetKernelArg(k, 10, sizeof(cl_ulong), &nbw1));
+    CL_CHECK(clSetKernelArg(k, 11, sizeof(cl_mem),   &m_c));
+    CL_CHECK(clSetKernelArg(k, 12, sizeof(cl_ulong), &o_c));
+    CL_CHECK(clSetKernelArg(k, 13, sizeof(cl_ulong), &nbc1));
+    CL_CHECK(clSetKernelArg(k, 14, sizeof(cl_mem),   &m_o));
+    CL_CHECK(clSetKernelArg(k, 15, sizeof(cl_ulong), &o_o));
+    CL_CHECK(clSetKernelArg(k, 16, sizeof(cl_ulong), &nbo2));
+    CL_CHECK(clSetKernelArg(k, 17, sizeof(cl_mem),   &m_o));
+    CL_CHECK(clSetKernelArg(k, 18, sizeof(cl_ulong), &o_o));
+    CL_CHECK(clSetKernelArg(k, 19, sizeof(cl_ulong), &nbo2));
+    CL_CHECK(clSetKernelArg(k, 20, sizeof(int),      &n_c4));
+    CL_CHECK(clSetKernelArg(k, 21, sizeof(int),      &flags));
+    size_t gws[] = {(size_t) (n_c4 + 63)/64*64, (size_t) n_s, 1};
+    size_t lws[] = {64, 1, 1};
+    backend_ctx->enqueue_ndrange_kernel(k, 3, gws, lws, const_cast<ggml_tensor *>(out));
+    return last_idx;
+}
+
+
 // t is in OpenCL memory of this backend (a device buffer or a host allocation it maps)
 static bool ggml_cl_has_mem(const ggml_tensor * t) {
     return ggml_cl_host_alloc_of(t) != nullptr || (t->extra != nullptr && !ggml_cl_in_cpu_repack(t));
@@ -14510,6 +14648,14 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
 
         if (ggml_cl_attn_prompt_node(backend, cgraph, i, attn_skip)) {
             continue;
+        }
+
+        if (!backend_ctx->disable_fusion && node->op == GGML_OP_CONCAT) {
+            const int last = ggml_cl_conv_dec(backend, cgraph, i);
+            if (last >= 0) {
+                i = last;
+                continue;
+            }
         }
 
         if (!backend_ctx->disable_fusion) {
@@ -26024,6 +26170,31 @@ static void ggml_cl_ssm_conv(ggml_backend_t backend, const ggml_tensor * src0, c
         kernel = backend_ctx->kernel_ssm_conv_f32_f32_4;
     }
 
+    // prompts with a 4-wide kernel and a contiguous time axis: 16 channels x 64 tokens per work-group through local
+    // memory (the kernel above reads one time row per work-item, a row of stride apart)
+    if (ne10 == 4 && nb00 == sizeof(float) && ne1 >= 16 && backend_ctx->kernel_ssm_conv_f32_f32_4_tile != nullptr &&
+        backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_ssm_conv_f32_f32_4_tile) >= 256) {
+        cl_kernel kt = backend_ctx->kernel_ssm_conv_f32_f32_4_tile;
+        CL_CHECK(clSetKernelArg(kt,  0, sizeof(cl_mem),   &extra0->data_device));
+        CL_CHECK(clSetKernelArg(kt,  1, sizeof(cl_ulong), &offset0));
+        CL_CHECK(clSetKernelArg(kt,  2, sizeof(cl_mem),   &extra1->data_device));
+        CL_CHECK(clSetKernelArg(kt,  3, sizeof(cl_ulong), &offset1));
+        CL_CHECK(clSetKernelArg(kt,  4, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kt,  5, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kt,  6, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kt,  7, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kt,  8, sizeof(cl_ulong), &nb11));
+        CL_CHECK(clSetKernelArg(kt,  9, sizeof(cl_ulong), &nb0));
+        CL_CHECK(clSetKernelArg(kt, 10, sizeof(cl_ulong), &nb1));
+        CL_CHECK(clSetKernelArg(kt, 11, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kt, 12, sizeof(int),      &ne1));
+        CL_CHECK(clSetKernelArg(kt, 13, sizeof(int),      &ne01));
+        size_t gws[] = {(size_t)(ne01 + 15)/16*16, (size_t)(ne1 + 63)/64*16, (size_t)ne2};
+        size_t lws[] = {16, 16, 1};
+        backend_ctx->enqueue_ndrange_kernel(kt, 3, gws, lws, dst);
+        return;
+    }
+
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
@@ -28057,6 +28228,35 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
     const size_t ts = ggml_type_size(dst->type);
     // the pack kernel copies 4-byte elements, so it is only valid for those.
     const bool concat_pack = (dim == 0 && ne0 < 32 && ts == 4);
+    // dim 0 with a transposed src1 (element stride above its row stride): the 16 x 16 tile kernel
+    const bool concat_tr = !concat_pack && dim == 0 && ts == 4 && ne3 == 1 && ne1 >= 16 && nb10 > nb11 &&
+                           backend_ctx->kernel_concat_b4_tr != nullptr &&
+                           backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_concat_b4_tr) >= 256;
+    if (concat_tr) {
+        cl_kernel kernel = backend_ctx->kernel_concat_b4_tr;
+        CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+        CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+        CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+        CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
+        CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kernel,  6, sizeof(int),      &ne00));
+        CL_CHECK(clSetKernelArg(kernel,  7, sizeof(int),      &ne0));
+        CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne1));
+        CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb00));
+        CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb10));
+        CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb11));
+        CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb12));
+        CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb0));
+        CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nb1));
+        CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nb2));
+        size_t global_work_size[] = {(size_t)(ne0 + 15)/16*16, (size_t)(ne1 + 15)/16*16, (size_t)ne2};
+        size_t local_work_size[]  = {16, 16, 1};
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+        return;
+    }
     cl_kernel kernel;
     if (concat_pack) {
         kernel = backend_ctx->kernel_concat_b4_pack;

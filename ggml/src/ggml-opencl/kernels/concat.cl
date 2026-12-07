@@ -126,3 +126,35 @@ kernel void kernel_concat_b4_pack(
         *y = *x;
     }
 }
+
+// dim 0 with a transposed src1 (the short-conv input [state, x^T] of Qwen3.5 / LFM2 / Mamba2 prompts), 4-byte elements:
+// a 16 x 16 tile through local memory, read with the work-items along dim 1 (where src1 is contiguous) and written along
+// dim 0 (where dst is contiguous). Bit copy. Work-group 16 x 16; dims 0 and 1 of the grid rounded up to 16.
+kernel void kernel_concat_b4_tr(
+    global const char * src0, ulong offset0,
+    global const char * src1, ulong offset1,
+    global       char * dst,  ulong offsetd,
+    int ne00, int ne0, int ne1,
+    ulong nb00, ulong nb01, ulong nb02,
+    ulong nb10, ulong nb11, ulong nb12,
+    ulong nb0,  ulong nb1,  ulong nb2
+) {
+    local uint tile[16][17];
+    src0 += offset0; src1 += offset1; dst += offsetd;
+    const int lx = get_local_id(0), ly = get_local_id(1);
+    const int i0b = get_group_id(0)*16, i1b = get_group_id(1)*16, i2 = get_group_id(2);
+    {
+        const int i0 = i0b + ly, i1 = i1b + lx;
+        if (i0 < ne0 && i1 < ne1) {
+            tile[ly][lx] = i0 < ne00 ? *(global const uint *)(src0 + i0*nb00 + i1*nb01 + i2*nb02)
+                                     : *(global const uint *)(src1 + (i0 - ne00)*nb10 + i1*nb11 + i2*nb12);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    {
+        const int i0 = i0b + lx, i1 = i1b + ly;
+        if (i0 < ne0 && i1 < ne1) {
+            *(global uint *)(dst + i0*nb0 + i1*nb1 + i2*nb2) = tile[lx][ly];
+        }
+    }
+}
