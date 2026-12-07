@@ -34,6 +34,15 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 
 #include <CL/cl.h>
 
+// the environment, for the key of the self-check outcomes
+#if defined(_WIN32)
+#include <stdlib.h>
+#define GGML_CL_ENVIRON _environ
+#else
+#include <unistd.h>
+#define GGML_CL_ENVIRON environ
+#endif
+
 #include <inttypes.h>
 #include <string.h>
 
@@ -784,6 +793,7 @@ struct ggml_backend_opencl_context {
     bool host_offloaded = false;     // a matmul on weights in host memory was offloaded: host buffers are read in place from then on
     bool f16_cpu_type[GGML_TYPE_COUNT] = {};  // weight types whose CPU layout passed the self-check of the fp16 matmul
     bool cpu_layouts_checked = false;
+    int  self_check_failures = 0;               // self-checks that failed (no pass is recorded for this start)
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
@@ -1899,6 +1909,9 @@ inline std::string read_file(const std::string &path) {
 // when the compiler returns CL_OUT_OF_HOST_MEMORY/CL_OUT_OF_RESOURCES (seen with DK>=256/512)
 // for FA programs, do clFinish the queue to free up resources, then rebuild (up to 3x)
 // if retry_queue is provided
+// programs that did not build in this process (optional ones are skipped; the self-check outcome is then not recorded)
+static std::atomic<int> g_cl_program_build_failures { 0 };
+
 static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag = nullptr, cl_command_queue retry_queue = nullptr) {
     if (tag) { GGML_LOG_INFO("ggml_opencl: compiling %s\n", tag); }
     cl_program p;
@@ -1915,6 +1928,7 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
         if(err < 0) {
             GGML_LOG_ERROR("OpenCL error creating program");
             if (fatal) exit(1);
+            g_cl_program_build_failures++;
             return NULL;
         }
 
@@ -1942,6 +1956,7 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
         if (fatal) {
             exit(1);
         }
+        g_cl_program_build_failures++;
         return nullptr;
     }
     return NULL;
@@ -20914,6 +20929,71 @@ static void ggml_cl_choose_f16_matmul(ggml_backend_t backend, ggml_backend_openc
 // and the thread running them gets the answers of the state so far
 static std::recursive_mutex g_cl_self_check_mutex;
 
+// a self-check failed: warned, and counted in the caller's backend_ctx, so that no pass is recorded for this start
+#define GGML_CL_FAIL(...) do { backend_ctx->self_check_failures++; GGML_LOG_WARN(__VA_ARGS__); } while (0)
+
+// what the generic self-checks cover: the kernels they test and the switches that decide which of them run, as loaded
+static std::string ggml_cl_check_fingerprint(const ggml_backend_opencl_context * c) {
+    const cl_kernel kernels[] = {
+        c->kernel_mul_mat_q4_0_f32_8x_flat_multi, c->kernel_mul_mat_q4_0_f32_sg16_add_norm, c->kernel_mul_mm_f16_f32_mma,
+        c->kernel_soft_max_4_wg, c->kernel_attn_decode, c->kernel_rms_norm_mul_rows, c->kernel_qk_norm_rope_f32,
+        c->kernel_qkv_norm_rope_f32, c->kernel_set_rows_f16_vt, c->kernel_soft_max_4_wg_f16, c->kernel_mul_mm_f16_img,
+        c->kernel_f16_dequant_q4_0, c->kernel_f16_dequant_q4_1, c->kernel_f16_dequant_q8_0, c->kernel_f16_dequant_q4_K,
+        c->kernel_f16_dequant_q6_K,
+    };
+    const bool flags[] = {
+        c->disable_fusion, c->disable_f16_matmul, c->fai_loaded, c->disable_gemv_norm, c->qk_norm_rope_rows,
+        c->disable_attn_strided, ggml_cl_sg16_family(c->gpu_family),
+    };
+    std::string fp = "k";
+    for (cl_kernel k : kernels) {
+        fp += k != nullptr ? '1' : '0';
+    }
+    fp += " f";
+    for (bool f : flags) {
+        fp += f ? '1' : '0';
+    }
+    return fp;
+}
+
+// The file that records a pass of the generic self-checks with this device, driver, build and OpenCL settings, in the
+// program cache directory; empty without one.
+static std::string ggml_cl_check_marker(const ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->program_cache.dir.empty()) {
+        return {};
+    }
+    std::string key = backend_ctx->program_cache.key_suffix + " " + ggml_commit() + " " __DATE__ " " __TIME__;
+    std::vector<std::string> vars;
+    for (char ** e = GGML_CL_ENVIRON; e != nullptr && *e != nullptr; e++) {
+        if (strncmp(*e, "GGML_OPENCL_", 12) == 0) {
+            vars.emplace_back(*e);
+        }
+    }
+    std::sort(vars.begin(), vars.end());
+    for (const std::string & v : vars) {
+        key += "\n" + v;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "/self-check-passed-%016zx", std::hash<std::string>{}(key));
+    return backend_ctx->program_cache.dir + name;
+}
+
+// the fingerprint recorded in the marker, or an empty string
+static std::string ggml_cl_check_marker_read(const std::string & path) {
+    std::string fp;
+    if (FILE * f = path.empty() ? nullptr : fopen(path.c_str(), "r")) {
+        char line[256];
+        if (fgets(line, sizeof(line), f) != nullptr) {
+            fp = line;
+            while (!fp.empty() && (fp.back() == '\n' || fp.back() == '\r')) {
+                fp.pop_back();
+            }
+        }
+        fclose(f);
+    }
+    return fp;
+}
+
 static void ggml_cl_self_check(ggml_backend_t backend) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
     std::lock_guard<std::recursive_mutex> lock(g_cl_self_check_mutex);
@@ -20931,13 +21011,31 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
     const char * dev = backend_ctx->device_name.c_str();
     const double tol = 1e-3;
 
+    // every check passed with this device, driver, build, settings and kernel set before: the paths stay as passing checks
+    // leave them
+    const std::string marker = ggml_cl_check_marker(backend_ctx);
+    const std::string fingerprint = ggml_cl_check_fingerprint(backend_ctx);
+    if (!marker.empty() && ggml_cl_check_marker_read(marker) == fingerprint) {
+        if (backend_ctx->kernel_mul_mm_f16_img != nullptr && !backend_ctx->disable_f16_matmul) {
+            ggml_cl_choose_f16_matmul(backend, backend_ctx);
+        }
+        backend_ctx->fai_ok    = backend_ctx->fai_loaded;
+        backend_ctx->fai_q8_ok = backend_ctx->fai_loaded;
+        GGML_LOG_INFO("ggml_opencl: self-checks passed before with this device, driver, build and kernels, not run again (%.1f ms)\n",
+                      (ggml_time_us() - t0)/1000.0);
+        backend_ctx->self_check_running = false;
+        backend_ctx->self_checked = true;
+        return;
+    }
+    const int failures0 = backend_ctx->self_check_failures;
+
     // the 16-wide kernel variants, which were written for Intel GPUs: a single-token q4_0 matmul, on Mali too, since Arm lists
     // shader compiler defects for driver versions still in use (errata SDEN-3735689)
     if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
         const bool fused = backend_ctx->disable_fusion;
         backend_ctx->disable_fusion = true;
         if (!(ggml_cl_check_mul_mat(backend, GGML_TYPE_Q4_0, 256, 64, 1, 1) < tol)) {
-            GGML_LOG_WARN("ggml_opencl: self-check of the 16-wide kernels failed on %s, the OpenCL backend takes no operations\n", dev);
+            GGML_CL_FAIL("ggml_opencl: self-check of the 16-wide kernels failed on %s, the OpenCL backend takes no operations\n", dev);
             backend_ctx->self_check_failed = true;
         }
         backend_ctx->disable_fusion = fused;
@@ -20945,16 +21043,16 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
 
     if (backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi != nullptr && !backend_ctx->disable_fusion &&
         !(ggml_cl_check_mul_mat(backend, GGML_TYPE_Q4_0, 256, 64, 1, 3) < tol)) {
-        GGML_LOG_WARN("ggml_opencl: batched single-token q4_0 matmul failed its self-check on %s, disabled\n", dev);
+        GGML_CL_FAIL("ggml_opencl: batched single-token q4_0 matmul failed its self-check on %s, disabled\n", dev);
         backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat_multi = nullptr;
     }
     if (backend_ctx->kernel_attn_decode != nullptr && !backend_ctx->disable_fusion &&
         !(ggml_cl_check_attention(backend, 1, false) < tol)) {
-        GGML_LOG_WARN("ggml_opencl: fused single-token attention failed its self-check on %s, disabled\n", dev);
+        GGML_CL_FAIL("ggml_opencl: fused single-token attention failed its self-check on %s, disabled\n", dev);
         backend_ctx->kernel_attn_decode = nullptr;
     }
     if (backend_ctx->kernel_soft_max_4_wg != nullptr && !(ggml_cl_check_attention(backend, 8, true) < tol)) {
-        GGML_LOG_WARN("ggml_opencl: work-group soft_max failed its self-check on %s, disabled\n", dev);
+        GGML_CL_FAIL("ggml_opencl: work-group soft_max failed its self-check on %s, disabled\n", dev);
         backend_ctx->kernel_soft_max_4_wg = nullptr;
     }
     ggml_cl_self_check_attn(backend);
@@ -20963,7 +21061,7 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
         for (ggml_type t : types) {
             // two matmuls on one input cover the single and the shared-input GEMM
             if (!(ggml_cl_check_mul_mat(backend, t, 256, 64, 40, 2) < tol)) {
-                GGML_LOG_WARN("ggml_opencl: fp16 weight matmul failed its self-check for %s on %s, disabled for it\n", ggml_type_name(t), dev);
+                GGML_CL_FAIL("ggml_opencl: fp16 weight matmul failed its self-check for %s on %s, disabled for it\n", ggml_type_name(t), dev);
                 backend_ctx->f16_matmul_type[t] = false;
             }
         }
@@ -20971,6 +21069,13 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
     }
     ggml_cl_self_check_fa(backend);
     GGML_LOG_INFO("ggml_opencl: self-check of the generic paths took %.1f ms\n", (ggml_time_us() - t0)/1000.0);
+    if (!marker.empty() && backend_ctx->self_check_failures == failures0 && !backend_ctx->self_check_failed &&
+        g_cl_program_build_failures == 0 && ggml_cl_check_fingerprint(backend_ctx) == fingerprint) {
+        if (FILE * f = fopen(marker.c_str(), "w")) {
+            fprintf(f, "%s\n", fingerprint.c_str());
+            fclose(f);
+        }
+    }
     backend_ctx->self_check_running = false;
     backend_ctx->self_checked = true;
 }
@@ -22568,7 +22673,7 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
         }
         ggml_free(ctx);
         if (!ok) {
-            GGML_LOG_WARN("ggml_opencl: rms_norm with several rows per work-group failed its self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: rms_norm with several rows per work-group failed its self-check on %s, disabled\n", dev);
             backend_ctx->kernel_rms_norm_mul_rows = nullptr;
         }
     }
@@ -22616,7 +22721,7 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
         }
         ggml_free(ctx);
         if (!ok) {
-            GGML_LOG_WARN("ggml_opencl: GEMV + add + rms_norm in one launch failed its self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: GEMV + add + rms_norm in one launch failed its self-check on %s, disabled\n", dev);
             backend_ctx->disable_gemv_norm = true;
         }
     }
@@ -22716,15 +22821,15 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
         }
         ggml_free(ctx);
         if (backend_ctx->kernel_qk_norm_rope_f32 != nullptr && !ok_qk) {
-            GGML_LOG_WARN("ggml_opencl: norm + rope in one kernel failed its self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: norm + rope in one kernel failed its self-check on %s, disabled\n", dev);
             backend_ctx->kernel_qk_norm_rope_f32 = nullptr;
         }
         if (backend_ctx->kernel_qk_norm_rope_f32 != nullptr && !ok_rows) {
-            GGML_LOG_WARN("ggml_opencl: f16 cache rows from the norm + rope kernel failed their self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: f16 cache rows from the norm + rope kernel failed their self-check on %s, disabled\n", dev);
             backend_ctx->qk_norm_rope_rows = false;
         }
         if (backend_ctx->kernel_set_rows_f16_vt != nullptr && !ok_vt) {
-            GGML_LOG_WARN("ggml_opencl: set_rows in tiles failed its self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: set_rows in tiles failed its self-check on %s, disabled\n", dev);
             backend_ctx->kernel_set_rows_f16_vt = nullptr;
         }
     }
@@ -22786,7 +22891,7 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
         }
         ggml_free(ctx);
         if (!ok) {
-            GGML_LOG_WARN("ggml_opencl: norm + rope of Q and K with the V cache row in one launch failed its self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: norm + rope of Q and K with the V cache row in one launch failed its self-check on %s, disabled\n", dev);
             backend_ctx->kernel_qkv_norm_rope_f32 = nullptr;
         }
     }
@@ -22850,11 +22955,11 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
         }
         ggml_free(ctx);
         if (!backend_ctx->disable_attn_strided && !ok_strided) {
-            GGML_LOG_WARN("ggml_opencl: attention matmuls on operands in place failed their self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: attention matmuls on operands in place failed their self-check on %s, disabled\n", dev);
             backend_ctx->disable_attn_strided = true;
         }
         if (backend_ctx->kernel_soft_max_4_wg_f16 != nullptr && !ok_f16) {
-            GGML_LOG_WARN("ggml_opencl: f16 soft_max output for the attention matmul failed its self-check on %s, disabled\n", dev);
+            GGML_CL_FAIL("ggml_opencl: f16 soft_max output for the attention matmul failed its self-check on %s, disabled\n", dev);
             backend_ctx->kernel_soft_max_4_wg_f16 = nullptr;
         }
     }
@@ -23507,7 +23612,7 @@ static void ggml_cl_self_check_fa(ggml_backend_t backend) {
         fprintf(stderr, "ggml_opencl: attn: flash attention self-check nmse %.1e %.1e %.1e %.1e %.1e %.1e %.1e %.1e\n", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
     }
     if (!ok) {
-        GGML_LOG_WARN("ggml_opencl: flash attention failed its self-check on %s, not offered\n", backend_ctx->device_name.c_str());
+        GGML_CL_FAIL("ggml_opencl: flash attention failed its self-check on %s, not offered\n", backend_ctx->device_name.c_str());
         return;
     }
     backend_ctx->fai_ok = true;
@@ -23524,7 +23629,7 @@ static void ggml_cl_self_check_fa(ggml_backend_t backend) {
         fprintf(stderr, "ggml_opencl: attn: flash attention on a q8_0 cache self-check nmse %.1e %.1e %.1e %.1e\n", e8[0], e8[1], e8[2], e8[3]);
     }
     if (!(e8[0] < tol && e8[1] < tol && e8[2] < tol && e8[3] < tol)) {
-        GGML_LOG_WARN("ggml_opencl: flash attention on a q8_0 cache failed its self-check on %s, not offered\n", backend_ctx->device_name.c_str());
+        GGML_CL_FAIL("ggml_opencl: flash attention on a q8_0 cache failed its self-check on %s, not offered\n", backend_ctx->device_name.c_str());
         backend_ctx->fai_q8_ok = false;
     }
 }
