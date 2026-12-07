@@ -65,6 +65,11 @@ kernel void kernel_mul_mv_iq2_xs_f32_flat(
         int ne1,
         int r2,
         int r3
+#ifdef GRID_IMG
+        // the grid as an image (one table entry per texel): lanes of a subgroup reading different entries of a table in
+        // constant memory are served one after the other on some GPUs (Mali); image reads go through the texture unit
+        , read_only image1d_t grid_img
+#endif
 ) {
     src1 = src1 + offset1;
     dst  = dst  + offsetd;
@@ -113,8 +118,14 @@ kernel void kernel_mul_mv_iq2_xs_f32_flat(
             for (int l = 0; l < 4; ++l) {
                 ushort q  = q16[l];
                 uchar  sg = iq2_xs_signs(q >> 9);
+#ifdef GRID_IMG
+                uint2  gp = read_imageui(grid_img, (int) (q & 511)).xy;
+                uint   lo = gp.x;
+                uint   hi = gp.y;
+#else
                 uint   lo = iq2_xs_grid[2*(q & 511)+0];
                 uint   hi = iq2_xs_grid[2*(q & 511)+1];
+#endif
                 float  a  = 0.f;
                 for (int j = 0; j < 4; ++j) {
                     a += yl[8*l+j+0] * (float)((lo >> (8*j)) & 0xFF) * ((sg & (1 << j))     ? -1.f : 1.f);

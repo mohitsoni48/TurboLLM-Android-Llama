@@ -1254,6 +1254,10 @@ struct ggml_backend_opencl_context {
     int iq3_s_mv_nsg = 4;
     ggml_cl_buffer iq3_s_grid_buffer;
     cl_mem iq3_s_grid_image = nullptr;
+    // the grids of the iq types as images for their flat GEMV kernels (ggml_cl_grid_image; a kernel is built with
+    // GRID_IMG when its image exists)
+    cl_mem iq1_s_grid_img = nullptr, iq2_xxs_grid_img = nullptr, iq2_xs_grid_img = nullptr, iq2_s_grid_img = nullptr,
+           iq3_xxs_grid_img = nullptr, iq3_s_grid_img = nullptr;
     cl_kernel kernel_mul_mv_iq3_s_f32;
     cl_kernel kernel_convert_block_iq4_xs, kernel_restore_block_iq4_xs;
     cl_kernel kernel_convert_block_iq4_xs_noshuffle = nullptr, kernel_restore_block_iq4_xs_noshuffle = nullptr;
@@ -1852,6 +1856,11 @@ struct ggml_backend_opencl_context {
         }
         if (iq2_s_grid_image) {
             CL_CHECK(clReleaseMemObject(iq2_s_grid_image));
+        }
+        for (cl_mem img : { iq1_s_grid_img, iq2_xxs_grid_img, iq2_xs_grid_img, iq2_s_grid_img, iq3_xxs_grid_img, iq3_s_grid_img }) {
+            if (img) {
+                CL_CHECK(clReleaseMemObject(img));
+            }
         }
     }
 
@@ -3058,6 +3067,33 @@ static void ggml_cl_require_wg_size(ggml_backend_opencl_context * backend_ctx, c
     *k = nullptr;
 }
 
+// The table of a grid source (constant uint name[N] = { 0x..., ... };) as a read-only 1-D image for the flat iq GEMV
+// kernels: one entry per CL_R texel, or with pairs, two per CL_RG texel. nullptr without image support or when the
+// device cannot make the image (the kernel then reads the table in constant memory). Used on every device with image
+// support: it is the plainest image use (read_imageui of an unsigned integer image) and upstream's Adreno iq kernels
+// read the same grids from images; the speed is measured on Mali.
+static cl_mem ggml_cl_grid_image(ggml_backend_opencl_context * backend_ctx, const std::string & grid_src, bool pairs) {
+    if (!backend_ctx->image_support) {
+        return nullptr;
+    }
+    const size_t open = grid_src.find('{'), close = grid_src.find('}', open), size = grid_src.rfind('[', open);
+    GGML_ASSERT(open != std::string::npos && close != std::string::npos && size != std::string::npos);
+    std::vector<cl_uint> table;
+    for (size_t i = grid_src.find("0x", open); i < close; i = grid_src.find("0x", i)) {
+        char * end = nullptr;
+        table.push_back((cl_uint) strtoul(grid_src.c_str() + i, &end, 16));
+        i = end - grid_src.c_str();
+    }
+    GGML_ASSERT(table.size() == strtoul(grid_src.c_str() + size + 1, nullptr, 10) && table.size() % 2 == 0);
+    cl_image_format format = { (cl_channel_order) (pairs ? CL_RG : CL_R), CL_UNSIGNED_INT32 };
+    cl_image_desc desc = {};
+    desc.image_type  = CL_MEM_OBJECT_IMAGE1D;
+    desc.image_width = pairs ? table.size()/2 : table.size();
+    cl_int err;
+    cl_mem img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &format, &desc, table.data(), &err);
+    return err == CL_SUCCESS ? img : nullptr;
+}
+
 static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     if (backend_ctx->kernels_loaded) {
         return;
@@ -3885,7 +3921,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq2_s_f32_flat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq2_s_grid_src + kernel_src).c_str(), compile_opts);
+        backend_ctx->iq2_s_grid_img = ggml_cl_grid_image(backend_ctx, iq2_s_grid_src, true);
+        cl_program prog = build_program_from_source(backend_ctx, (iq2_s_grid_src + kernel_src).c_str(),
+                                                    backend_ctx->iq2_s_grid_img ? compile_opts + " -DGRID_IMG" : compile_opts);
         CL_CHECK((backend_ctx->kernel_mul_mv_iq2_s_f32_flat = clCreateKernel(prog, "kernel_mul_mv_iq2_s_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -3923,7 +3961,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq2_xs_f32_flat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq2_xs_grid_src + kernel_src).c_str(), compile_opts);
+        backend_ctx->iq2_xs_grid_img = ggml_cl_grid_image(backend_ctx, iq2_xs_grid_src, true);
+        cl_program prog = build_program_from_source(backend_ctx, (iq2_xs_grid_src + kernel_src).c_str(),
+                                                    backend_ctx->iq2_xs_grid_img ? compile_opts + " -DGRID_IMG" : compile_opts);
         CL_CHECK((backend_ctx->kernel_mul_mv_iq2_xs_f32_flat = clCreateKernel(prog, "kernel_mul_mv_iq2_xs_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -3961,7 +4001,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq2_xxs_f32_flat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq2_xxs_grid_src + kernel_src).c_str(), compile_opts);
+        backend_ctx->iq2_xxs_grid_img = ggml_cl_grid_image(backend_ctx, iq2_xxs_grid_src, true);
+        cl_program prog = build_program_from_source(backend_ctx, (iq2_xxs_grid_src + kernel_src).c_str(),
+                                                    backend_ctx->iq2_xxs_grid_img ? compile_opts + " -DGRID_IMG" : compile_opts);
         CL_CHECK((backend_ctx->kernel_mul_mv_iq2_xxs_f32_flat = clCreateKernel(prog, "kernel_mul_mv_iq2_xxs_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -4113,7 +4155,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq1_s_f32_flat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq1_s_grid_src + kernel_src).c_str(), compile_opts);
+        backend_ctx->iq1_s_grid_img = ggml_cl_grid_image(backend_ctx, iq1_s_grid_src, false);
+        cl_program prog = build_program_from_source(backend_ctx, (iq1_s_grid_src + kernel_src).c_str(),
+                                                    backend_ctx->iq1_s_grid_img ? compile_opts + " -DGRID_IMG" : compile_opts);
         CL_CHECK((backend_ctx->kernel_mul_mv_iq1_s_f32_flat = clCreateKernel(prog, "kernel_mul_mv_iq1_s_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -4158,7 +4202,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq1_m_f32_flat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq1_s_grid_src + kernel_src).c_str(), compile_opts);
+        cl_program prog = build_program_from_source(backend_ctx, (iq1_s_grid_src + kernel_src).c_str(),
+                                                    backend_ctx->iq1_s_grid_img ? compile_opts + " -DGRID_IMG" : compile_opts);
         CL_CHECK((backend_ctx->kernel_mul_mv_iq1_m_f32_flat = clCreateKernel(prog, "kernel_mul_mv_iq1_m_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -4211,7 +4256,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq3_s_f32_flat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq3_s_grid_src + kernel_src).c_str(), compile_opts);
+        backend_ctx->iq3_s_grid_img = ggml_cl_grid_image(backend_ctx, iq3_s_grid_src, false);
+        cl_program prog = build_program_from_source(backend_ctx, (iq3_s_grid_src + kernel_src).c_str(),
+                                                    backend_ctx->iq3_s_grid_img ? compile_opts + " -DGRID_IMG" : compile_opts);
         CL_CHECK((backend_ctx->kernel_mul_mv_iq3_s_f32_flat = clCreateKernel(prog, "kernel_mul_mv_iq3_s_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -4264,7 +4311,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq3_xxs_f32_flat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq3_xxs_grid_src + kernel_src).c_str(), compile_opts);
+        backend_ctx->iq3_xxs_grid_img = ggml_cl_grid_image(backend_ctx, iq3_xxs_grid_src, false);
+        cl_program prog = build_program_from_source(backend_ctx, (iq3_xxs_grid_src + kernel_src).c_str(),
+                                                    backend_ctx->iq3_xxs_grid_img ? compile_opts + " -DGRID_IMG" : compile_opts);
         CL_CHECK((backend_ctx->kernel_mul_mv_iq3_xxs_f32_flat = clCreateKernel(prog, "kernel_mul_mv_iq3_xxs_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -41211,6 +41260,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),       &ne1));
             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),       &r2));
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),       &r3));
+            if (backend_ctx->iq3_xxs_grid_img) {
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem),    &backend_ctx->iq3_xxs_grid_img));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_iq3_xxs_f32;
 
@@ -41276,6 +41328,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),       &ne1));
             CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int),       &r2));
             CL_CHECK(clSetKernelArg(kernel, 22, sizeof(int),       &r3));
+            if (backend_ctx->iq3_s_grid_img) {
+                CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_mem),    &backend_ctx->iq3_s_grid_img));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_iq3_s_f32;
 
@@ -41339,6 +41394,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),       &ne1));
             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),       &r2));
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),       &r3));
+            if (backend_ctx->iq1_s_grid_img) {
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem),    &backend_ctx->iq1_s_grid_img));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_iq1_m_f32;
 
@@ -41402,6 +41460,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),       &ne1));
             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),       &r2));
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),       &r3));
+            if (backend_ctx->iq1_s_grid_img) {
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem),    &backend_ctx->iq1_s_grid_img));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_iq1_s_f32;
 
@@ -41467,6 +41528,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),       &ne1));
             CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int),       &r2));
             CL_CHECK(clSetKernelArg(kernel, 22, sizeof(int),       &r3));
+            if (backend_ctx->iq2_s_grid_img) {
+                CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_mem),    &backend_ctx->iq2_s_grid_img));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_iq2_s_f32;
 
@@ -41530,6 +41594,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),       &ne1));
             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),       &r2));
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),       &r3));
+            if (backend_ctx->iq2_xs_grid_img) {
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem),    &backend_ctx->iq2_xs_grid_img));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_iq2_xs_f32;
 
@@ -41593,6 +41660,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),       &ne1));
             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),       &r2));
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),       &r3));
+            if (backend_ctx->iq2_xxs_grid_img) {
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem),    &backend_ctx->iq2_xxs_grid_img));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_iq2_xxs_f32;
 
