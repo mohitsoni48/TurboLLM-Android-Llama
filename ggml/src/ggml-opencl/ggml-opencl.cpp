@@ -43848,6 +43848,38 @@ static void ggml_cl_mul_mat_id_float(ggml_backend_t backend, const ggml_tensor *
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
+// zeros in the rows of dst whose expert id is -1 (skipped slots), which the MUL_MAT_ID kernels do not write. Not needed when
+// the ids are the indices of a sort (a router's ARGSORT or TOP_K, or a view of one), which are never negative: a launch less
+// per MUL_MAT_ID.
+static void ggml_cl_moe_zero_skipped(ggml_backend_opencl_context * backend_ctx, ggml_tensor * dst) {
+    const ggml_tensor * src2 = dst->src[2];
+    const ggml_tensor * ids_root = src2->view_src != nullptr ? src2->view_src : src2;
+    if (ids_root->op == GGML_OP_ARGSORT || ids_root->op == GGML_OP_TOP_K) {
+        return;
+    }
+    const ggml_tensor_extra_cl * extra2 = (const ggml_tensor_extra_cl *)src2->extra;
+    const ggml_tensor_extra_cl * extrad = (const ggml_tensor_extra_cl *)dst->extra;
+    const cl_ulong offset2 = extra2->offset + src2->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+    const cl_ulong nb21 = src2->nb[1];
+    const cl_ulong nb1  = dst->nb[1];
+    const cl_ulong nb2  = dst->nb[2];
+    const int      ne0  = dst->ne[0];
+    cl_kernel kernel_zero = backend_ctx->kernel_moe_zero_dst;
+    CL_CHECK(clSetKernelArg(kernel_zero, 0, sizeof(cl_mem),   &extra2->data_device));
+    CL_CHECK(clSetKernelArg(kernel_zero, 1, sizeof(cl_ulong), &offset2));
+    CL_CHECK(clSetKernelArg(kernel_zero, 2, sizeof(cl_ulong), &nb21));
+    CL_CHECK(clSetKernelArg(kernel_zero, 3, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel_zero, 4, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel_zero, 5, sizeof(cl_ulong), &nb1));
+    CL_CHECK(clSetKernelArg(kernel_zero, 6, sizeof(cl_ulong), &nb2));
+    CL_CHECK(clSetKernelArg(kernel_zero, 7, sizeof(int),      &ne0));
+
+    size_t zero_local[3]  = {1, 1, 64};
+    size_t zero_global[3] = {(size_t) src2->ne[0], (size_t) src2->ne[1], 64};
+    backend_ctx->enqueue_ndrange_kernel(kernel_zero, 3, zero_global, zero_local, dst);
+}
+
 static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
         ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
@@ -43942,23 +43974,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
     GGML_ASSERT(ne00 == ne10);
 
     // the matmul kernels only write the rows an expert owns, so zero the skipped rows here
-    {
-        const cl_ulong nb1 = dst->nb[1];
-        const cl_ulong nb2 = dst->nb[2];
-        cl_kernel kernel_zero = backend_ctx->kernel_moe_zero_dst;
-        CL_CHECK(clSetKernelArg(kernel_zero, 0, sizeof(cl_mem),   &extra2->data_device));
-        CL_CHECK(clSetKernelArg(kernel_zero, 1, sizeof(cl_ulong), &offset2));
-        CL_CHECK(clSetKernelArg(kernel_zero, 2, sizeof(cl_ulong), &nb21));
-        CL_CHECK(clSetKernelArg(kernel_zero, 3, sizeof(cl_mem),   &extrad->data_device));
-        CL_CHECK(clSetKernelArg(kernel_zero, 4, sizeof(cl_ulong), &offsetd));
-        CL_CHECK(clSetKernelArg(kernel_zero, 5, sizeof(cl_ulong), &nb1));
-        CL_CHECK(clSetKernelArg(kernel_zero, 6, sizeof(cl_ulong), &nb2));
-        CL_CHECK(clSetKernelArg(kernel_zero, 7, sizeof(int),      &ne0));
-
-        size_t zero_local[3]  = {1, 1, 64};
-        size_t zero_global[3] = {(size_t) ne20, (size_t) ne21, 64};
-        backend_ctx->enqueue_ndrange_kernel(kernel_zero, 3, zero_global, zero_local, dst);
-    }
+    ggml_cl_moe_zero_skipped(backend_ctx, dst);
 
     int sgs   = 32; // subgroup size
     int nsg   = 1;  // number of subgroups
