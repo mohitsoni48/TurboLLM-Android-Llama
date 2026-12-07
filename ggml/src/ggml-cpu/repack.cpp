@@ -12,8 +12,11 @@
 #include "arch-fallback.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 #include <cassert>
+#include <type_traits>
+#include <vector>
 #include <cstdio>  // for GGML_ASSERT
 
 #include "repack.h"
@@ -4547,6 +4550,40 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 }
 #endif
 
+// Four rows of src1 already quantized one by one (from_float) -> one interleaved block of rows as ggml_quantize_mat_t
+// writes it (block_q8_0x4 / block_q8_Kx4, INTER_SIZE bytes of each row in turn, q8_K block sums grouped by four).
+// Only bytes move: gemm then sees the values gemv sees for each of the rows.
+template <int64_t INTER_SIZE, ggml_type PARAM_TYPE>
+static void ggml_repack_interleave_rows4(const char * const * rows, void * dst, int64_t n_per_row) {
+    if constexpr (PARAM_TYPE == GGML_TYPE_Q8_0) {
+        block_q8_0x4 * y = (block_q8_0x4 *) dst;
+        for (int64_t i = 0; i < n_per_row / QK8_0; i++) {
+            for (int r = 0; r < 4; r++) {
+                const block_q8_0 * x = (const block_q8_0 *) rows[r] + i;
+                y[i].d[r] = x->d;
+                for (int c = 0; c < QK8_0 / INTER_SIZE; c++) {
+                    memcpy(y[i].qs + (4 * c + r) * INTER_SIZE, x->qs + c * INTER_SIZE, INTER_SIZE);
+                }
+            }
+        }
+    } else {
+        static_assert(PARAM_TYPE == GGML_TYPE_Q8_K, "unsupported type");
+        block_q8_Kx4 * y = (block_q8_Kx4 *) dst;
+        for (int64_t i = 0; i < n_per_row / QK_K; i++) {
+            for (int r = 0; r < 4; r++) {
+                const block_q8_K * x = (const block_q8_K *) rows[r] + i;
+                y[i].d[r] = x->d;
+                for (int c = 0; c < QK_K / INTER_SIZE; c++) {
+                    memcpy(y[i].qs + (4 * c + r) * INTER_SIZE, x->qs + c * INTER_SIZE, INTER_SIZE);
+                }
+                for (int g = 0; g < QK_K / 16; g++) {
+                    y[i].bsums[16 * (g / 4) + 4 * r + g % 4] = x->bsums[g];
+                }
+            }
+        }
+    }
+}
+
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
@@ -4556,7 +4593,112 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+    // gemm for the rows of an expert in groups of four (forward_mul_mat_id): the rows of each group interleaved, and
+    // the results of up to MMID_GEMM_ROWS rows of each thread before they go to their rows of dst
+    static constexpr bool    mmid_gemm      = (INTER_SIZE == 4 || INTER_SIZE == 8) &&
+                                              (PARAM_TYPE == GGML_TYPE_Q8_0 || PARAM_TYPE == GGML_TYPE_Q8_K);
+    static constexpr int64_t MMID_GEMM_ROWS = 16;
+
+    using gemm_fn_t = void (*)(int, float * GGML_RESTRICT, size_t, const void * GGML_RESTRICT, const void * GGML_RESTRICT, int, int);
+
+    // a second gemm for the types whose gemm sums differently from their gemv: it keeps gemv's float operations for
+    // each row and still reads each block of weights once for several rows
+    static gemm_fn_t gemm_gemv_order() {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+        if constexpr (std::is_same<BLOC_TYPE, block_q4_K>::value && INTER_SIZE == 8 && NB_COLS == 8) {
+            return ggml_gemm_q4_K_8x8_q8_K_gemv_order;
+        }
+        if constexpr (std::is_same<BLOC_TYPE, block_q5_K>::value && INTER_SIZE == 8 && NB_COLS == 8) {
+            return ggml_gemm_q5_K_8x8_q8_K_gemv_order;
+        }
+#endif
+        return nullptr;
+    }
+
+    // the gemm that gives exactly what gemv gives for each row, or nullptr: checked once per kernel (the first prompt
+    // that needs it) on pseudo-random weights and rows of mixed magnitudes, 2 column groups, one gemm of 16 rows and
+    // one of 4 (the kernels have separate loops for tall tiles and 4 rows). Without one MUL_MAT_ID keeps gemv.
+    static gemm_fn_t mmid_gemm_kernel(const tensor_traits * self, ggml_type src0_type) {
+        // GGML_CPU_FAST: the gemm also where it sums in another order than gemv (the last bits differ)
+        if (ggml_cpu_math_mode() == GGML_CPU_MATH_FAST) {
+            return gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>;
+        }
+        static const gemm_fn_t kernel = [&]() -> gemm_fn_t {
+            constexpr int64_t QK = PARAM_TYPE == GGML_TYPE_Q8_K ? QK_K : QK8_0;
+            const int64_t K  = 4*QK;
+            const int64_t NC = 2*NB_COLS;
+            const int64_t NR = 20;
+
+            uint32_t st = 0x2545F491u;
+            auto rnd = [&]() {
+                st = st*1664525u + 1013904223u;
+                return (float) ((int32_t) (st >> 8) - (1 << 23)) / (float) (1 << 23);
+            };
+            std::vector<float> w(NC*K), x(NR*K);
+            for (auto & v : w) {
+                v = rnd();
+            }
+            for (int64_t r = 0; r < NR; ++r) {
+                const float sc = ldexpf(1.0f, (int) (r % 7) - 3);
+                for (int64_t k = 0; k < K; ++k) {
+                    x[r*K + k] = rnd()*sc;
+                }
+            }
+
+            const size_t row_size = ggml_row_size(src0_type, K);
+            std::vector<char> wq(row_size*NC), wr(2*row_size*NC);
+            ggml_quantize_chunk(src0_type, w.data(), wq.data(), 0, NC, K, nullptr);
+            ggml_tensor t;
+            memset(&t, 0, sizeof(t));
+            t.type  = src0_type;
+            t.ne[0] = K;  t.ne[1] = NC; t.ne[2] = 1; t.ne[3] = 1;
+            t.nb[0] = ggml_type_size(src0_type);
+            t.nb[1] = row_size; t.nb[2] = row_size*NC; t.nb[3] = row_size*NC;
+            t.data  = wr.data();
+            if (const_cast<tensor_traits *>(self)->repack(&t, wq.data(), wq.size()) != 0) {
+                return nullptr;
+            }
+
+            const ggml_from_float_t from_float = ggml_get_type_traits_cpu(PARAM_TYPE)->from_float;
+            const size_t nbw1 = ggml_row_size(PARAM_TYPE, K);
+            std::vector<char>  xq(nbw1*NR), xg(nbw1*NR);
+            std::vector<float> o1(NR*NC), o2(NR*NC);
+            for (int64_t r = 0; r < NR; ++r) {
+                from_float(x.data() + r*K, xq.data() + r*nbw1, K);
+                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(K, o1.data() + r*NC, NC, wr.data(), xq.data() + r*nbw1, 1, NC);
+            }
+            for (int64_t g = 0; g < NR/4; ++g) {
+                const char * rows[4];
+                for (int r = 0; r < 4; ++r) {
+                    rows[r] = xq.data() + (4*g + r)*nbw1;
+                }
+                ggml_repack_interleave_rows4<INTER_SIZE, PARAM_TYPE>(rows, xg.data() + g*4*nbw1, K);
+            }
+            auto same = [&](gemm_fn_t fn) {
+                fn(K, o2.data(),         NC, wr.data(), xg.data(),            16, NC);
+                fn(K, o2.data() + 16*NC, NC, wr.data(), xg.data() + 16*nbw1,  4, NC);
+                return memcmp(o1.data(), o2.data(), o1.size()*sizeof(float)) == 0;
+            };
+            gemm_fn_t fn = gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>;
+            const char * how = "through gemm (same values as gemv)";
+            if (!same(fn)) {
+                fn  = gemm_gemv_order();
+                how = "through the gemv-order gemm (same values as gemv)";
+                if (fn && !same(fn)) {
+                    fn = nullptr;
+                }
+                if (!fn) {
+                    how = "through gemv (gemm values differ)";
+                }
+            }
+            GGML_LOG_DEBUG("%s: %s_%dx%d: MUL_MAT_ID prompt rows %s\n", __func__, ggml_type_name(src0_type), (int) NB_COLS,
+                           (int) INTER_SIZE, how);
+            return fn;
+        }();
+        return kernel;
+    }
+
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
         // not realy a GGML_TYPE_Q8_0 but same size.
         switch (op->op) {
             case GGML_OP_MUL_MAT:
@@ -4575,6 +4717,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
 
                     size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
+
+                    if (mmid_gemm && ne12 >= 4) {
+                        const int64_t n_rows = op->src[2]->ne[0]*op->src[2]->ne[1]; // n_expert_used * n_tokens
+                        size  = GGML_PAD(size, 64) + 64; // + alignment of the groups
+                        size += GGML_PAD(ggml_row_size(PARAM_TYPE, op->src[1]->ne[0])*n_rows, 64);
+                        size += sizeof(float)*MMID_GEMM_ROWS*(op->src[0]->ne[1] + 16*n_threads);
+                    }
 
                     return true;
                 }
@@ -4852,9 +5001,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
 
-        // src1: float32 => param type
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+        // src1: float32 => param type, the rows of all tokens split over all threads (gate/up have ne11 = 1)
+        {
+            const int64_t n_rows1 = ne11*ne12;
+            const int64_t r_end   = (ith + 1)*n_rows1/nth;
+            for (int64_t r = ith*n_rows1/nth; r < r_end; ++r) {
+                const int64_t i12 = r / ne11;
+                const int64_t i11 = r % ne11;
                 from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
                            (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
                            ne10);
@@ -4888,7 +5041,50 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         ggml_barrier(params->threadpool);
 
+        // Prompts: the rows of an expert in groups of four go through gemm, the rest through gemv as before. Each group is
+        // interleaved from the rows quantized above, and the gemm kernels sum each value of a group in the order and with
+        // the operations of gemv, so dst gets the same values, while each block of src0 is read once for four rows.
+        // Group g of expert a is at wdata_groups + (group_start(a) + g)*4*nbw1.
+        gemm_fn_t gemm_kernel = nullptr;
+        if constexpr (mmid_gemm) {
+            if (ne12 >= 4) {
+                gemm_kernel = mmid_gemm_kernel(this, src0->type);
+            }
+        }
+        const bool use_gemm = gemm_kernel != nullptr;
+        char  * wdata_groups = nullptr;
+        float * gemm_out     = nullptr;
+        if (use_gemm) {
+            wdata_groups = (char *) GGML_PAD((uintptr_t) (matrix_rows + n_as*ne12), 64);
+            gemm_out     = (float *) (wdata_groups + GGML_PAD(nbw1*(int64_t) n_ids*ids->ne[1], 64));
+            GGML_ASSERT((char *) (gemm_out + MMID_GEMM_ROWS*(ne01 + 16*nth)) <= (char *) params->wdata + params->wsize);
+
+            int64_t n_groups = 0;
+            for (int a = 0; a < n_as; ++a) {
+                n_groups += matrix_row_counts[a] / 4;
+            }
+            if (n_groups > 0) {
+                const int64_t g_start = ith*n_groups/nth;
+                const int64_t g_end   = (ith + 1)*n_groups/nth;
+                int64_t g0 = 0; // first group of expert a
+                for (int a = 0; a < n_as && g0 < g_end; ++a) {
+                    const int64_t na = matrix_row_counts[a] / 4;
+                    for (int64_t g = std::max(g_start, g0); g < std::min(g_end, g0 + na); ++g) {
+                        const char * rows[4];
+                        for (int r = 0; r < 4; ++r) {
+                            const mmid_row_mapping rm = MMID_MATRIX_ROW(a, 4*(g - g0) + r);
+                            rows[r] = wdata + (rm.i1 % ne11)*nbw1 + rm.i2*nbw2;
+                        }
+                        ggml_repack_interleave_rows4<INTER_SIZE, PARAM_TYPE>(rows, wdata_groups + g*4*nbw1, ne10);
+                    }
+                    g0 += na;
+                }
+                ggml_barrier(params->threadpool);
+            }
+        }
+
         // compute each matrix multiplication in sequence
+        int64_t group_start = 0;
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -4915,7 +5111,27 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 return;
             }
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
+            int ir1 = 0;
+            if (use_gemm) {
+                const int64_t ncols   = src0_cur_end - src0_cur_start;
+                const int64_t ld      = ne01 + 16*nth;                  // row stride of gemm_out
+                float *       out     = gemm_out + src0_cur_start + 16*ith; // this thread's columns, apart from the others'
+                const int64_t n_gemm  = nr1 - nr1 % 4;
+                for (; ir1 < n_gemm; ir1 += MMID_GEMM_ROWS) {
+                    const int nr = (int) std::min<int64_t>(MMID_GEMM_ROWS, n_gemm - ir1);
+                    gemm_kernel(
+                        ne00, out, ld, src0_cur + src0_cur_start * nb01,
+                        wdata_groups + (group_start + ir1/4)*4*nbw1, nr, ncols);
+                    for (int r = 0; r < nr; ++r) {
+                        const mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + r);
+                        memcpy((float *) ((char *) dst->data + rm.i1*nb1 + rm.i2*nb2) + src0_cur_start, out + r*ld, ncols*sizeof(float));
+                    }
+                }
+                ir1 = (int) n_gemm;
+                group_start += nr1 / 4;
+            }
+
+            for (; ir1 < nr1; ir1++) {
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
                 const int id = row_mapping.i1;  // selected expert index

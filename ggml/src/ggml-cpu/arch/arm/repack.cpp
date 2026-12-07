@@ -4590,6 +4590,185 @@ static inline void gemm_q4_K_q5_K_8x8_tile(int nb, float * GGML_RESTRICT s, size
     }
 }
 
+// q4_K / q5_K tile with the float operations of ggml_gemv_q4_K_8x8_q8_K / ggml_gemv_q5_K_8x8_q8_K for each row and in
+// their order: the products of each 32-value subblock are summed exactly in int32 (smmla), converted, scaled and added
+// one subblock at a time, and the mins are subtracted per block (q4_K) or per 64 values (q5_K), as gemv does. Each row
+// gets gemv's values bit for bit, while each block of weights is unpacked once for 4 * nrb rows.
+template <typename block_tx8, int nrb>
+static inline void gemm_q4_K_q5_K_8x8_gemv_order_tile(int nb, float * GGML_RESTRICT s, size_t bs,
+                                                      const block_tx8 * GGML_RESTRICT q4_ptr,
+                                                      const block_q8_Kx4 * GGML_RESTRICT q8_ptr) {
+    constexpr bool   is_q5 = std::is_same<block_tx8, block_q5_Kx8>::value;
+    const uint8x16_t m4b   = vdupq_n_u8(0x0f);
+    const uint8x16_t mone  = vdupq_n_u8(1);
+    const uint8x16_t mtwo  = vdupq_n_u8(2);
+
+    // smmla layout: [c0r0 c0r1 c1r0 c1r1] for column pair cp and row pair rp
+    float32x4_t acc_mm[nrb * 2][4];
+    for (int rp = 0; rp < nrb * 2; rp++) {
+        for (int cp = 0; cp < 4; cp++) {
+            acc_mm[rp][cp] = vdupq_n_f32(0);
+        }
+    }
+
+    for (int b = 0; b < nb; b++) {
+        int16x8_t sc16[8];
+        int16x8_t mins[8];
+        for (int j = 0; j < 8; j++) {
+            int8_t sc[8];
+            decode_q_Kx8_6bit_scales(&q4_ptr[b].scales[j * 12], &mins[j], sc);
+            sc16[j] = vmovl_s8(vld1_s8(sc));
+        }
+
+        float32x4_t dv[4], mv[4];
+        {
+            const float32x4_t d_lo    = vcvt_f32_f16(vld1_f16((const __fp16 *) q4_ptr[b].d));
+            const float32x4_t d_hi    = vcvt_f32_f16(vld1_f16((const __fp16 *) q4_ptr[b].d + 4));
+            const float32x4_t dmin_lo = vcvt_f32_f16(vld1_f16((const __fp16 *) q4_ptr[b].dmin));
+            const float32x4_t dmin_hi = vcvt_f32_f16(vld1_f16((const __fp16 *) q4_ptr[b].dmin + 4));
+            dv[0] = vzip1q_f32(d_lo, d_lo);
+            dv[1] = vzip2q_f32(d_lo, d_lo);
+            dv[2] = vzip1q_f32(d_hi, d_hi);
+            dv[3] = vzip2q_f32(d_hi, d_hi);
+            mv[0] = vzip1q_f32(dmin_lo, dmin_lo);
+            mv[1] = vzip2q_f32(dmin_lo, dmin_lo);
+            mv[2] = vzip1q_f32(dmin_hi, dmin_hi);
+            mv[3] = vzip2q_f32(dmin_hi, dmin_hi);
+        }
+        float32x4_t qv[nrb * 2];
+        for (int rp = 0; rp < nrb * 2; rp++) {
+            const float32x4_t q8d = vld1q_f32(q8_ptr[(rp >> 1) * nb + b].d);
+            qv[rp] = (rp & 1) == 0 ? vcombine_f32(vget_low_f32(q8d), vget_low_f32(q8d)) : vcombine_f32(vget_high_f32(q8d), vget_high_f32(q8d));
+        }
+
+        // q5_K: sums of the 32-value subblocks of each row, [r0 r1 r0 r1] per row pair
+        int32x4_t bsum_sb[is_q5 ? nrb * 2 : 1][8];
+        if constexpr (is_q5) {
+            for (int rp = 0; rp < nrb * 2; rp++) {
+                const int16_t * bsums = q8_ptr[(rp >> 1) * nb + b].bsums;
+                for (int j = 0; j < 8; j++) {
+                    const int     i0 = 16 * (j >> 1) + 4 * (2 * (rp & 1)) + 2 * (j & 1);
+                    const int32_t b0 = bsums[i0] + bsums[i0 + 1];
+                    const int32_t b1 = bsums[i0 + 4] + bsums[i0 + 5];
+                    const int32x2_t t = vset_lane_s32(b1, vdup_n_s32(b0), 1);
+                    bsum_sb[rp][j] = vcombine_s32(t, t);
+                }
+            }
+        }
+
+        for (int cp = 0; cp < 4; cp++) {
+            float32x4_t a[nrb * 2];
+            float32x4_t scale[nrb * 2];
+            for (int rp = 0; rp < nrb * 2; rp++) {
+                a[rp]     = acc_mm[rp][cp];
+                scale[rp] = vmulq_f32(dv[cp], qv[rp]);
+            }
+            for (int sb = 0; sb < QK_K / 64; sb++) {
+                const uint8_t * q4_base = q4_ptr[b].qs + sb * QK_K + 16 * cp;
+                uint8x16_t raw[4];
+                for (int k = 0; k < 4; k++) {
+                    raw[k] = vld1q_u8(q4_base + 64 * k);
+                }
+                uint8x16_t qh[4];
+                if constexpr (is_q5) {
+                    for (int k = 0; k < 4; k++) {
+                        qh[k] = vshlq_u8(vld1q_u8(q4_ptr[b].qh + 16 * cp + 64 * k), vdupq_n_s8(-2 * sb));
+                    }
+                }
+                for (int i = 0; i < 2; i++) {
+                    int32x4_t sum[nrb * 2];
+                    for (int rp = 0; rp < nrb * 2; rp++) {
+                        sum[rp] = vdupq_n_s32(0);
+                    }
+                    for (int k = 0; k < 4; k++) {
+                        uint8x16_t wu = i == 0 ? vandq_u8(raw[k], m4b) : vshrq_n_u8(raw[k], 4);
+                        if constexpr (is_q5) {
+                            wu = i == 0 ? vsliq_n_u8(wu, vandq_u8(qh[k], mone), 4) : vorrq_u8(wu, vshlq_n_u8(vandq_u8(qh[k], mtwo), 3));
+                        }
+                        const int8x16_t w = vreinterpretq_s8_u8(wu);
+                        for (int rp = 0; rp < nrb * 2; rp++) {
+                            const int8_t * q8 = q8_ptr[(rp >> 1) * nb + b].qs + sb * 256 + (4 * i + k) * 32 + (rp & 1) * 16;
+                            sum[rp] = vmmlaq_s32(sum[rp], w, vld1q_s8(q8));
+                        }
+                    }
+                    // column scales of this subblock, [c0 c0 c1 c1]
+                    const int16x8_t z  = (cp >> 1) == 0 ? vzip1q_s16(sc16[2 * sb + i], sc16[2 * sb + i]) : vzip2q_s16(sc16[2 * sb + i], sc16[2 * sb + i]);
+                    const int32x4_t sc = (cp & 1) == 0 ? vmovl_s16(vget_low_s16(z)) : vmovl_high_s16(z);
+                    for (int rp = 0; rp < nrb * 2; rp++) {
+                        a[rp] = vfmaq_f32(a[rp], scale[rp], vcvtq_f32_s32(vmulq_s32(sc, sum[rp])));
+                    }
+                }
+                if constexpr (is_q5) {
+                    const int16x8_t zl = (cp >> 1) == 0 ? vzip1q_s16(mins[2 * sb], mins[2 * sb]) : vzip2q_s16(mins[2 * sb], mins[2 * sb]);
+                    const int16x8_t zh = (cp >> 1) == 0 ? vzip1q_s16(mins[2 * sb + 1], mins[2 * sb + 1]) : vzip2q_s16(mins[2 * sb + 1], mins[2 * sb + 1]);
+                    const int32x4_t ml = (cp & 1) == 0 ? vmovl_s16(vget_low_s16(zl)) : vmovl_high_s16(zl);
+                    const int32x4_t mh = (cp & 1) == 0 ? vmovl_s16(vget_low_s16(zh)) : vmovl_high_s16(zh);
+                    for (int rp = 0; rp < nrb * 2; rp++) {
+                        const int32x4_t bias = vmlaq_s32(vmulq_s32(bsum_sb[rp][2 * sb], ml), bsum_sb[rp][2 * sb + 1], mh);
+                        a[rp] = vmlsq_f32(a[rp], vmulq_f32(mv[cp], qv[rp]), vcvtq_f32_s32(bias));
+                    }
+                }
+            }
+            for (int rp = 0; rp < nrb * 2; rp++) {
+                acc_mm[rp][cp] = a[rp];
+            }
+        }
+
+        if constexpr (!is_q5) {
+            // mins x bsums of the whole block (exact in int32), subtracted once per block as in gemv
+            static const uint8_t mins_idx[4][16] = {
+                { 0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57 },
+                { 2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59 },
+                { 4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61 },
+                { 6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63 },
+            };
+            static const uint8_t bsum_idx[2][16] = {
+                { 0, 1, 8, 9, 16, 17, 24, 25, 2, 3, 10, 11, 18, 19, 26, 27 },
+                { 4, 5, 12, 13, 20, 21, 28, 29, 6, 7, 14, 15, 22, 23, 30, 31 },
+            };
+            const int8x16x4_t mins8 = { {
+                vcombine_s8(vmovn_s16(mins[0]), vmovn_s16(mins[1])),
+                vcombine_s8(vmovn_s16(mins[2]), vmovn_s16(mins[3])),
+                vcombine_s8(vmovn_s16(mins[4]), vmovn_s16(mins[5])),
+                vcombine_s8(vmovn_s16(mins[6]), vmovn_s16(mins[7])),
+            } };
+            int8x16_t mins_cp[4];
+            for (int cp = 0; cp < 4; cp++) {
+                mins_cp[cp] = vqtbl4q_s8(mins8, vld1q_u8(mins_idx[cp]));
+            }
+            for (int g = 0; g < nrb; g++) {
+                const block_q8_Kx4 * q8b = &q8_ptr[g * nb + b];
+                int8x16x2_t bs_lo, bs_hi;
+                for (int k = 0; k < 2; k++) {
+                    const int16x8_t p0 = vpaddq_s16(vld1q_s16(q8b->bsums + 32 * k), vld1q_s16(q8b->bsums + 32 * k + 8));
+                    const int16x8_t p1 = vpaddq_s16(vld1q_s16(q8b->bsums + 32 * k + 16), vld1q_s16(q8b->bsums + 32 * k + 24));
+                    const int16x8_t m7 = vdupq_n_s16(0x7f);
+                    bs_lo.val[k] = vcombine_s8(vmovn_s16(vandq_s16(p0, m7)), vmovn_s16(vandq_s16(p1, m7)));
+                    bs_hi.val[k] = vcombine_s8(vmovn_s16(vshrq_n_s16(p0, 7)), vmovn_s16(vshrq_n_s16(p1, 7)));
+                }
+                for (int h = 0; h < 2; h++) {
+                    const int rp = 2 * g + h;
+                    const int8x16_t lo = vqtbl2q_s8(bs_lo, vld1q_u8(bsum_idx[h]));
+                    const int8x16_t hi = vqtbl2q_s8(bs_hi, vld1q_u8(bsum_idx[h]));
+                    for (int cp = 0; cp < 4; cp++) {
+                        int32x4_t bias = vmmlaq_s32(vdupq_n_s32(0), mins_cp[cp], hi);
+                        bias = vmmlaq_s32(vshlq_n_s32(bias, 7), mins_cp[cp], lo);
+                        acc_mm[rp][cp] = vmlsq_f32(acc_mm[rp][cp], vcvtq_f32_s32(bias), vmulq_f32(mv[cp], qv[rp]));
+                    }
+                }
+            }
+        }
+    }
+
+    for (int rp = 0; rp < nrb * 2; rp++) {
+        float * row = s + 2 * rp * bs;
+        vst1q_f32(row,          vuzp1q_f32(acc_mm[rp][0], acc_mm[rp][1]));
+        vst1q_f32(row + 4,      vuzp1q_f32(acc_mm[rp][2], acc_mm[rp][3]));
+        vst1q_f32(row + bs,     vuzp2q_f32(acc_mm[rp][0], acc_mm[rp][1]));
+        vst1q_f32(row + bs + 4, vuzp2q_f32(acc_mm[rp][2], acc_mm[rp][3]));
+    }
+}
+
 // q6_K tile: 4 * nrb activation rows x 8 interleaved columns
 template <int nrb>
 static inline void gemm_q6_K_8x8_tile(int nb, float * GGML_RESTRICT s, size_t bs,
@@ -5059,6 +5238,23 @@ void ggml_gemm_q5_K_8x8_q8_K(int                        n,
 #endif  // defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
     ggml_gemm_q5_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
 }
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+// gemm with gemv's values for every row (see gemm_q4_K_q5_K_8x8_gemv_order_tile), for MUL_MAT_ID prompts
+template <typename block_tx8>
+static void ggml_gemm_q_K_8x8_q8_K_gemv_order(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    // 16 activation rows per pass (4 tiles of 4 rows), the remainder 4 rows at a time: fastest of 4, 8 and 16 rows
+    ggml_gemm_q_Kx8_q8_K_tiles<block_tx8, gemm_q4_K_q5_K_8x8_gemv_order_tile<block_tx8, 1>, gemm_q4_K_q5_K_8x8_gemv_order_tile<block_tx8, 4>, 16>(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q4_K_8x8_q8_K_gemv_order(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    ggml_gemm_q_K_8x8_q8_K_gemv_order<block_q4_Kx8>(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q5_K_8x8_q8_K_gemv_order(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    ggml_gemm_q_K_8x8_q8_K_gemv_order<block_q5_Kx8>(n, s, bs, vx, vy, nr, nc);
+}
+#endif  // defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
 
 void ggml_gemm_q6_K_8x4_q8_K(int                        n,
                              float * GGML_RESTRICT      s,

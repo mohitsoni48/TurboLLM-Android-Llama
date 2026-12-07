@@ -590,7 +590,8 @@ void ggml_threadpool_chunk_nb_done(struct ggml_threadpool * tp, int nth);
 //   default            upstream's results bit for bit, except with a Q8_0 cache: it has its own kernels, which are faster and
 //                      do not round the query to 8 bits on prompts
 //   GGML_CPU_EXACT=1   upstream's results in every case
-//   GGML_CPU_FAST=1    F16 and F32 caches also use kernels that sum in another order and take exp from a polynomial
+//   GGML_CPU_FAST=1    F16 and F32 caches also use kernels that sum in another order and take exp from a polynomial,
+//                      and MoE prompts run the repacked gemm also where it sums in another order than the gemv
 //                      (single precision as before, the last bits differ)
 enum ggml_cpu_math {
     GGML_CPU_MATH_DEFAULT = 0,
