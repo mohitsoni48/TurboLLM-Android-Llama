@@ -381,3 +381,27 @@ kernel void kernel_cpy_f32_i32(
         out[0] = convert_int_rtz(src[0]);
     }
 }
+
+// a copy of whole 32-bit words, 4 per work-item and the rest by the last one: a byte copy in the device's memory (a cache that
+// grows moves its rows with it), faster than clEnqueueCopyBuffer on Mali
+kernel void kernel_cpy_u32_flat(
+        global uint * src0,
+        ulong offset0,
+        global uint * dst,
+        ulong offsetd,
+        ulong ne,
+        ulong n4
+) {
+    src0 = (global uint*)((global char*)src0 + offset0);
+    dst  = (global uint*)((global char*)dst  + offsetd);
+
+    const ulong i = get_global_id(0);
+
+    if (i < n4) {
+        vstore4(vload4(i, src0), i, dst);
+    } else if (i == n4) {
+        for (ulong t = n4 * 4; t < ne; ++t) {
+            dst[t] = src0[t];
+        }
+    }
+}

@@ -1075,6 +1075,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_cpy_f16_f16, kernel_cpy_f16_f32, kernel_cpy_f32_f16, kernel_cpy_f32_f32, kernel_cpy_i32_i32, kernel_cpy_i32_f32, kernel_cpy_f32_i32;
     cl_kernel kernel_cpy_f32_f32_pack = nullptr;
     cl_kernel kernel_cpy_f32_f32_flat = nullptr;
+    cl_kernel kernel_cpy_u32_flat = nullptr;     // byte copies of whole words (buffer cpy_tensor)
     cl_kernel kernel_mul_mat_f32_f32;
     cl_kernel kernel_mul_mv_f32_f32_r2 = nullptr;
     cl_kernel kernel_fwht[2] = {};
@@ -3378,6 +3379,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             cl_kernel k = clCreateKernel(prog, "kernel_cpy_f32_f32_flat", &err_flat);
             if (err_flat == CL_SUCCESS) {
                 backend_ctx->kernel_cpy_f32_f32_flat = k;
+            }
+            k = clCreateKernel(prog, "kernel_cpy_u32_flat", &err_flat);
+            if (err_flat == CL_SUCCESS) {
+                backend_ctx->kernel_cpy_u32_flat = k;
             }
         }
         CL_CHECK((backend_ctx->kernel_cpy_i32_i32 = clCreateKernel(prog, "kernel_cpy_i32_i32", &err), err));
@@ -21430,6 +21435,75 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
     CL_CHECK(clFlush(queue));
 }
 
+// a copy in this device's memory, for tensors in their plain layout (a cache that grows moves its rows to its new buffer with
+// it, in place of a round trip through the host). Waited for, so that the caller can free the source at once.
+static bool ggml_backend_opencl_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    const ggml_backend_buffer_t src_buf = src->view_src != nullptr ? src->view_src->buffer : src->buffer;
+    if (src_buf == nullptr || src_buf->buft != buffer->buft || src->extra == nullptr || dst->extra == nullptr ||
+        src->type != dst->type || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || ggml_nbytes(src) != ggml_nbytes(dst)) {
+        return false;
+    }
+    // weights may be in the layouts of their kernels; other quantized types are converted to those when they are set
+    if (ggml_backend_buffer_get_usage(src_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        ggml_backend_buffer_get_usage(buffer)  == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    switch (src->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_I32:
+            break;
+        case GGML_TYPE_Q8_0:
+            if (ggml_cl_is_q8_0_soa(src) || ggml_cl_is_q8_0_soa(dst)) {
+                return false;
+            }
+            break;
+        case GGML_TYPE_Q4_0:
+            if (ggml_cl_is_q4_0_soa(src) || ggml_cl_is_q4_0_soa(dst)) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    const ggml_tensor_extra_cl * es = (const ggml_tensor_extra_cl *) src->extra;
+    const ggml_tensor_extra_cl * ed = (const ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong off_s  = es->offset + src->view_offs;
+    const cl_ulong off_d  = ed->offset + dst->view_offs;
+    const size_t nbytes = ggml_nbytes(src);
+    // between two buffers only (the streams of one cache, in one buffer, keep the copy through the host)
+    if (es->data_device == ed->data_device) {
+        return false;
+    }
+    if (nbytes == 0) {
+        return true;
+    }
+    ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
+    ggml_backend_opencl_context * backend_ctx = dev_ctx->backend_ctx;
+    sync_with_other_backends(backend_ctx);
+    // a kernel copies faster than clEnqueueCopyBuffer on Mali
+    if (backend_ctx->kernel_cpy_u32_flat != nullptr && nbytes % 4 == 0 && off_s % 4 == 0 && off_d % 4 == 0) {
+        cl_kernel k = backend_ctx->kernel_cpy_u32_flat;
+        const cl_ulong ne = nbytes/4;
+        const cl_ulong n4 = ne/4;
+        CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &es->data_device));
+        CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &off_s));
+        CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &ed->data_device));
+        CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &off_d));
+        CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_ulong), &ne));
+        CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &n4));
+        const size_t items = (size_t) n4 + (ne % 4 ? 1 : 0);
+        const size_t lsz   = MIN((size_t) 64, backend_ctx->max_workgroup_size);
+        size_t global_work_size[] = { (items + lsz - 1)/lsz*lsz, 1, 1 };
+        size_t local_work_size[]  = { lsz, 1, 1 };
+        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 1, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+    } else {
+        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, es->data_device, ed->data_device, off_s, off_d, nbytes, 0, NULL, NULL));
+    }
+    CL_CHECK(clFinish(backend_ctx->queue));
+    return true;
+}
+
 static void ggml_backend_opencl_buffer_reset(ggml_backend_buffer_t buffer) {
     ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
     ctx->reset();
@@ -21444,7 +21518,7 @@ static ggml_backend_buffer_i ggml_backend_opencl_buffer_interface = {
     /* .get_tensor      = */ ggml_backend_opencl_buffer_get_tensor,
     /* .set_tensor_2d   = */ NULL,
     /* .get_tensor_2d   = */ NULL,
-    /* .cpy_tensor      = */ NULL,
+    /* .cpy_tensor      = */ ggml_backend_opencl_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_opencl_buffer_clear,
     /* .reset           = */ ggml_backend_opencl_buffer_reset,
     /* .set_tensor_n    = */ NULL,
