@@ -227,15 +227,19 @@ struct ggml_cl_vendor_params {
     bool async_input;   // the scheduler writes the host inputs of a split without waiting, then waits once (fast_async_host_input)
     bool f16_img_tb4;   // the fp16 weight matmul with 4 tokens per work-item, 2 for GEMMs with few work-groups (measured on
                         // Mali-G715); Adreno and Intel keep 2: their choice between it and their own matmuls was timed with 2
+    int  f16_img_min_n; // the smallest batch the fp16 weight matmul takes. Its cost hardly depends on the batch below 32 tokens
+                        // (every weight is expanded to fp16 and read in fp16), while the GEMVs below it cost about one token per
+                        // column: on Mali-G715 the two are level at 16-19 tokens (Qwen3-0.6B, Llama-3.2-1B, Q4_0 / Q4_K_M).
+                        // Adreno and Intel keep 32, the size their timing ran at.
 };
 
 static ggml_cl_vendor_params ggml_cl_vendor_params_for(GPU_FAMILY gpu_family) {
     switch (gpu_family) {
-        case GPU_FAMILY::MALI:    return { true,  true,  false, true,  true,  true,  true  };
-        case GPU_FAMILY::ADRENO:  return { true,  true,  true,  false, false, false, false };
-        case GPU_FAMILY::INTEL:   return { true,  true,  true,  false, false, false, false };
-        case GPU_FAMILY::GENERIC: return { true,  true,  false, true,  true,  true,  true  };
-        default:                  return { false, false, true,  false, false, false, false };
+        case GPU_FAMILY::MALI:    return { true,  true,  false, true,  true,  true,  true,  20 };
+        case GPU_FAMILY::ADRENO:  return { true,  true,  true,  false, false, false, false, 32 };
+        case GPU_FAMILY::INTEL:   return { true,  true,  true,  false, false, false, false, 32 };
+        case GPU_FAMILY::GENERIC: return { true,  true,  false, true,  true,  true,  true,  20 };
+        default:                  return { false, false, true,  false, false, false, false, 32 };
     }
 }
 
@@ -39579,7 +39583,7 @@ static bool ggml_cl_f16_img_shape_ok(ggml_backend_opencl_context * backend_ctx, 
     const ggml_tensor * src1 = dst->src[1];
     return dst->op == GGML_OP_MUL_MAT && backend_ctx->kernel_mul_mm_f16_img != nullptr && backend_ctx->kernel_f16_act_to_image != nullptr &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_prec_get_src(dst, 1) != GGML_PREC_F16 &&
-        src1->ne[1] >= 32 && src0->ne[1] % 16 == 0 && src0->ne[0] % 32 == 0 &&
+        src1->ne[1] >= ggml_cl_vendor_params_for(backend_ctx->gpu_family).f16_img_min_n && src0->ne[1] % 16 == 0 && src0->ne[0] % 32 == 0 &&
         src0->ne[2]*src0->ne[3] == 1 && src1->ne[2]*src1->ne[3] == 1 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
 }
@@ -41776,11 +41780,13 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
         return;
     }
 
+    // q4_0 batches of a few tokens: the 16-wide family runs them on the GEMV below (8x_flat, one launch per token), which
+    // is 1.3-1.9x faster on Mali-G715 than the 1d_16x kernel this branch takes for Intel
     if (!ggml_is_transposed(src0) &&
         !ggml_is_transposed(src1) &&
         src1t == GGML_TYPE_F32 &&
         ne00%32 == 0 &&
-        ne11 > 2) {
+        ne11 > 2 && !ggml_cl_sg16_family(backend_ctx->gpu_family)) {
 #ifdef GGML_OPENCL_SOA_Q
         // Set up kernel.
         switch(src0t) {
