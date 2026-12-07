@@ -1418,6 +1418,10 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_mul_mm_id_f32_f32;
     cl_kernel kernel_mul_mv_id_q4_0_f32_8x_flat;
     cl_kernel kernel_mul_mv_id_q8_0_f32, kernel_mul_mv_id_q8_0_f32_flat;
+    cl_kernel kernel_mul_mv_id_q4_1_f32_flat = nullptr;  // 16-wide kernel family only
+    cl_kernel kernel_mul_mv_id_q4_K_f32_flat = nullptr;  // 16-wide kernel family only
+    cl_kernel kernel_mul_mv_id_q5_K_f32_flat = nullptr;  // 16-wide kernel family only
+    cl_kernel kernel_mul_mv_id_q6_K_f32_flat = nullptr;  // 16-wide kernel family only
     cl_kernel kernel_mul_mv_id_mxfp4_f32;
     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
     cl_kernel kernel_mul_mm_f32_f32_l4_lm;
@@ -6700,6 +6704,66 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->kernel_mul_mv_id_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_id_q8_0_f32_flat, "kernel_mul_mv_id_q8_0_f32_flat", &err), err));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_id_q4_1_f32_flat (16-wide subgroups)
+    if (use_intel_kernels(backend_ctx)) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_id_q4_1_f32_flat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_id_q4_1_f32_flat.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        CL_CHECK((backend_ctx->kernel_mul_mv_id_q4_1_f32_flat = clCreateKernel(prog, "kernel_mul_mv_id_q4_1_f32_flat", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_id_q4_k_f32_flat (16-wide subgroups)
+    if (use_intel_kernels(backend_ctx)) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_id_q4_k_f32_flat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_id_q4_k_f32_flat.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        CL_CHECK((backend_ctx->kernel_mul_mv_id_q4_K_f32_flat = clCreateKernel(prog, "kernel_mul_mv_id_q4_K_f32_flat", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_id_q5_k_f32_flat (16-wide subgroups)
+    if (use_intel_kernels(backend_ctx)) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_id_q5_k_f32_flat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_id_q5_k_f32_flat.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        CL_CHECK((backend_ctx->kernel_mul_mv_id_q5_K_f32_flat = clCreateKernel(prog, "kernel_mul_mv_id_q5_K_f32_flat", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_id_q6_k_f32_flat (16-wide subgroups)
+    if (use_intel_kernels(backend_ctx)) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_id_q6_k_f32_flat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_id_q6_k_f32_flat.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        CL_CHECK((backend_ctx->kernel_mul_mv_id_q6_K_f32_flat = clCreateKernel(prog, "kernel_mul_mv_id_q6_K_f32_flat", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
 
@@ -15817,6 +15881,24 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                 }
             }
+#ifdef GGML_OPENCL_SOA_Q
+            // q4_1 on the 16-wide kernel family (llama-quantize's Q4_0 keeps a few expert tensors in q4_1)
+            if (op->src[0]->type == GGML_TYPE_Q4_1 && backend_ctx->kernel_mul_mv_id_q4_1_f32_flat != nullptr &&
+                op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
+                return true;
+            }
+            // q4_K, q5_K and q6_K on the same family (Q4_K_M / Q5_K_M MoE models)
+            {
+                const ggml_type t = op->src[0]->type;
+                const cl_kernel k = t == GGML_TYPE_Q4_K ? backend_ctx->kernel_mul_mv_id_q4_K_f32_flat :
+                                    t == GGML_TYPE_Q5_K ? backend_ctx->kernel_mul_mv_id_q5_K_f32_flat :
+                                    t == GGML_TYPE_Q6_K ? backend_ctx->kernel_mul_mv_id_q6_K_f32_flat : nullptr;
+                if (k != nullptr && op->src[1]->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
+                    return true;
+                }
+            }
+#endif
             // q4_0, q8_0 and mxfp4 have general MUL_MAT_ID support,
             // the quantizations here currently do not - they are only supported by Adreno with certain shapes
             if (op->src[0]->type == GGML_TYPE_Q4_1 ||
@@ -44562,6 +44644,35 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 return;
             }
 #endif //GGML_OPENCL_USE_ADRENO_KERNELS
+#ifdef GGML_OPENCL_SOA_Q
+            if (backend_ctx->kernel_mul_mv_id_q4_1_f32_flat != nullptr) {
+                kernel = backend_ctx->kernel_mul_mv_id_q4_1_f32_flat;
+                sgs  = 16;
+                nsg  = 1;
+                ndst = 4;
+
+                CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q4_1->q));
+                CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra0_q4_1->d));
+                CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra0_q4_1->m));
+                CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_mem),   &extra1->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_ulong), &offset1));
+                CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_mem),   &extra2->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_ulong), &offset2));
+                CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_mem),   &extrad->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &offsetd));
+                CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne00));
+                CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne01));
+                CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne11));
+                CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb11));
+                CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb12));
+                CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &ne20));
+                CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb21));
+                CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne0));
+                CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne1));
+                break;
+            }
+#endif // GGML_OPENCL_SOA_Q
+            GGML_ASSERT(false && "q4_1 MUL_MAT_ID: no kernel");
         }
         case GGML_TYPE_Q5_0: {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -45634,6 +45745,36 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 return;
             }
 #endif //GGML_OPENCL_USE_ADRENO_KERNELS
+#ifdef GGML_OPENCL_SOA_Q
+            if (backend_ctx->kernel_mul_mv_id_q4_K_f32_flat != nullptr) {
+                kernel = backend_ctx->kernel_mul_mv_id_q4_K_f32_flat;
+                sgs  = 16;
+                nsg  = 1;
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 2 : 16; // N_DST in mul_mv_id_q4_k_f32_flat.cl
+
+                CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q4_K->q));
+                CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra0_q4_K->s));
+                CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra0_q4_K->d));
+                CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_mem),   &extra0_q4_K->dm));
+                CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra1->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset1));
+                CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extra2->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offset2));
+                CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_mem),   &extrad->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &offsetd));
+                CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne00));
+                CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne01));
+                CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne11));
+                CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb11));
+                CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb12));
+                CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &ne20));
+                CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nb21));
+                CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne0));
+                CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &ne1));
+                break;
+            }
+#endif // GGML_OPENCL_SOA_Q
+            GGML_ASSERT(false && "q4_K MUL_MAT_ID: no kernel");
         }
         case GGML_TYPE_Q5_K: {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -45930,6 +46071,37 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 return;
             }
 #endif //GGML_OPENCL_USE_ADRENO_KERNELS
+#ifdef GGML_OPENCL_SOA_Q
+            if (backend_ctx->kernel_mul_mv_id_q5_K_f32_flat != nullptr) {
+                kernel = backend_ctx->kernel_mul_mv_id_q5_K_f32_flat;
+                sgs  = 16;
+                nsg  = 1;
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 4 : 8; // N_DST in mul_mv_id_q5_k_f32_flat.cl
+
+                CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q5_K->q));
+                CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra0_q5_K->qh));
+                CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra0_q5_K->s));
+                CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_mem),   &extra0_q5_K->d));
+                CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra0_q5_K->dm));
+                CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_mem),   &extra1->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_ulong), &offset1));
+                CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_mem),   &extra2->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &offset2));
+                CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_mem),   &extrad->data_device));
+                CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &offsetd));
+                CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne00));
+                CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne01));
+                CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne11));
+                CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb11));
+                CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb12));
+                CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne20));
+                CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nb21));
+                CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &ne0));
+                CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne1));
+                break;
+            }
+#endif // GGML_OPENCL_SOA_Q
+            GGML_ASSERT(false && "q5_K MUL_MAT_ID: no kernel");
         }
         case GGML_TYPE_Q6_K: {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -46227,6 +46399,36 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 return;
             }
 #endif //GGML_OPENCL_USE_ADRENO_KERNELS
+#ifdef GGML_OPENCL_SOA_Q
+            if (backend_ctx->kernel_mul_mv_id_q6_K_f32_flat != nullptr) {
+                kernel = backend_ctx->kernel_mul_mv_id_q6_K_f32_flat;
+                sgs  = 16;
+                nsg  = 2;
+                ndst = 4;
+
+                CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q6_K->ql));
+                CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra0_q6_K->qh));
+                CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra0_q6_K->s));
+                CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_mem),   &extra0_q6_K->d));
+                CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra1->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset1));
+                CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extra2->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offset2));
+                CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_mem),   &extrad->data_device));
+                CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &offsetd));
+                CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne00));
+                CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne01));
+                CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne11));
+                CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb11));
+                CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb12));
+                CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &ne20));
+                CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nb21));
+                CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne0));
+                CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &ne1));
+                break;
+            }
+#endif // GGML_OPENCL_SOA_Q
+            GGML_ASSERT(false && "q6_K MUL_MAT_ID: no kernel");
         }
         case GGML_TYPE_MXFP4: {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS

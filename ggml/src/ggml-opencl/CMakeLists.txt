@@ -296,6 +296,10 @@ set(GGML_OPENCL_KERNELS
     mul_mm_id_f32_f32
     mul_mv_id_q8_0_f32
     mul_mv_id_q8_0_f32_flat
+    mul_mv_id_q4_1_f32_flat
+    mul_mv_id_q4_k_f32_flat
+    mul_mv_id_q5_k_f32_flat
+    mul_mv_id_q6_k_f32_flat
     mul_mv_id_mxfp4_f32
     mul_mv_id_mxfp4_f32_flat
     mul_mat_id_utils
