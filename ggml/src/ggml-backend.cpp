@@ -1697,6 +1697,50 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
     }
 
+    // pass 2.6: an op on the CPU without weights that reads results of one backend and buffers that backend borrows (e.g. the
+    // flash attention of a layer whose neighbors in the graph are cache writes, placed by pass 2.5, and the recurrent state
+    // copies of the next layer, so that no expansion reached it) moves to that backend (only with op_offload, as 2.5)
+    for (int i = 0; sched->op_offload && i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        int * node_backend_id = &tensor_backend_id(node);
+        if (ggml_is_view_op(node->op) || node->buffer != NULL || node->view_src != NULL || *node_backend_id != sched->n_backends - 1) {
+            continue;
+        }
+        int  src_backend_id = -1;
+        bool ok = true;
+        bool any_borrowed = false;
+        for (int j = 0; j < GGML_MAX_SRC && ok; j++) {
+            struct ggml_tensor * src = node->src[j];
+            if (src == NULL || (src->flags & GGML_TENSOR_FLAG_INPUT)) {
+                continue;
+            }
+            ggml_backend_buffer_t buffer = src->view_src ? src->view_src->buffer : src->buffer;
+            if (buffer != NULL) {
+                ok = buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+                any_borrowed = true;  // checked against the backend below
+                continue;
+            }
+            int id = tensor_backend_id(src) != -1 ? tensor_backend_id(src) : (src->view_src ? tensor_backend_id(src->view_src) : -1);
+            ok = id != -1 && id != sched->n_backends - 1 && (src_backend_id == -1 || id == src_backend_id);
+            src_backend_id = id;
+        }
+        if (!ok || src_backend_id == -1 || !any_borrowed) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC && ok; j++) {
+            struct ggml_tensor * src = node->src[j];
+            if (src == NULL || (src->flags & GGML_TENSOR_FLAG_INPUT)) {
+                continue;
+            }
+            ggml_backend_buffer_t buffer = src->view_src ? src->view_src->buffer : src->buffer;
+            ok = buffer == NULL || ggml_backend_sched_buft_borrowed(sched, buffer->buft, src_backend_id);
+        }
+        if (ok && ggml_backend_supports_op(sched->backends[src_backend_id], node)) {
+            *node_backend_id = src_backend_id;
+            SET_CAUSE(node, "2.6.brw");
+        }
+    }
+
     // pass 3: upgrade nodes to higher prio backends with compatible buffer types
     // if the tensor is already in the same buffer type (*) as another higher priority backend, we should move it there
     // however, we also need to verify that the sources are in compatible buffer types
