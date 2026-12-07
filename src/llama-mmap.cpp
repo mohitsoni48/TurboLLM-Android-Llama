@@ -1146,11 +1146,21 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
+#if defined(__linux__)
+    // one MADV_WILLNEED reads at most one readahead window on Linux (force_page_cache_ra clamps it to
+    // max(io_pages, ra_pages), 128 KiB by default), so a longer range is hinted in steps of that size
+    const size_t step = std::max<size_t>(128*1024, page);
+#else
+    const size_t step = SIZE_MAX;
+#endif
     for (const auto & range : mr) {
-        // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+        for (size_t offs = 0; offs < range.size; offs += step) {
+            const size_t len = std::min(step, range.size - offs);
+            // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
+            if (madvise((char *) const_cast<void *>(range.addr) + offs, len, MADV_WILLNEED) != 0) {
+                LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
+                return;
+            }
         }
     }
 #endif

@@ -2049,8 +2049,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    // device host memory is committed when it is allocated: reading the whole file in first would hold both at once
-    ml.init_mappings(repack_host_buft == nullptr, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // reading the whole file in first (MAP_POPULATE) only pays off for weights that stay in the mapping: weights copied to
+    // another buffer (repacked, offloaded, or in device host memory, which is committed when it is allocated) are read once
+    // by the copy, so populating the file for them holds every page twice at the peak of the load. The loader reads each
+    // copied weight ahead of its copy instead.
+    size_t bytes_mapped = 0;
+    size_t bytes_copied = 0;
+    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        if (ctx_key.lazy) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ctx_key.buft;
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (!dev) {
+            dev = cpu_dev;
+        }
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        const bool mapped = ml.use_mmap && use_mmap_buffer && props.caps.buffer_from_host_ptr && buft == ggml_backend_dev_buffer_type(dev);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+            (mapped ? bytes_mapped : bytes_copied) += ggml_nbytes(t);
+        }
+    }
+    const bool prefetch_file = repack_host_buft == nullptr && !ml.no_alloc && bytes_copied <= bytes_mapped;
+    ml.init_mappings(prefetch_file, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers

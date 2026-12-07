@@ -1612,6 +1612,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         mmaps_used.reserve(files.size());
         mmaps_used_ranges.resize(files.size());
         mmaps_copied_ranges.resize(files.size());
+        mmaps_populated.resize(files.size(), false);
         for (uint32_t idx = 0; idx < files.size(); idx++) {
             const auto & file = files[idx];
 
@@ -1630,6 +1631,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
+            // the condition of MAP_POPULATE in llama_mmap (Linux); elsewhere a prefetch is an asynchronous hint for the whole file
+            mmaps_populated[idx] = prefetch_size > 0 && !is_numa && lazy.for_file(idx).empty();
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
@@ -1883,7 +1886,19 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
-    for (struct ggml_tensor * cur : tensors) {
+    // a copied tensor is read ahead of its copy when its file was not populated: the next tensor is hinted while the current
+    // one is copied, so reading and copying overlap and at most two tensors are read ahead of the copy
+    const ggml_tensor * prefetched = nullptr;
+    auto prefetch_weight = [&](const ggml_tensor * t) {
+        const auto * w = get_weight(ggml_get_name(t));
+        if (w == nullptr || w->idx >= mappings.size() || !mappings.at(w->idx) || mmaps_populated.at(w->idx) || lazy.has(t)) {
+            return;
+        }
+        llama_prefetch({ { (const uint8_t *) mappings.at(w->idx)->addr() + w->offs, ggml_nbytes(t) } });
+        prefetched = t;
+    };
+    for (size_t it = 0; it < tensors.size(); ++it) {
+        struct ggml_tensor * cur = tensors[it];
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
@@ -1935,6 +1950,14 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
                 mmaps_used_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
             } else {
+                if (use_mmap && !lmlocks) {
+                    if (prefetched != cur) {
+                        prefetch_weight(cur);
+                    }
+                    if (it + 1 < tensors.size()) {
+                        prefetch_weight(tensors[it + 1]);
+                    }
+                }
                 ggml_backend_tensor_set(cur, data, 0, n_size);
                 mmaps_copied_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
                 // the copy is done: let go of the file pages it read (the range is unmapped at the end unless a mapped tensor shares it)
