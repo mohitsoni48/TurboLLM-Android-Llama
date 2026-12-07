@@ -579,12 +579,12 @@ extern "C" {
     LLAMA_API bool llama_supports_gpu_offload(void);
     LLAMA_API bool llama_supports_rpc        (void);
 
-    // The local GPU that a model uses when llama_model_params.devices is NULL and split_mode and main_gpu are the defaults
-    // (the first device of the default list), NULL if there is none; call it after the backends are loaded. An
-    // integrated GPU that OpenCL runs on its generic kernels (Arm Mali and other GPUs with 16-wide subgroups) is taken from
-    // OpenCL, also where Vulkan offers it too; otherwise the order is upstream's (GPUs first, then the integrated GPUs of the
-    // first backend). Name it in llama_model_params.devices for the hybrid (n_gpu_layers = 0 with op_offload), which needs a
-    // device named by the application.
+    // The first local GPU of the device list a model uses when llama_model_params.devices is NULL, with the default split
+    // mode (RPC servers come before it there), NULL if there is none; call it after the backends are loaded. An integrated
+    // GPU that OpenCL runs on its generic kernels (Arm Mali and other GPUs with 16-wide subgroups) is taken from OpenCL,
+    // also where Vulkan offers it too; otherwise the order is upstream's (GPUs first, then the integrated GPUs of the first
+    // backend). Name it in llama_model_params.devices for the hybrid (n_gpu_layers = 0 with op_offload): the OpenCL backend
+    // takes prompt batches only from a device the application named.
     LLAMA_API ggml_backend_dev_t llama_default_gpu_device(void);
 
     // NOTE: After creating a llama_context, it is recommended to query the actual values using these functions

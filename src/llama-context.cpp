@@ -501,9 +501,21 @@ llama_context::llama_context(
 
     if (!hparams.vocab_only) {
         // GPU backends
+        bool devices_skipped = false;
         for (const auto & dev : model.devices) {
             if (devices_unused) {
                 LLAMA_LOG_INFO("%s: not initialising %s: no layer is assigned to it and op_offload is off\n", __func__, ggml_backend_dev_name(dev.dev));
+                continue;
+            }
+            // A device that reads the CPU's weights only in its own host memory gets them there only when the application
+            // named it (dev_host_buffer_type, the OpenCL hybrid): with no layer on it, the default device list leaves it
+            // nothing to take.
+            if (model.n_gpu_layers() == 0 && !model.has_tensor_overrides() && cparams.ctx_other == nullptr &&
+                    cparams.moe_cache_size == 0 &&
+                    ggml_backend_dev_host_buffer_type(dev.dev) != nullptr && model.dev_host_buffer_type(dev.dev) == nullptr) {
+                LLAMA_LOG_INFO("%s: not initialising %s: it takes prompt batches (op_offload) only when the application names it "
+                               "in llama_model_params.devices (llama_default_gpu_device())\n", __func__, ggml_backend_dev_name(dev.dev));
+                devices_skipped = true;
                 continue;
             }
             ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
@@ -511,6 +523,12 @@ llama_context::llama_context(
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
             backends.emplace_back(backend);
+        }
+        // no device left to offload to: the cache and the scheduler then work as with op_offload off (the cache would
+        // otherwise still ask the skipped device what it reads, which starts its driver)
+        if (devices_skipped && backends.empty()) {
+            cparams.op_offload = false;
+            devices_unused     = true;
         }
 
         // With the layers on the CPU, a device that reads CPU buffers in place takes the weight matmuls of a prompt batch and
