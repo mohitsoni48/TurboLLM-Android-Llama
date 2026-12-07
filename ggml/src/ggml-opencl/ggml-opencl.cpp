@@ -3163,6 +3163,22 @@ static cl_mem ggml_cl_grid_image(ggml_backend_opencl_context * backend_ctx, cons
     return err == CL_SUCCESS ? img : nullptr;
 }
 
+// gated_delta_net work layout, the same for the kernel builds and the dispatch: lanes per column (a power of two that
+// divides S_v and the subgroup size) and columns per lane group (1 for one token). Upstream's 8 lanes per column at
+// S_v >= 128 suits 64-wide subgroups (Adreno). With 16-wide subgroups a whole subgroup takes one column: 8 state rows per
+// lane instead of 16 (no private-memory spills) and a full-subgroup reduction; prompts take 2 columns per lane group.
+// Measured on Mali-G715.
+static void ggml_cl_gdn_layout(int S_V, int sg_size, bool multi_token, int * lanes_per_column, int * cols_per_lane_group) {
+    int lpc = sg_size == 16 ? std::min(S_V, sg_size) : S_V >= 128 ? 8 : std::min(S_V, sg_size);
+    // Round down until it is a power of two that divides both S_V and sg_size
+    // (required for the lane-group reduction).
+    while (lpc > 1 && (((lpc & (lpc - 1)) != 0) || (S_V % lpc) != 0 || (sg_size % lpc) != 0)) {
+        lpc >>= 1;
+    }
+    *lanes_per_column    = lpc;
+    *cols_per_lane_group = !multi_token ? 1 : sg_size == 16 ? 2 : 4;
+}
+
 static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     if (backend_ctx->kernels_loaded) {
         return;
@@ -6520,23 +6536,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         for (int si = 0; si < 4; si++) {
             const int S_V = gdn_sizes[si];
 
-            // MUST match the dispatcher heuristic in ggml_cl_gated_delta_net exactly.
-            int lanes_per_column;
-            if (S_V >= 128) {
-                lanes_per_column = 8;
-            } else {
-                lanes_per_column = std::min(S_V, sg_size);
-            }
-
-            // Round LANES_PER_COLUMN down until it is:
-            //  * power-of-two
-            //  * divides both S_V and sg_size
-            while (lanes_per_column > 1 &&
-                    (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
-                    (S_V % lanes_per_column) != 0 ||
-                    (sg_size % lanes_per_column) != 0)) {
-                lanes_per_column >>= 1;
-            }
+            // the same layout as the dispatch in ggml_cl_gated_delta_net
+            int lanes_per_column, cpl_unused;
+            ggml_cl_gdn_layout(S_V, sg_size, false, &lanes_per_column, &cpl_unused);
 
             GGML_ASSERT(lanes_per_column >= 1);
             GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
@@ -6545,14 +6547,18 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 
             const bool is_partial_reduce = (lanes_per_column != 1) && (lanes_per_column < sg_size);
             int use_qcom_shuffle = 0;
+            int use_khr_shuffle  = 0;
             if (is_partial_reduce) {
                 if (backend_ctx->has_qcom_subgroup_shuffle) {
                     use_qcom_shuffle = 1;
+                } else if (backend_ctx->has_khr_subgroup_shuffle) {
+                    use_khr_shuffle = 1;
                 }
             }
             for (int kda = 0; kda < 2; kda++) {
                 for (int tgpp = 0; tgpp < 2; tgpp++) {
-                    const int cpl = (tgpp == 0) ? 1 : 4;
+                    int lpc_unused, cpl;
+                    ggml_cl_gdn_layout(S_V, sg_size, tgpp == 1, &lpc_unused, &cpl);
                     const int spw  = (tgpp == 0) ? 1 : 1;
 
                     std::string opts = compile_opts;
@@ -6562,6 +6568,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                     opts += " -DLANES_PER_COLUMN=" + std::to_string(lanes_per_column);
                     opts += " -DCOLS_PER_LANE_GROUP=" + std::to_string(cpl);
                     opts += " -DUSE_QCOM_SUBGROUP_SHUFFLE=" + std::to_string(use_qcom_shuffle);
+                    opts += " -DUSE_KHR_SUBGROUP_SHUFFLE=" + std::to_string(use_khr_shuffle);
 
                     // Since spw=1 is found to be optimal, SUBGROUPS_PER_WG > 1 code in
                     // the kernel is removed. If you want to experiment with spw > 1,
@@ -14040,6 +14047,75 @@ static int32_t ggml_cl_use_count(const ggml_cgraph * cgraph, const ggml_tensor *
     return cgraph->use_counts[pos];
 }
 
+// state_dst: the cache rows the final state goes to when the CPY after the GDN is fused (ggml_cl_gdn_cache_cpy)
+static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * state_dst = nullptr);
+
+// GATED_DELTA_NET + the CPY of its final state into the recurrent cache: the GDN kernel writes the state straight to the
+// cache rows and the CPY is skipped (upstream Metal / CUDA / SYCL do the same). Returns the CPY or nullptr; *skip: the
+// node count from the GDN to the CPY.
+static const ggml_tensor * ggml_cl_gdn_cache_cpy(const ggml_cgraph * cgraph, int node_idx, int * skip) {
+    const ggml_tensor * gdn = cgraph->nodes[node_idx];
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        ggml_get_op_params_i32(gdn, 0) != 1) {
+        return nullptr;
+    }
+    // the CPY must be the next node the graph loop computes: nothing reads the cache or the state part in between
+    int j = node_idx + 1;
+    for (; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_is_empty(n) || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_VIEW ||
+            n->op == GGML_OP_PERMUTE || n->op == GGML_OP_NONE || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        break;
+    }
+    if (j >= cgraph->n_nodes) {
+        return nullptr;
+    }
+    const ggml_tensor * cpy = cgraph->nodes[j];
+    if (cpy->op != GGML_OP_CPY || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return nullptr;
+    }
+    const int64_t S_v      = gdn->src[2]->ne[0];
+    const int64_t H        = gdn->src[2]->ne[1];
+    const int64_t n_tokens = gdn->src[2]->ne[2];
+    const int64_t n_seqs   = gdn->src[2]->ne[3];
+    const ggml_tensor * src = cpy->src[0];
+    const ggml_tensor * sd  = cpy->src[1];
+    // the source is the whole state part of this GDN's output
+    if (src->view_src != gdn || src->view_offs != (size_t) (S_v*H*n_tokens*n_seqs)*sizeof(float) || !ggml_is_contiguous(src) ||
+        ggml_nelements(src) != S_v*S_v*H*n_seqs) {
+        return nullptr;
+    }
+    if (sd->type != GGML_TYPE_F32 || !ggml_is_contiguous(sd) || ggml_nelements(sd) != ggml_nelements(src) ||
+        sd->buffer == nullptr || gdn->buffer == nullptr || sd->buffer->buft != gdn->buffer->buft) {
+        return nullptr;
+    }
+    // the GDN then leaves the state part of its output unwritten: the CPY must be its only reader
+    if (ggml_cl_use_count(cgraph, src) != 1) {
+        return nullptr;
+    }
+    // each work-group reads the old state of its columns before it writes them: the cache rows may be the state input
+    // itself, but must not overlap it otherwise, nor any other input
+    const ggml_tensor * s = gdn->src[5];
+    if (ggml_cl_tensors_overlap(s, sd)) {
+        cl_mem ms, md;
+        cl_ulong os, od;
+        ggml_cl_tensor_mem(s, &ms, &os);
+        ggml_cl_tensor_mem(sd, &md, &od);
+        if (ms != md || os != od || !ggml_is_contiguous(s) || ggml_nbytes(s) != ggml_nbytes(sd)) {
+            return nullptr;
+        }
+    }
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        if (k != 5 && gdn->src[k] != nullptr && ggml_cl_tensors_overlap(gdn->src[k], sd)) {
+            return nullptr;
+        }
+    }
+    *skip = j - node_idx;
+    return cpy;
+}
+
 // the next node from j on that the graph loop computes (skipping views and empty nodes), or n_nodes
 static int ggml_cl_next_run_node(const ggml_cgraph * cgraph, int j) {
     for (; j < cgraph->n_nodes; ++j) {
@@ -14447,6 +14523,16 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
             }
             if (last >= 0) {
                 i = last;
+                continue;
+            }
+        }
+
+        if (!backend_ctx->disable_fusion && node->op == GGML_OP_GATED_DELTA_NET) {
+            int skip = 0;
+            const ggml_tensor * cpy = ggml_cl_gdn_cache_cpy(cgraph, i, &skip);
+            if (cpy != nullptr) {
+                ggml_cl_gated_delta_net(backend, node, cpy->src[1]);
+                i += skip;
                 continue;
             }
         }
@@ -47957,7 +48043,7 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
-static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * state_dst) {
     GGML_ASSERT(dst);
     GGML_ASSERT(dst->extra);
 
@@ -48013,8 +48099,8 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     // subgroups_per_workgroup (spw) can be set to 1,2,4,8,16 for tg and 1,2,4 for pp
     // for S_v=128.
     // Empirically found that when spw=1, we get the best performance for both tg and pp
+    // (16-wide subgroups: a whole subgroup per column and cpl 2, see ggml_cl_gdn_layout)
     const int tgpp = (n_tokens == 1) ? 0 : 1;
-    const int cpl  = (tgpp == 0) ? 1 : 4;
     // spw needs adjustment when S_v != 128
     const int spw  = (tgpp == 0) ? 1 : 1;
 
@@ -48144,6 +48230,14 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_rep));
     }
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &K));
+    // the final state: the cache rows of a fused CPY (ggml_cl_gdn_cache_cpy), else the state part of dst
+    cl_mem   sout_mem = extra_dst->data_device;
+    cl_ulong off_sout = off_dst + (cl_ulong) s_off*sizeof(float);
+    if (state_dst != nullptr) {
+        ggml_cl_tensor_mem(state_dst, &sout_mem, &off_sout);
+    }
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &sout_mem));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_sout));
 
     // Subgroup size is 64 for Adreno, 32 for Intel and 16 for Mali
     const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 :
@@ -48153,28 +48247,12 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
         exit(1);
     }
 
-    // For the subgroup-shuffle kernel, we can safely prefer 8 lanes/column for S_v>=128
-    // For the subgroup-shuffle kernel:
-    //   S_v >= 128  -> prefer 8 lanes/column (good occupancy & register pressure tradeoff)
-    //   else        -> min(S_v, subgroup_size)
-    int lanes_per_column;
-    if ((int)S_v >= 128) {
-        lanes_per_column = 8;
-    } else {
-        lanes_per_column = std::min((int)S_v, sg_size);
-    }
+    // the same layout as the kernel builds in load_cl_kernels
+    int lanes_per_column, cpl;
+    ggml_cl_gdn_layout((int) S_v, sg_size, tgpp == 1, &lanes_per_column, &cpl);
 
     // Max workgroup size for Adreno 750 is 1024
     const int wg_size = sg_size * spw;
-
-    // Ensure lanes_per_column is a power-of-two and divides both S_v and subgroup_size.
-    // (Required for lane-group shuffle-xor reduction correctness.)
-    while (lanes_per_column > 1 &&
-            (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
-            (((int)S_v % lanes_per_column) != 0) ||
-            (sg_size % lanes_per_column) != 0)) {
-        lanes_per_column >>= 1;
-    }
     GGML_ASSERT(lanes_per_column >= 1);
     GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
     GGML_ASSERT(((int)S_v % lanes_per_column) == 0);
