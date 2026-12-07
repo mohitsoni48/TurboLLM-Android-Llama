@@ -12919,6 +12919,27 @@ static bool ggml_opencl_can_fuse_moe_bias_combine(const struct ggml_cgraph * cgr
 }
 
 
+// The router weights are tiny ([1,k,nt]) and may share a pool buffer with the output of a fused MoE combine: where their bytes
+// overlap the output's, they are copied into a private scratch first so the kernel never reads memory it writes; otherwise the
+// kernel reads them in place (the same values, without a copy before every combine).
+static void ggml_cl_moe_combine_weights(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * weights, const ggml_tensor * dst,
+                                        cl_mem * w_dev, cl_ulong * w_off) {
+    const ggml_tensor_extra_cl * ew = (const ggml_tensor_extra_cl *)weights->extra;
+    const ggml_tensor_extra_cl * ed = (const ggml_tensor_extra_cl *)dst->extra;
+    const cl_ulong off_w   = ew->offset + weights->view_offs;
+    const cl_ulong off_d   = ed->offset + dst->view_offs;
+    const size_t   w_bytes = ggml_nbytes(weights);
+    const size_t   d_bytes = ggml_nbytes(dst);
+    if (ew->data_device != ed->data_device || off_w + w_bytes <= off_d || off_d + d_bytes <= off_w) {
+        return;
+    }
+    backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
+    CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
+                                 off_w, 0, w_bytes, 0, NULL, NULL));
+    *w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
+    *w_off = 0;
+}
+
 // Fusion B dispatch: the combine, reading the RAW matmul output and adding the
 // per-expert bias row inline. See ggml_opencl_can_fuse_moe_bias_combine.
 static void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_tensor * add,
@@ -12952,12 +12973,9 @@ static void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_te
     const cl_ulong nb_b1 = bias->nb[1];
     const cl_ulong nb_i1 = ids->nb[1];
 
-    const size_t w_bytes = ggml_nbytes(weights);
-    backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
-    CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
-                                 off_w, 0, w_bytes, 0, NULL, NULL));
-    cl_mem   w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
-    cl_ulong w_off = 0;
+    cl_mem   w_dev = ew->data_device;
+    cl_ulong w_off = off_w;
+    ggml_cl_moe_combine_weights(backend_ctx, weights, dst, &w_dev, &w_off);
 
     cl_kernel kernel = backend_ctx->kernel_moe_combine_bias_f32;
     int a = 0;
@@ -13009,14 +13027,9 @@ static void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor 
     const cl_uint w2 = (cl_uint)(weights->nb[2] / sizeof(float));
     const cl_uint d1 = (cl_uint)(dst->nb[1] / sizeof(float));
 
-    // The router weights are tiny ([1,k,nt]) and may share a pool buffer with the output;
-    // copy them into a private scratch so the fused kernel never reads aliased memory.
-    const size_t w_bytes = ggml_nbytes(weights);
-    backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
-    CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
-                                 off_w, 0, w_bytes, 0, NULL, NULL));
-    cl_mem   w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
-    cl_ulong w_off = 0;
+    cl_mem   w_dev = ew->data_device;
+    cl_ulong w_off = off_w;
+    ggml_cl_moe_combine_weights(backend_ctx, weights, dst, &w_dev, &w_off);
 
     cl_kernel kernel = backend_ctx->kernel_moe_combine_f32;
     int a = 0;
