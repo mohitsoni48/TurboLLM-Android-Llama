@@ -806,6 +806,7 @@ struct ggml_backend_opencl_context {
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
     bool has_khr_subgroup_shuffle = false;
+    bool has_khr_subgroup_clustered_reduce = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
     bool has_arm_matrix_multiply = false;
@@ -1510,6 +1511,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_fa_stats = nullptr;
     cl_kernel kernel_fa_finish = nullptr;
     cl_kernel kernel_fa_decode_split[4] = {};  // by the number of query heads a work-group takes
+    cl_kernel kernel_fa_decode_split_d64[4] = {};  // the same for K rows of at most 64 values (FA_DEC_D64), where it built
     bool      fa_dec_sg16 = false;      // its K and V rows go by 16-wide subgroups
     cl_kernel kernel_fa_decode_merge = nullptr;
     bool      fa_dec_fold = false;      // the merge runs in the last work-group of kernel_fa_decode_split
@@ -11106,6 +11108,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // subgroup shuffle support (N_SPLIT>1 FA kernel)
     backend_ctx->has_qcom_subgroup_shuffle = strstr(ext_buffer.data(), "cl_qcom_subgroup_shuffle") != NULL;
     backend_ctx->has_khr_subgroup_shuffle = strstr(ext_buffer.data(), "cl_khr_subgroup_shuffle") != NULL;
+    backend_ctx->has_khr_subgroup_clustered_reduce = strstr(ext_buffer.data(), "cl_khr_subgroup_clustered_reduce") != NULL;
     backend_ctx->has_subgroup_shuffle = backend_ctx->has_khr_subgroup_shuffle || backend_ctx->has_qcom_subgroup_shuffle;
 
     // check for cl_khr_integer_dot_product
@@ -23679,24 +23682,48 @@ static void load_cl_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx
     CL_CHECK(clReleaseProgram(prog));
     // the single-token kernel for 1 to 3 query heads per work-group; its subgroup path takes 8.5 KB more local memory
     const bool dec_sg = backend_ctx->local_mem_size >= 4*(FA_DEC_D + 3*FA_DEC_CHUNK + FA_DEC_CHUNK/16 + 4*128)*sizeof(float);
-    // the merge is folded into the split kernel where the program has device-scope acquire/release atomics (its probe kernel)
+    // the merge is folded into the split kernel where the program has device-scope acquire/release atomics (its probe kernel),
+    // with one query head per work-group: with two or three the kernel is built without it (FA_DEC_NO_FOLD) and
+    // kernel_fa_decode_merge runs after it, which was faster on Mali-G715 (the last work-group merges every head of its group,
+    // and the fold's code made those kernels spill to memory); with one the fold was faster
     bool fold = getenv("GGML_OPENCL_DISABLE_FA_FOLD") == nullptr;
     for (int hpw = 1; hpw <= 3 && ok; hpw++) {
+        const std::string no_fold = hpw >= 2 ? " -DFA_DEC_NO_FOLD" : "";
         cl_program prog_d = build_program_from_source(backend_ctx, src.c_str(), opts + " -DFA_DECODE_ONLY -DFA_HPW=" + std::to_string(hpw) +
-                                                      (dec_sg ? "" : " -DFA_DEC_NO_SG"), false);
+                                                      (dec_sg ? "" : " -DFA_DEC_NO_SG") + no_fold, false);
         if (!prog_d) {
             ok = false;
             break;
         }
         load(prog_d, &backend_ctx->kernel_fa_decode_split[hpw], "kernel_fa_decode_split", FA_DEC_CHUNK);
-        cl_int perr;
-        cl_kernel probe = clCreateKernel(prog_d, "kernel_fa_decode_fold_probe", &perr);
-        if (perr == CL_SUCCESS) {
-            CL_CHECK(clReleaseKernel(probe));
-        } else {
-            fold = false;
+        if (hpw == 1) {
+            cl_int perr;
+            cl_kernel probe = clCreateKernel(prog_d, "kernel_fa_decode_fold_probe", &perr);
+            if (perr == CL_SUCCESS) {
+                CL_CHECK(clReleaseKernel(probe));
+            } else {
+                fold = false;
+            }
         }
         CL_CHECK(clReleaseProgram(prog_d));
+        // the build for K rows of at most 64 values (FA_DEC_D64, only where the kernel has the two-key path for them, which
+        // needs these two extensions): without the K path of longer rows the kernel keeps its values in registers on
+        // Mali-G715 (with one head per work-group it does in both builds); optional, the kernel above serves those rows where
+        // it does not build. Without the fold, as the build above.
+        if (ok && dec_sg && hpw >= 2 && backend_ctx->has_khr_subgroup_shuffle && backend_ctx->has_khr_subgroup_clustered_reduce) {
+            cl_program prog_s = build_program_from_source(backend_ctx, src.c_str(), opts + " -DFA_DECODE_ONLY -DFA_HPW=" +
+                                                          std::to_string(hpw) + " -DFA_DEC_D64" + no_fold, false);
+            if (prog_s) {
+                cl_int serr = CL_SUCCESS;
+                cl_kernel ks = clCreateKernel(prog_s, "kernel_fa_decode_split", &serr);
+                if (serr == CL_SUCCESS && ks != nullptr && backend_ctx->get_kernel_workgroup_size(ks) >= FA_DEC_CHUNK) {
+                    backend_ctx->kernel_fa_decode_split_d64[hpw] = ks;
+                } else if (serr == CL_SUCCESS && ks != nullptr) {
+                    CL_CHECK(clReleaseKernel(ks));
+                }
+                CL_CHECK(clReleaseProgram(prog_s));
+            }
+        }
     }
 #if CL_TARGET_OPENCL_VERSION >= 210
     if (ok && dec_sg) {
@@ -23862,18 +23889,20 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
 
     if (n_q == 1) {
         // query heads per work-group (measured on Mali-G715 with f16 and q8_0 caches, gqa 2 to 8, D 64 to 256): two where gqa
-        // is even (three or four were slower), else three or one; one for an f16 cache whose rows of at most 128
-        // values go by the subgroup path where gqa is 2 or 3 (each work-group reads the rows itself, from the cache, but there
-        // are 2 or 3 times as many)
+        // is even (three or four were slower), else three or one; one for an f16 cache whose rows of 113 to 128
+        // values go by the subgroup path where gqa is 2 (each work-group reads the rows itself, from the cache, but there
+        // are twice as many; with rows of 64 to 112 values one head per work-group was slower on caches of 4K-8K tokens;
+        // with gqa 3 three heads were faster)
         int hpw = gqa % 2 == 0 ? 2 : gqa % 3 == 0 ? 3 : 1;
-        if (gqa <= 3 && !k_q8 && !v_q8 && dk <= 128 && dv <= 128 && backend_ctx->fa_dec_sg16) {
+        if (gqa == 2 && !k_q8 && !v_q8 && dk <= 128 && dv <= 128 && (dk > 112 || dv > 112) && backend_ctx->fa_dec_sg16) {
             hpw = 1;
         }
         const int n_split = CEIL_DIV(n_kv, FA_DEC_CHUNK);
         const int ng = FA_DEC_CHUNK/(dv/2);
         ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_part, (size_t)n_head*n_split*(dv + 2)*sizeof(float));
 
-        cl_kernel kernel = backend_ctx->kernel_fa_decode_split[hpw];
+        cl_kernel kernel = dk <= 64 && backend_ctx->kernel_fa_decode_split_d64[hpw] != nullptr ? backend_ctx->kernel_fa_decode_split_d64[hpw]
+                                                                                             : backend_ctx->kernel_fa_decode_split[hpw];
         int a = 0;
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &mem_q));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_q));
@@ -23898,8 +23927,8 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &scale));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &k_q8));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &v_q8));
-        // one counter per head group of the launch
-        const int fold = backend_ctx->fa_dec_fold && n_head_kv*(gqa/hpw) <= 256;
+        // one counter per head group of the launch; the kernels for two or three heads per work-group have no fold
+        const int fold = backend_ctx->fa_dec_fold && hpw == 1 && n_head_kv*(gqa/hpw) <= 256;
         cl_mem cnt = backend_ctx->fa_dec_fold ? backend_ctx->fa_dec_cnt : backend_ctx->fai_part.buffer;
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &cnt));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &mem_d));
@@ -23921,7 +23950,8 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &dst->nb[1]));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &dv));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n_split));
-        size_t global_m[] = { (size_t)n_head*64, 1, 1 };
+        // one output value per work-item, 64 per work-group
+        size_t global_m[] = { (size_t)n_head*64, (size_t)CEIL_DIV(dv, 64), 1 };
         size_t local_m[]  = { 64, 1, 1 };
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_m, local_m, dst);
         return;
