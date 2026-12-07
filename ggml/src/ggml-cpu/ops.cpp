@@ -9861,53 +9861,136 @@ static inline void ggml_fa_dot_f16_f32(const int n, float * s, const ggml_fp16_t
     }
 }
 
-// For NQ accumulators y and four F16 rows x, row after row: y[j] = y[j]*m[4*j + r] (only with SCALE), then y[j] += x[r]*v[4*j + r].
-// These are ggml_vec_scale_f32 and ggml_vec_mad_f16_f32 for each row, with every x row widened once and y kept in registers. n is a multiple of 8
-template <int NQ, bool SCALE>
-static inline void ggml_fa_mad4_f16_f32(const int n, float * const * y, const ggml_fp16_t * const * x, const float * v, const float * m) {
-    float32x4_t w[NQ][4];
-    float32x4_t f[NQ][4];
-    for (int j = 0; j < NQ; ++j) {
-        for (int r = 0; r < 4; ++r) {
-            w[j][r] = vdupq_n_f32(v[4*j + r]);
-            f[j][r] = vdupq_n_f32(SCALE ? m[4*j + r] : 1.0f);
+// true if ggml_fa_dot2_f16_f32 covers rows of n values: whole 64-value chunks and, in SVE builds, 128-bit vectors
+static bool ggml_fa_dot2_f16_f32_supported(const int64_t n) {
+#if defined(__ARM_FEATURE_SVE)
+    return n % 64 == 0 && svcntw() == 4;
+#else
+    return n % 64 == 0;
+#endif
+}
+
+// s[NQ*r + j] = ggml_fa_dot_f16_f32 of key row k[r] (r = 0, 1) and query row q[j] (j < NQ <= 4), with the same operations in
+// the same order: the two keys are widened once for all NQ queries and each Q value is loaded once for both keys, and the
+// sums of a chunk are added up as soon as their operands exist (the same tree), which keeps few registers live. n is a
+// multiple of 64.
+// SVE builds (128-bit vectors): accumulator j (8 of them) takes the vectors at 4j and 32 + 4j of a chunk, the sums are
+// ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7)) and the horizontal add of FADDV, which for four lanes is the
+// (x0 + x1) + (x2 + x3) of vaddvq_f32. NEON builds: accumulator j (4 of them) takes the vectors at 4j, 16 + 4j, 32 + 4j
+// and 48 + 4j, the sums are (a0 + a2) + (a1 + a3).
+template <int NQ>
+static inline void ggml_fa_dot2_f16_f32(const int n, float * s, const ggml_fp16_t * const * k, const float * const * q) {
+    ggml_float acc[2][NQ];
+    for (int r = 0; r < 2; r++) {
+        for (int jq = 0; jq < NQ; jq++) {
+            acc[r][jq] = 0.0;
         }
     }
-    float * y0 = y[0];
-    float * y1 = y[NQ - 1];
-    for (int i = 0; i < n; i += 8) {
-        float32x4_t a0 = vld1q_f32(y0 + i + 0);
-        float32x4_t a1 = vld1q_f32(y0 + i + 4);
-        float32x4_t b0 = a0;
-        float32x4_t b1 = a1;
-        if (NQ == 2) {
-            b0 = vld1q_f32(y1 + i + 0);
-            b1 = vld1q_f32(y1 + i + 4);
-        }
-        for (int r = 0; r < 4; ++r) {
-            const float16x8_t ax = vld1q_f16((const __fp16 *)(x[r] + i));
-            const float32x4_t lo = vcvt_f32_f16(vget_low_f16 (ax));
-            const float32x4_t hi = vcvt_f32_f16(vget_high_f16(ax));
-            if (SCALE) {
-                a0 = vmulq_f32(a0, f[0][r]);
-                a1 = vmulq_f32(a1, f[0][r]);
+    const float32x4_t z = vdupq_n_f32(0.0f);
+
+    for (int i = 0; i < n; i += 64) {
+#if defined(__ARM_FEATURE_SVE)
+        float32x4_t e [2][NQ]; // a0, a2, a4 or a6 until its partner exists
+        float32x4_t lo[2][NQ]; // (a0 + a1), then (a0 + a1) + (a2 + a3)
+        float32x4_t hi[2][NQ]; // (a4 + a5)
+        for (int j = 0; j < 8; j++) {
+            float32x4_t k0[2];
+            float32x4_t k1[2];
+            for (int r = 0; r < 2; r++) {
+                const float16x8_t kv = vcombine_f16(vld1_f16((const __fp16 *) k[r] + i + 4*j), vld1_f16((const __fp16 *) k[r] + i + 32 + 4*j));
+                k0[r] = vcvt_f32_f16(vget_low_f16(kv));
+                k1[r] = vcvt_high_f32_f16(kv);
             }
-            a0 = vfmaq_f32(a0, lo, w[0][r]);
-            a1 = vfmaq_f32(a1, hi, w[0][r]);
-            if (NQ == 2) {
-                if (SCALE) {
-                    b0 = vmulq_f32(b0, f[NQ - 1][r]);
-                    b1 = vmulq_f32(b1, f[NQ - 1][r]);
+            for (int jq = 0; jq < NQ; jq++) {
+                const float32x4_t x0 = vld1q_f32(q[jq] + i + 4*j);
+                const float32x4_t x1 = vld1q_f32(q[jq] + i + 32 + 4*j);
+                for (int r = 0; r < 2; r++) {
+                    const float32x4_t p = vfmaq_f32(vfmaq_f32(z, k0[r], x0), k1[r], x1);
+                    switch (j) {
+                        case 1:  lo[r][jq] = vaddq_f32(e[r][jq], p); break;
+                        case 3:  lo[r][jq] = vaddq_f32(lo[r][jq], vaddq_f32(e[r][jq], p)); break;
+                        case 5:  hi[r][jq] = vaddq_f32(e[r][jq], p); break;
+                        case 7:  acc[r][jq] += vaddvq_f32(vaddq_f32(lo[r][jq], vaddq_f32(hi[r][jq], vaddq_f32(e[r][jq], p)))); break;
+                        default: e[r][jq] = p; break;
+                    }
                 }
-                b0 = vfmaq_f32(b0, lo, w[NQ - 1][r]);
-                b1 = vfmaq_f32(b1, hi, w[NQ - 1][r]);
             }
         }
-        vst1q_f32(y0 + i + 0, a0);
-        vst1q_f32(y0 + i + 4, a1);
-        if (NQ == 2) {
-            vst1q_f32(y1 + i + 0, b0);
-            vst1q_f32(y1 + i + 4, b1);
+#else
+        float32x4_t e[2][NQ][2]; // a0 and a1 until their partners exist, then (a0 + a2) in place of a0
+        for (int j = 0; j < 4; j++) {
+            float32x4_t kx[2][4];
+            for (int r = 0; r < 2; r++) {
+                for (int t = 0; t < 4; t++) {
+                    kx[r][t] = vcvt_f32_f16(vld1_f16((const __fp16 *) k[r] + i + 16*t + 4*j));
+                }
+            }
+            for (int jq = 0; jq < NQ; jq++) {
+                float32x4_t x[4];
+                for (int t = 0; t < 4; t++) {
+                    x[t] = vld1q_f32(q[jq] + i + 16*t + 4*j);
+                }
+                for (int r = 0; r < 2; r++) {
+                    const float32x4_t p = vfmaq_f32(vfmaq_f32(vfmaq_f32(vfmaq_f32(z, kx[r][0], x[0]), kx[r][1], x[1]), kx[r][2], x[2]), kx[r][3], x[3]);
+                    switch (j) {
+                        case 0:  e[r][jq][0] = p; break;
+                        case 1:  e[r][jq][1] = p; break;
+                        case 2:  e[r][jq][0] = vaddq_f32(e[r][jq][0], p); break;
+                        default: acc[r][jq] += vaddvq_f32(vaddq_f32(e[r][jq][0], vaddq_f32(e[r][jq][1], p))); break;
+                    }
+                }
+            }
+        }
+#endif
+    }
+
+    for (int r = 0; r < 2; r++) {
+        for (int jq = 0; jq < NQ; jq++) {
+            s[NQ*r + jq] = acc[r][jq];
+        }
+    }
+}
+
+// For NQ (<= 4) accumulators y and four F16 rows x, row after row: y[j] = y[j]*m[4*j + r] (only with SCALE), then
+// y[j] += x[r]*v[4*j + r]. These are ggml_vec_scale_f32 and ggml_vec_mad_f16_f32 for each row, with every x row widened once
+// and y kept in registers; the factors are taken by lane (the same multiply and fused multiply-add as with a broadcast).
+// n is a multiple of 8
+template <int NQ, bool SCALE>
+static inline void ggml_fa_mad4_f16_f32(const int n, float * const * y, const ggml_fp16_t * const * x, const float * v, const float * m) {
+    float32x4_t w[NQ];
+    float32x4_t f[NQ];
+    for (int j = 0; j < NQ; ++j) {
+        w[j] = vld1q_f32(v + 4*j);
+        f[j] = SCALE ? vld1q_f32(m + 4*j) : vdupq_n_f32(1.0f);
+    }
+    for (int i = 0; i < n; i += 8) {
+        float32x4_t a[NQ][2];
+        for (int j = 0; j < NQ; ++j) {
+            a[j][0] = vld1q_f32(y[j] + i + 0);
+            a[j][1] = vld1q_f32(y[j] + i + 4);
+        }
+#define GGML_FA_MAD_ROW(r)                                                          \
+        {                                                                           \
+            const float16x8_t ax = vld1q_f16((const __fp16 *)(x[r] + i));           \
+            const float32x4_t lo = vcvt_f32_f16(vget_low_f16 (ax));                 \
+            const float32x4_t hi = vcvt_f32_f16(vget_high_f16(ax));                 \
+            for (int j = 0; j < NQ; ++j) {                                          \
+                if (SCALE) {                                                        \
+                    a[j][0] = vmulq_laneq_f32(a[j][0], f[j], r);                    \
+                    a[j][1] = vmulq_laneq_f32(a[j][1], f[j], r);                    \
+                }                                                                   \
+                a[j][0] = vfmaq_laneq_f32(a[j][0], lo, w[j], r);                    \
+                a[j][1] = vfmaq_laneq_f32(a[j][1], hi, w[j], r);                    \
+            }                                                                       \
+        }
+        GGML_FA_MAD_ROW(0)
+        GGML_FA_MAD_ROW(1)
+        GGML_FA_MAD_ROW(2)
+        GGML_FA_MAD_ROW(3)
+#undef GGML_FA_MAD_ROW
+        for (int j = 0; j < NQ; ++j) {
+            vst1q_f32(y[j] + i + 0, a[j][0]);
+            vst1q_f32(y[j] + i + 4, a[j][1]);
         }
     }
 }
@@ -10099,8 +10182,58 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk_batched(
     auto n_pair = [&](int64_t h) {
         return (h + 1 < h1 && (h + 1)/rk2 == h/rk2 && (h + 1)/rv2 == h/rv2) ? 2 : 1;
     };
+    // up to four heads that read the same K and V rows (gqa > 2: each K and V row is widened once for all of them)
+    auto n_group = [&](int64_t h) {
+        int g = 1;
+        while (g < 4 && h + g < h1 && (h + g)/rk2 == h/rk2 && (h + g)/rv2 == h/rv2) {
+            g++;
+        }
+        return g;
+    };
 
-    for (int64_t j = 0; j < n_valid; ++j) {
+    int64_t j0 = 0;
+    if (ggml_fa_dot2_f16_f32_supported(DK)) {
+        // two keys at a time
+        for (; j0 + 2 <= n_valid; j0 += 2) {
+            for (int64_t h = h0; h < h1; ) {
+                const int nq = n_group(h);
+
+                const ggml_fp16_t * k_rows[2] = {
+                    (const ggml_fp16_t *) ((const char *) k->data + idx[j0 + 0]*k->nb[1] + (h/rk2)*k->nb[2]),
+                    (const ggml_fp16_t *) ((const char *) k->data + idx[j0 + 1]*k->nb[1] + (h/rk2)*k->nb[2]),
+                };
+                const float * q_rows[4];
+                for (int jq = 0; jq < nq; ++jq) {
+                    q_rows[jq] = (const float *) ((const char *) q->data + iq1*q->nb[1] + (h + jq)*q->nb[2]);
+                }
+
+                float kq[8];
+                switch (nq) {
+                    case 4:  ggml_fa_dot2_f16_f32<4>(DK, kq, k_rows, q_rows); break;
+                    case 3:  ggml_fa_dot2_f16_f32<3>(DK, kq, k_rows, q_rows); break;
+                    case 2:  ggml_fa_dot2_f16_f32<2>(DK, kq, k_rows, q_rows); break;
+                    default: ggml_fa_dot2_f16_f32<1>(DK, kq, k_rows, q_rows); break;
+                }
+
+                for (int r = 0; r < 2; ++r) {
+                    for (int jq = 0; jq < nq; ++jq) {
+                        float s = kq[nq*r + jq];
+
+                        s = s*scale; // scale KQ value
+
+                        if (logit_softcap != 0.0f) {
+                            s = logit_softcap*tanhf(s);
+                        }
+
+                        KQ[(h - h0 + jq)*n_kv + j0 + r] += s; // apply mask
+                    }
+                }
+                h += nq;
+            }
+        }
+    }
+
+    for (int64_t j = j0; j < n_valid; ++j) {
         for (int64_t h = h0; h < h1; ) {
             const int nq = n_pair(h);
 
@@ -10182,15 +10315,15 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk_batched(
     int64_t j = 0;
     for (; j + 4 <= n_valid; j += 4) {
         for (int64_t h = h0; h < h1; ) {
-            const int nq = n_pair(h);
+            const int nq = n_group(h);
 
             const ggml_fp16_t * v_rows[4];
             for (int r = 0; r < 4; ++r) {
                 v_rows[r] = (const ggml_fp16_t *) ((const char *) v->data + idx[j + r]*v->nb[1] + (h/rv2)*v->nb[2]);
             }
 
-            float vs[8];
-            float ms[8];
+            float vs[16];
+            float ms[16];
             bool  rescale = false;
             for (int jq = 0; jq < nq; ++jq) {
                 for (int r = 0; r < 4; ++r) {
@@ -10200,20 +10333,23 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk_batched(
                 }
             }
 
-            float * acc[2] = { partials + (h - h0)*partial_stride + 2, partials + (h - h0 + nq - 1)*partial_stride + 2 };
-            if (nq == 2) {
-                if (rescale) {
-                    ggml_fa_mad4_f16_f32<2, true>(DV, acc, v_rows, vs, ms);
-                } else {
-                    ggml_fa_mad4_f16_f32<2, false>(DV, acc, v_rows, vs, ms);
-                }
-            } else {
-                if (rescale) {
-                    ggml_fa_mad4_f16_f32<1, true>(DV, acc, v_rows, vs, ms);
-                } else {
-                    ggml_fa_mad4_f16_f32<1, false>(DV, acc, v_rows, vs, ms);
-                }
+            float * acc[4];
+            for (int jq = 0; jq < nq; ++jq) {
+                acc[jq] = partials + (h - h0 + jq)*partial_stride + 2;
             }
+#define GGML_FA_MAD4(NQ)                                                    \
+            if (rescale) {                                                  \
+                ggml_fa_mad4_f16_f32<NQ, true>(DV, acc, v_rows, vs, ms);    \
+            } else {                                                        \
+                ggml_fa_mad4_f16_f32<NQ, false>(DV, acc, v_rows, vs, ms);   \
+            }
+            switch (nq) {
+                case 4:  GGML_FA_MAD4(4) break;
+                case 3:  GGML_FA_MAD4(3) break;
+                case 2:  GGML_FA_MAD4(2) break;
+                default: GGML_FA_MAD4(1) break;
+            }
+#undef GGML_FA_MAD4
             h += nq;
         }
     }
