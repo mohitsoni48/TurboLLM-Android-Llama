@@ -1504,9 +1504,10 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_fa_k_to_weights = nullptr;
     cl_kernel kernel_fa_v_to_weights = nullptr;
     cl_kernel kernel_fa_bounds = nullptr;
+    cl_kernel kernel_fa_mask_runs = nullptr;
     cl_kernel kernel_fa_scores = nullptr;
     cl_kernel kernel_fa_pv = nullptr;
-    cl_kernel kernel_fa_softmax = nullptr;
+    cl_kernel kernel_fa_stats = nullptr;
     cl_kernel kernel_fa_finish = nullptr;
     cl_kernel kernel_fa_decode_split[4] = {};  // by the number of query heads a work-group takes
     bool      fa_dec_sg16 = false;      // its K and V rows go by 16-wide subgroups
@@ -1517,15 +1518,17 @@ struct ggml_backend_opencl_context {
     bool      fai_ok = false;           // and the self-check passed: FLASH_ATTN_EXT is reported as supported
     bool      fai_q8_ok = false;        // K and V in q8_0 blocks passed it too
     bool      disable_fa_img = false;   // GGML_OPENCL_DISABLE_FLASH_ATTN
-    size_t    fai_tile_bytes = 32u << 20;  // GGML_OPENCL_FA_TILE_MB: scores and probabilities of one query tile (half of it up to 2048 cache rows)
+    size_t    fai_tile_bytes = 32u << 20;  // GGML_OPENCL_FA_TILE_MB: probabilities and partial results of one query tile (half of it up to 2048 cache rows)
     cl_mem    fai_img_q = nullptr;      // Q rows of the tile
-    ggml_cl_buffer fai_p;               // exp(score - max) of the tile, half4 ordered [group of 4 columns][row]
+    ggml_cl_buffer fai_p;               // exp(score - max of its run of 16 columns) of the tile, half4 ordered [group of 4 columns][row]
+    ggml_cl_buffer fai_f;               // exp(run max - row max) per run of 16 columns, half ordered [run][row]
     size_t    fai_img_q_wh[2] = {};
     ggml_cl_buffer fai_k_w;             // K and V of the active rows in the weight layout of kernel_mul_mm_f16_img
     ggml_cl_buffer fai_v_w;
-    ggml_cl_buffer fai_scores;
-    ggml_cl_buffer fai_pmax;
+    ggml_cl_buffer fai_pmax;            // max of each run of 16 columns of a row
+    ggml_cl_buffer fai_psum;            // sum of exp(score - run max) of each run
     ggml_cl_buffer fai_bounds;          // per query tile: the number of kv columns that can be visible
+    ggml_cl_buffer fai_mruns;           // per query tile and run of 16 kv columns: a row of the tile has a non-zero mask value
     const ggml_tensor * fai_bounds_mask = nullptr;  // mask the bounds were computed from, valid inside one graph
     int       fai_bounds_tq = 0;
     ggml_cl_buffer fai_part;
@@ -23622,13 +23625,14 @@ static void ggml_cl_self_check_attn(ggml_backend_t backend) {
 
 // Flash attention for GPUs that have no flash attention kernel here (ggml_cl_vendor_params_for(...).flash_attn is false).
 // A prompt runs one tile of queries at a time, so no tensor of n_kv x n_q x n_head floats exists: K and V of the active rows
-// are copied into the weight layout of kernel_mul_mm_f16_img, and the scores (K x Q with scale and mask, fp32), the
-// probabilities (fp16) and the partial P x V results of a tile are kept in scratch buffers of GGML_OPENCL_FA_TILE_MB.
+// are copied into the weight layout of kernel_mul_mm_f16_img; the scores (K x Q with scale and mask) leave the GEMM as fp16
+// probabilities against the max of each run of 16 columns, which P x V scales to the row max, so the probabilities and the
+// partial P x V results of a tile are what is kept in the scratch buffers of GGML_OPENCL_FA_TILE_MB.
 // A tile skips the kv columns past the last one that any of its queries can see (kernel_fa_bounds). The GEMMs keep the
 // summation of the weight GEMM: fp16 sums over at most 512 inputs, added up in fp32. A single token runs as split-KV
 // kernels in fp32. Kernels: flash_attn_img.cl.
 // rows per work-item of the scores and the P x V GEMMs, and the sizes of kernel_fa_decode_split
-#define GGML_CL_FA_TB_SCORES 2
+#define GGML_CL_FA_TB_SCORES 4
 #define GGML_CL_FA_TB_PV     4
 #define FA_DEC_CHUNK 128
 #define FA_DEC_D     256
@@ -23666,9 +23670,10 @@ static void load_cl_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx
     load(prog, &backend_ctx->kernel_fa_k_to_weights, "kernel_fa_k_to_weights", 64);
     load(prog, &backend_ctx->kernel_fa_v_to_weights, "kernel_fa_v_to_weights", 64);
     load(prog, &backend_ctx->kernel_fa_bounds,       "kernel_fa_bounds",       256);
+    load(prog, &backend_ctx->kernel_fa_mask_runs,    "kernel_fa_mask_runs",    64);
     load(prog, &backend_ctx->kernel_fa_scores,       "kernel_fa_scores",       256);
     load(prog, &backend_ctx->kernel_fa_pv,           "kernel_fa_pv",           128);
-    load(prog, &backend_ctx->kernel_fa_softmax,      "kernel_fa_softmax",      256);
+    load(prog, &backend_ctx->kernel_fa_stats,        "kernel_fa_stats",        256);
     load(prog, &backend_ctx->kernel_fa_finish,       "kernel_fa_finish",       32);
     load(prog, &backend_ctx->kernel_fa_decode_merge, "kernel_fa_decode_merge", 64);
     CL_CHECK(clReleaseProgram(prog));
@@ -23723,8 +23728,9 @@ static size_t ggml_cl_fa_pad(size_t x, size_t a) {
     return (x + a - 1)/a*a;
 }
 
-// queries per tile are a multiple of this so that the rows of a tile (queries x gqa) fill 32-row GEMM tiles
-static int ggml_cl_fa_row_align(int gqa, int rows_per_tile = 32) {
+// queries per tile are a multiple of this so that the rows of a tile (queries x gqa) fill the rows that the work-groups of the
+// scores and P x V kernels take (rows_per_tile)
+static int ggml_cl_fa_row_align(int gqa, int rows_per_tile) {
     int pow2 = 1;
     while (pow2 < rows_per_tile && gqa % (2*pow2) == 0) {
         pow2 *= 2;
@@ -23792,12 +23798,12 @@ static bool ggml_cl_fa_img_supported(const ggml_backend_opencl_context * backend
     }
     const size_t n_kv_pad = ggml_cl_fa_pad(n_kv, 16);
     const size_t gqa = n_head/n_head_kv;
-    const size_t align = ggml_cl_fa_row_align(gqa);
+    const size_t align = ggml_cl_fa_row_align(gqa, 16*std::max(GGML_CL_FA_TB_SCORES, GGML_CL_FA_TB_PV));
     return n_kv_pad*dk*n_head_kv*sizeof(cl_half) <= backend_ctx->max_alloc_size &&
            n_kv_pad*ggml_cl_fa_pad(dv, 16)*n_head_kv*sizeof(cl_half) <= backend_ctx->max_alloc_size &&
            n_kv_pad*align*n_head*sizeof(float) <= backend_ctx->max_alloc_size &&
            n_kv_pad*(n_head*align + 20)*sizeof(cl_half) <= backend_ctx->max_alloc_size &&
-           n_head*align <= backend_ctx->image2d_max_width && dk/4 <= backend_ctx->image2d_max_height;
+           n_head*align <= backend_ctx->image2d_max_width && (size_t)dk/4 <= backend_ctx->image2d_max_height;
 }
 
 // an RGBA half image of at least w x h, reused unless it is more than twice as large
@@ -23818,8 +23824,9 @@ static void ggml_cl_fa_image(ggml_backend_opencl_context * backend_ctx, cl_mem *
     CL_CHECK((*img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc, NULL, &err), err));
 }
 
+// sizes are rounded up so that a growing cache reallocates the buffers rarely: to 2 MB, small buffers to 64 KB
 static void ggml_cl_fa_alloc(ggml_backend_opencl_context * backend_ctx, ggml_cl_buffer & buf, size_t bytes) {
-    buf.allocate(backend_ctx->context, ggml_cl_fa_pad(bytes, 2u << 20));
+    buf.allocate(backend_ctx->context, ggml_cl_fa_pad(bytes, bytes < (2u << 20) ? (64u << 10) : (2u << 20)));
 }
 
 static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
@@ -23929,8 +23936,10 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
     const int s_chunk   = 128;
     const int n_split   = CEIL_DIV(K4n, s_chunk);
 
-    // queries per tile: scores (fp32), probabilities (fp16) and the partial P x V results of a tile fit the budget
-    const size_t row_bytes = (size_t)n_kv_pad*(sizeof(float) + sizeof(cl_half)) + (size_t)n_split*dv_pad*sizeof(float) + 2*sizeof(float);
+    // queries per tile: the probabilities (fp16), the max, sum and factor of each run of 16 of them and the partial P x V
+    // results (fp16) of a tile fit the budget
+    const size_t row_bytes = (size_t)n_kv_pad*sizeof(cl_half) + (size_t)(n_kv_pad/16)*(2*sizeof(float) + sizeof(cl_half)) +
+                             (size_t)n_split*dv_pad*sizeof(cl_half) + 2*sizeof(float);
     const int align = ggml_cl_fa_row_align(gqa, 16*std::max(GGML_CL_FA_TB_SCORES, GGML_CL_FA_TB_PV));
     // half the budget is enough while the cache is short: the tiles are then as large as with the whole budget on a long one
     const size_t tile_bytes = n_kv_pad <= 2048 ? backend_ctx->fai_tile_bytes/2 : backend_ctx->fai_tile_bytes;
@@ -23944,16 +23953,18 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
 
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_k_w, (size_t)n_head_kv*n_kv_pad*dk*sizeof(cl_half));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_v_w, (size_t)n_head_kv*n_kv_pad*dv_pad*sizeof(cl_half));
-    ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_scores, rows*n_kv_pad*sizeof(float));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_pmax, rows*(n_kv_pad/16)*sizeof(float));
-    // rows of the probabilities are padded so that the rows past the end that the last work-item of a tile reads exist
+    ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_psum, rows*(n_kv_pad/16)*sizeof(float));
+    // rows of the probabilities and factors are padded so that the rows past the end that the last work-item of a tile reads exist
     const int p_stride = ggml_cl_fa_pad(rows + 4, 16);
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_p, (size_t)K4n*p_stride*sizeof(cl_half)*4);
-    ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_part, (size_t)n_split*rows*dv_pad*sizeof(float));
+    ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_f, (size_t)(n_kv_pad/16)*p_stride*sizeof(cl_half));
+    ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_part, (size_t)n_split*rows*dv_pad*sizeof(cl_half));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_tscale, rows*sizeof(float));
     backend_ctx->fai_kmax.allocate(backend_ctx->context, ggml_cl_fa_pad(n_head_kv*sizeof(cl_uint), 256));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_sums, rows*sizeof(float));
     ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_bounds, (size_t)n_tiles*sizeof(int));
+    ggml_cl_fa_alloc(backend_ctx, backend_ctx->fai_mruns, (size_t)n_tiles*(n_kv_pad/16));
     ggml_cl_fa_image(backend_ctx, &backend_ctx->fai_img_q, backend_ctx->fai_img_q_wh, rows, K4);
 
     {
@@ -24007,6 +24018,22 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         size_t global[] = { (size_t)n_tiles*256 };
         size_t local[]  = { 256 };
         backend_ctx->enqueue_ndrange_kernel(kernel, 1, global, local, dst);
+        if (mask != nullptr) {
+            cl_kernel kr = backend_ctx->kernel_fa_mask_runs;
+            const int nz = n_kv_pad/16;
+            CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &mem_m));
+            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_ulong), &off_m));
+            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &mask_nb1));
+            CL_CHECK(clSetKernelArg(kr, 3, sizeof(int),      &mask_type));
+            CL_CHECK(clSetKernelArg(kr, 4, sizeof(int),      &n_q));
+            CL_CHECK(clSetKernelArg(kr, 5, sizeof(int),      &tq));
+            CL_CHECK(clSetKernelArg(kr, 6, sizeof(int),      &n_kv));
+            CL_CHECK(clSetKernelArg(kr, 7, sizeof(int),      &nz));
+            CL_CHECK(clSetKernelArg(kr, 8, sizeof(cl_mem),   &backend_ctx->fai_mruns.buffer));
+            size_t global_r[] = { ggml_cl_fa_pad(nz, 64), (size_t)n_tiles };
+            size_t local_r[]  = { 64, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kr, 2, global_r, local_r, dst);
+        }
         backend_ctx->fai_bounds_mask = mask;
         backend_ctx->fai_bounds_tq = tq;
     }
@@ -24032,7 +24059,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
             backend_ctx->enqueue_ndrange_kernel(kernel, 1, global, local, dst);
         }
 
-        // scores = scale * K x Q + mask
+        // scores = scale * K x Q + mask, as probabilities against the max of each run of 16 columns
         {
             cl_kernel kernel = backend_ctx->kernel_fa_scores;
             const int M4 = n_kv_pad/4;
@@ -24041,14 +24068,15 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_img_q));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_k_w.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_tscale.buffer));
-            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_scores.buffer));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_p.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_pmax.buffer));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_psum.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &mem_m));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_m));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &mask_nb1));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &mask_type));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &scale));
-            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n_kv_pad));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &p_stride));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &K4));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &M4));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &N));
@@ -24059,26 +24087,27 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &w_stride));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_bounds.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &tile));
-            // one work-item computes 2 rows x 16 columns
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_mruns.buffer));
+            // one work-item computes GGML_CL_FA_TB_SCORES rows x 16 columns
             size_t global[] = { (size_t)CEIL_DIV(N, GGML_CL_FA_TB_SCORES*16)*16, (size_t)n_head_kv, (size_t)CEIL_DIV(M4, 4*16)*16 };
             size_t local[]  = { 16, 1, 16 };
             backend_ctx->enqueue_ndrange_kernel(kernel, 3, global, local, dst);
         }
 
+        // row max, the factor of each run and the row sums
         {
-            cl_kernel kernel = backend_ctx->kernel_fa_softmax;
+            cl_kernel kernel = backend_ctx->kernel_fa_stats;
             const int nz = n_kv_pad/16;
             const int n_rows = rows;
             int a = 0;
-            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->fai_scores.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->fai_pmax.buffer));
-            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &n_kv_pad));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->fai_psum.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &nz));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &Nt));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &N));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &n_rows));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &p_stride));
-            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->fai_p.buffer));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->fai_f.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->fai_sums.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->fai_bounds.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &tile));
@@ -24094,6 +24123,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
             const cl_ulong w_stride = (cl_ulong)(dv_pad/16)*K4n*16;
             int a = 0;
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_p.buffer));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_f.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_v_w.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_part.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &dv_pad));
@@ -24108,7 +24138,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &w_stride));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->fai_bounds.buffer));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &tile));
-            // one work-item computes 2 rows x 16 outputs
+            // one work-item computes GGML_CL_FA_TB_PV rows x 16 outputs
             const size_t lz = std::min<size_t>(16, CEIL_DIV(M4, 4));
             size_t global[] = { (size_t)CEIL_DIV(N, GGML_CL_FA_TB_PV*16)*16, (size_t)n_head_kv*n_split, ggml_cl_fa_pad(CEIL_DIV(M4, 4), lz) };
             size_t local[]  = { 16, 1, lz };
