@@ -46,6 +46,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <inttypes.h>
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstddef>
@@ -80,7 +81,10 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 // of build_program_from_source) is only recorded when the backend starts. It is built, together with the kernel asked
 // for, the first time one of its kernels is used. Until then the backend holds placeholders in place of the cl_program
 // and the cl_kernel. Every OpenCL call of this file that takes a kernel or a program goes through the wrappers below,
-// which put the real object in. GGML_OPENCL_EAGER_KERNELS=1 builds everything at start, as before.
+// which put the real object in. A program whose build decides a path is built at start, but its kernels are created on
+// first use too, and the work-group and subgroup sizes the backend asks about at start are kept in a file next to the
+// program cache (ggml_cl_kernel_query), so a later start creates only the kernels the model uses: on Mali every kernel
+// object holds GPU memory. GGML_OPENCL_EAGER_KERNELS=1 builds everything at start, as before.
 static cl_kernel ggml_cl_kernel_real(cl_kernel k);
 static cl_kernel ggml_cl_lazy_create_kernel(cl_program p, const char * name, cl_int * err);
 static cl_int    ggml_cl_lazy_release_kernel(cl_kernel k);
@@ -89,8 +93,16 @@ static cl_int    ggml_cl_lazy_release_program(cl_program p);
 // a name in parentheses is not expanded again, so these reach the functions of the driver
 #define clSetKernelArg(k, ...)            (clSetKernelArg)(ggml_cl_kernel_real(k), __VA_ARGS__)
 #define clEnqueueNDRangeKernel(q, k, ...) (clEnqueueNDRangeKernel)(q, ggml_cl_kernel_real(k), __VA_ARGS__)
-#define clGetKernelWorkGroupInfo(k, ...)  (clGetKernelWorkGroupInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
+static cl_int ggml_cl_kernel_wg_info(cl_kernel k, cl_device_id dev, cl_kernel_work_group_info param, size_t size, void * value,
+                                     size_t * ret);
+#define clGetKernelWorkGroupInfo(k, ...)  ggml_cl_kernel_wg_info(k, __VA_ARGS__)
+#if CL_TARGET_OPENCL_VERSION >= 210
+static cl_int ggml_cl_kernel_sg_info(cl_kernel k, cl_device_id dev, cl_kernel_sub_group_info param, size_t in_size,
+                                     const void * in, size_t size, void * value, size_t * ret);
+#define clGetKernelSubGroupInfo(k, ...)   ggml_cl_kernel_sg_info(k, __VA_ARGS__)
+#else
 #define clGetKernelSubGroupInfo(k, ...)   (clGetKernelSubGroupInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#endif
 #define clGetKernelInfo(k, ...)           (clGetKernelInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
 #define clCreateKernel(p, name, err)      ggml_cl_lazy_create_kernel(p, name, err)
 #define clReleaseKernel(k)                ggml_cl_lazy_release_kernel(k)
@@ -1989,6 +2001,8 @@ struct ggml_cl_lazy_program {
     ggml_backend_opencl_context * backend_ctx = nullptr;
     std::string src;
     std::string opts;
+    std::string kernel_names;           // ";name;name;...;" of a program built at start, to fail a missing name at once
+    std::string query_key;              // hash of options and source, for the kernel query file
     cl_program  real          = nullptr;
     int         n_unresolved  = 0;      // kernel placeholders of this program that have no kernel yet
     bool        user_released = false;  // the backend released its reference: the program goes when its kernels exist
@@ -2066,6 +2080,137 @@ static cl_kernel ggml_cl_kernel_real(cl_kernel k) {
     return real;
 }
 
+// Kernel queries (work-group and subgroup sizes, private and local memory) are answered from a file next to the self-check
+// marker, under the same device, driver, build and OpenCL settings key, so that a later start picks its paths without
+// creating the kernels it only asks about: on Mali a kernel object holds GPU memory (stacks and local memory for all the
+// work-items the GPU can run) as long as it exists. Without a program cache directory every query goes to the driver.
+static std::string ggml_cl_check_marker(const ggml_backend_opencl_context * backend_ctx);
+
+struct ggml_cl_query_file {
+    bool        init = false;
+    std::string path;                                     // empty: no file
+    std::unordered_map<std::string, std::string> values;  // query -> answer bytes in hex
+};
+static std::map<const ggml_backend_opencl_context *, ggml_cl_query_file> g_cl_query_files;  // one per device
+
+static std::string ggml_cl_hex(const void * p, size_t n) {
+    static const char digits[] = "0123456789abcdef";
+    std::string s;
+    s.reserve(2*n);
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t b = ((const uint8_t *) p)[i];
+        s += digits[b >> 4];
+        s += digits[b & 15];
+    }
+    return s;
+}
+
+static bool ggml_cl_unhex(const std::string & s, void * p, size_t n) {
+    if (s.size() != 2*n) {
+        return false;
+    }
+    auto val = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+    for (size_t i = 0; i < n; i++) {
+        const int hi = val(s[2*i]), lo = val(s[2*i + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        ((uint8_t *) p)[i] = (uint8_t) (hi << 4 | lo);
+    }
+    return true;
+}
+
+// with g_cl_lazy_mutex held
+static ggml_cl_query_file & ggml_cl_query_file_get(ggml_backend_opencl_context * backend_ctx) {
+    ggml_cl_query_file & qf = g_cl_query_files[backend_ctx];
+    if (!qf.init && backend_ctx != nullptr && backend_ctx->program_cache_initialized) {
+        qf.init = true;
+        const std::string marker = ggml_cl_check_marker(backend_ctx);
+        const std::string tag    = "/self-check-passed-";
+        const size_t      pos    = marker.rfind(tag);
+        if (pos != std::string::npos) {
+            qf.path = marker.substr(0, pos) + "/kernel-queries-" + marker.substr(pos + tag.size());
+            if (FILE * f = fopen(qf.path.c_str(), "r")) {
+                char line[512];
+                while (fgets(line, sizeof(line), f) != nullptr) {
+                    const char * tab = strchr(line, '\t');
+                    if (tab == nullptr) {
+                        continue;
+                    }
+                    std::string v(tab + 1);
+                    while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) {
+                        v.pop_back();
+                    }
+                    qf.values[std::string(line, tab - line)] = v;
+                }
+                fclose(f);
+            }
+        }
+    }
+    return qf;
+}
+
+// query(real kernel, returned size) asks the driver
+template <typename F>
+static cl_int ggml_cl_kernel_query(cl_kernel k, char kind, cl_uint param, const void * in, size_t in_size, size_t size,
+                                   void * value, size_t * ret, F && query) {
+    if (!ggml_cl_is_lazy_kernel(k) || value == nullptr || size == 0 || size > 64 || in_size > 64) {
+        return query(ggml_cl_kernel_real(k), ret);
+    }
+    std::lock_guard<std::recursive_mutex> lock(g_cl_lazy_mutex);
+    ggml_cl_lazy_kernel  * lk = (ggml_cl_lazy_kernel *) k;
+    ggml_cl_lazy_program * lp = lk->prog;
+    ggml_cl_query_file   & qf = ggml_cl_query_file_get(lp->backend_ctx);
+    if (qf.path.empty() || lp->src.empty()) {
+        return query(ggml_cl_kernel_real(k), ret);
+    }
+    if (lp->query_key.empty()) {
+        char h[24];
+        snprintf(h, sizeof(h), "%016zx", std::hash<std::string>{}(lp->opts + "\n" + lp->src));
+        lp->query_key = h;
+    }
+    const std::string key = lp->query_key + " " + lk->name + " " + kind + std::to_string(param) + " " +
+                            ggml_cl_hex(in, in_size) + " " + std::to_string(size);
+    const auto it = qf.values.find(key);
+    if (it != qf.values.end() && lk->real.load(std::memory_order_acquire) == nullptr &&
+        ggml_cl_unhex(it->second, value, size)) {
+        if (ret != nullptr) {
+            *ret = size;
+        }
+        return CL_SUCCESS;
+    }
+    size_t got = 0;
+    const cl_int err = query(ggml_cl_kernel_real(k), &got);
+    if (ret != nullptr) {
+        *ret = got;
+    }
+    if (err == CL_SUCCESS && got == size && it == qf.values.end()) {
+        const std::string v = ggml_cl_hex(value, size);
+        qf.values[key] = v;
+        if (FILE * f = fopen(qf.path.c_str(), "a")) {
+            fprintf(f, "%s\t%s\n", key.c_str(), v.c_str());
+            fclose(f);
+        }
+    }
+    return err;
+}
+
+static cl_int ggml_cl_kernel_wg_info(cl_kernel k, cl_device_id dev, cl_kernel_work_group_info param, size_t size, void * value,
+                                     size_t * ret) {
+    return ggml_cl_kernel_query(k, 'w', param, nullptr, 0, size, value, ret, [&](cl_kernel real, size_t * r) {
+        return (clGetKernelWorkGroupInfo)(real, dev, param, size, value, r);
+    });
+}
+
+#if CL_TARGET_OPENCL_VERSION >= 210
+static cl_int ggml_cl_kernel_sg_info(cl_kernel k, cl_device_id dev, cl_kernel_sub_group_info param, size_t in_size,
+                                     const void * in, size_t size, void * value, size_t * ret) {
+    return ggml_cl_kernel_query(k, 's', param, in, in_size, size, value, ret, [&](cl_kernel real, size_t * r) {
+        return (clGetKernelSubGroupInfo)(real, dev, param, in_size, in, size, value, r);
+    });
+}
+#endif
+
 static cl_kernel ggml_cl_lazy_create_kernel(cl_program p, const char * name, cl_int * err) {
     if (!ggml_cl_is_lazy_program(p)) {
         return (clCreateKernel)(p, name, err);
@@ -2076,6 +2221,15 @@ static cl_kernel ggml_cl_lazy_create_kernel(cl_program p, const char * name, cl_
     if (g_cl_n_lazy_kernels >= GGML_CL_MAX_LAZY_KERNELS || strlen(name) >= sizeof(g_cl_lazy_kernels[0].name)) {
         // no placeholder left: the kernel is created now
         return (clCreateKernel)(ggml_cl_lazy_program_real(lp), name, err);
+    }
+
+    // a program built at start: a name it does not have fails here, as clCreateKernel would
+    if (lp->real != nullptr && !lp->kernel_names.empty() &&
+        lp->kernel_names.find(std::string(";") + name + ";") == std::string::npos) {
+        if (err != nullptr) {
+            *err = CL_INVALID_KERNEL_NAME;
+        }
+        return nullptr;
     }
 
     ggml_cl_lazy_kernel * lk = &g_cl_lazy_kernels[g_cl_n_lazy_kernels++];
@@ -2120,15 +2274,38 @@ static cl_int ggml_cl_lazy_release_program(cl_program p) {
 }
 
 // A program that must compile is built when one of its kernels is first used. A program that may fail (fatal == false)
-// is built now, because the caller decides by the result which path the backend takes.
+// is built now, because the caller decides by the result which path the backend takes; its kernels are still created only
+// when first queried or used (a kernel object takes GPU memory on some drivers).
 static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal = true) {
-    if (fatal && ggml_cl_lazy_enabled()) {
+    if (ggml_cl_lazy_enabled()) {
         std::lock_guard<std::recursive_mutex> lock(g_cl_lazy_mutex);
         if (g_cl_n_lazy_programs < GGML_CL_MAX_LAZY_PROGRAMS) {
+            cl_program  real = nullptr;
+            std::string names;
+            if (!fatal) {
+                real = build_program_from_source_now(backend_ctx, program_buffer, compile_opts, false);
+                if (real == nullptr) {
+                    return nullptr;
+                }
+                size_t n = 0;
+                if ((clGetProgramInfo)(real, CL_PROGRAM_KERNEL_NAMES, 0, nullptr, &n) == CL_SUCCESS && n > 1) {
+                    std::string v(n, '\0');
+                    if ((clGetProgramInfo)(real, CL_PROGRAM_KERNEL_NAMES, n, &v[0], nullptr) == CL_SUCCESS) {
+                        v.resize(strlen(v.c_str()));
+                        names = ";" + v + ";";
+                    }
+                }
+                if (names.empty()) {
+                    // no name list: the kernels are created at once, as before
+                    return real;
+                }
+            }
             ggml_cl_lazy_program * lp = &g_cl_lazy_programs[g_cl_n_lazy_programs++];
-            lp->backend_ctx = backend_ctx;
-            lp->src         = program_buffer;
-            lp->opts        = compile_opts;
+            lp->backend_ctx  = backend_ctx;
+            lp->src          = program_buffer;
+            lp->opts         = compile_opts;
+            lp->kernel_names = names;
+            lp->real         = real;
             return (cl_program) lp;
         }
     }
