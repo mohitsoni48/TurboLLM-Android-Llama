@@ -23,6 +23,12 @@
 
 #define UNUSED GGML_UNUSED
 
+// Android's SVE cores (Cortex-A5xx, A7xx, X) run the NEON code of the one-row q3_K and q4_K dot products faster than
+// their SVE code; both give the same results, so Android builds use the NEON code
+#if defined(__ARM_FEATURE_SVE) && !defined(__ANDROID__)
+#define GGML_ARM_SVE_K_DOT 1
+#endif
+
 #if defined(__ARM_NEON)
 #define B1(c,s,n)  0x ## n ## c ,  0x ## n ## s
 #define B2(c,s,n) B1(c,s,n ## c), B1(c,s,n ## s)
@@ -2867,7 +2873,7 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     const int nb = n / QK_K;
 
-#if defined(__ARM_FEATURE_SVE)
+#if defined(GGML_ARM_SVE_K_DOT)
 
     uint32_t aux[3];
     uint32_t utmp[4];
@@ -3189,7 +3195,7 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     static const uint32_t kmask3 = 0x03030303;
 
     uint32_t utmp[4];
-#ifdef __ARM_FEATURE_SVE
+#if defined(__ARM_FEATURE_SVE) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(GGML_ARM_SVE_K_DOT))
     const int vector_length = ggml_cpu_get_sve_cnt()*8;
 #endif
 
@@ -3544,7 +3550,7 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 #endif
 
-#ifdef __ARM_FEATURE_SVE
+#if defined(GGML_ARM_SVE_K_DOT)
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
 

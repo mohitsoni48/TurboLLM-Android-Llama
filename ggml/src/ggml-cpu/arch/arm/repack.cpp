@@ -1758,6 +1758,9 @@ void ggml_gemv_q6_K_8x8_q8_K(int                        n,
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_DOTPROD)
     switch(svcntb() * 8){
+        // Android's SVE cores (Cortex-A5xx, A7xx, X) run the NEON loop below faster than the 128-bit case, with the
+        // same results, so Android builds take that loop
+#if !defined(__ANDROID__)
         case 128:{
             const svuint8_t  m4b       = svdup_n_u8(0x0f);
             const svuint8_t  mask_lo   = svdup_n_u8(0x03);
@@ -2031,6 +2034,7 @@ void ggml_gemv_q6_K_8x8_q8_K(int                        n,
             } // for x
             return;
         }
+#endif // !defined(__ANDROID__)
         case 256:{
             const svuint8_t  m4b       = svdup_n_u8(0x0f);
             const svuint8_t  mask_lo   = svdup_n_u8(0x03);
@@ -2327,8 +2331,14 @@ void ggml_gemv_q6_K_8x8_q8_K(int                        n,
             acc_hi = vsubq_s32(acc_hi, bias_hi);
 
             // Apply superblock scale (no mins for q6_K)
+#if defined(__ARM_FEATURE_SVE) && defined(__ANDROID__)
+            // the fused multiply-add of the 128-bit SVE case above, which these builds skip: same results
+            acc_f32[0] = vfmaq_f32(acc_f32[0], vcvtq_f32_s32(acc_lo), sb_scale_0);
+            acc_f32[1] = vfmaq_f32(acc_f32[1], vcvtq_f32_s32(acc_hi), sb_scale_1);
+#else
             acc_f32[0] = vaddq_f32(acc_f32[0], vmulq_f32(vcvtq_f32_s32(acc_lo), sb_scale_0));
             acc_f32[1] = vaddq_f32(acc_f32[1], vmulq_f32(vcvtq_f32_s32(acc_hi), sb_scale_1));
+#endif
         }  // for b
 
         int base = x * ncols_interleaved;
