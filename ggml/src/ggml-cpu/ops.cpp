@@ -12723,6 +12723,7 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
+    float * state_dst,
     int64_t ir0,
     int64_t ir1) {
 
@@ -12786,7 +12787,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
     float * attn_out_base  = (float *)dst->data;
-    float * state_out_base = (float *)dst->data + attn_score_elems;
+    // state_dst: the final state goes there instead (the cache rows of a fused CPY, one slot)
+    GGML_ASSERT(state_dst == nullptr || K == 1);
+    float * state_out_base = state_dst ? state_dst : (float *)dst->data + attn_score_elems;
 
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
@@ -12819,7 +12822,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        if (s_out != s_in) { // in place when the state is updated in the cache rows it was read from
+            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        }
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
@@ -12877,35 +12882,33 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
 
+            // kda: exp(g) in the delta scratch, used by every row
             if (kda) {
-                // precompute exp(g) into delta scratch (reused below)
                 for (int64_t i = 0; i < S_v; ++i) {
                     delta[i] = expf(g_d[i]);
                 }
-                // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
-                for (int64_t j = 0; j < S_v; ++j) {
-                    ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
+            }
+            const float g_exp = kda ? 0.0f : expf(g_d[0]);
+
+            // every step reads and writes only row j of M, so each row is done in one go while it is in L1:
+            // decay (S[i][:] *= exp(g[i]), or by exp(g)), delta_j = (v[j] - dot(row j, k)) * beta,
+            // S[i][j] += k[i] * delta_j, attn_out[j] = dot(row j, q) * scale
+            for (int64_t j = 0; j < S_v; ++j) {
+                float * s_j = s_out + j * S_v;
+
+                if (kda) {
+                    ggml_vec_mul_f32(S_v, s_j, s_j, delta);
+                } else {
+                    ggml_vec_scale_f32(S_v, s_j, g_exp);
                 }
-            } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
-            }
 
-            // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
-            for (int64_t j = 0; j < S_v; ++j) {
                 float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
-                delta[j] = (v_d[j] - sum) * beta_val;
-            }
+                ggml_vec_dot_f32(S_v, &sum, 0, s_j, 0, k_d, 0, 1);
+                const float delta_j = (v_d[j] - sum) * beta_val;
 
-            // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
-            for (int64_t j = 0; j < S_v; ++j) {
-                ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
-            }
+                ggml_vec_mad_f32(S_v, s_j, k_d, delta_j);
 
-            // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
+                ggml_vec_dot_f32(S_v, &sum, 0, s_j, 0, q_d, 0, 1);
                 attn_data[j] = sum * scale;
             }
 
@@ -12926,7 +12929,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        float * state_dst) {
 
     ggml_tensor * V = dst->src[2];
     int64_t nr = V->ne[1] * V->ne[3];
@@ -12960,7 +12964,7 @@ static void ggml_compute_forward_gated_delta_net_f32(
         const int64_t ir0 = dr * current_chunk;
         const int64_t ir1 = MIN(ir0 + dr, nr);
 
-        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir0, ir1);
+        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, state_dst, ir0, ir1);
         current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }
@@ -12973,13 +12977,22 @@ void ggml_compute_forward_gated_delta_net(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_gated_delta_net_f32(params, dst);
+                ggml_compute_forward_gated_delta_net_f32(params, dst, nullptr);
             } break;
         default:
             {
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// the same, with the final state written to state_dst (contiguous, one slot) instead of the state part of dst
+void ggml_compute_forward_gated_delta_net_to(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        float * state_dst) {
+    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+    ggml_compute_forward_gated_delta_net_f32(params, dst, state_dst);
 }
 
 

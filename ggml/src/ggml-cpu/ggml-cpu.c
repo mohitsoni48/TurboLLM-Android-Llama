@@ -3399,6 +3399,60 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
+// NOPs and nodes without the compute flag are skipped
+static bool ggml_cpu_node_is_computed(const struct ggml_tensor * node) {
+    return !ggml_op_is_empty(node->op) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+}
+
+// GATED_DELTA_NET + the CPY of its final state into the recurrent cache (the next computed node): the op can write the
+// state straight to the cache rows. Same checks as the Metal backend's gdn cache fusion, plus: one state slot, the CPY is
+// the only reader of the state part (which the op then leaves unwritten), and the cache rows are either the state input
+// itself (in place) or apart from it and from every other input.
+static bool ggml_cpu_can_fuse_gdn_state(const struct ggml_cgraph * cgraph, const struct ggml_tensor * gdn, const struct ggml_tensor * cpy) {
+    if (cpy->op != GGML_OP_CPY || gdn->type != GGML_TYPE_F32 || ((gdn->flags | cpy->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(gdn, 0) != 1) {
+        return false;
+    }
+
+    const int64_t S_v      = gdn->src[2]->ne[0];
+    const int64_t H        = gdn->src[2]->ne[1];
+    const int64_t n_tokens = gdn->src[2]->ne[2];
+    const int64_t n_seqs   = gdn->src[2]->ne[3];
+
+    const struct ggml_tensor * src = cpy->src[0]; // the state part of the gdn output
+    const struct ggml_tensor * dst = cpy->src[1]; // cache rows
+    if (src->view_src != gdn || src->view_offs != sizeof(float)*S_v*H*n_tokens*n_seqs || !ggml_is_contiguous(src) ||
+        ggml_nelements(src) != S_v*S_v*H*n_seqs) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || dst->data == NULL || !ggml_is_contiguous(dst) || ggml_nelements(dst) != ggml_nelements(src)) {
+        return false;
+    }
+    const size_t h = ggml_hash_find(&cgraph->visited_hash_set, src);
+    if (h == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, h) || cgraph->visited_hash_set.keys[h] != src ||
+        cgraph->use_counts[h] != 1) {
+        return false;
+    }
+
+    const uintptr_t d0 = (uintptr_t) dst->data;
+    const uintptr_t d1 = d0 + ggml_nbytes(dst);
+    for (int k = 0; k < GGML_MAX_SRC && gdn->src[k] != NULL; k++) {
+        const struct ggml_tensor * s = gdn->src[k];
+        const uintptr_t s0 = (uintptr_t) s->data;
+        const uintptr_t s1 = s0 + ggml_nbytes(s);
+        if (k == 5 && s0 == d0) {
+            if (s->nb[3] != sizeof(float)*S_v*S_v*H) {
+                return false;
+            }
+        } else if (s0 < d1 && d0 < s1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied. With params == NULL only detect the fusion.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3436,12 +3490,20 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
-    return 0;
-}
+    if (node->op == GGML_OP_GATED_DELTA_NET) {
+        int n = node_n + 1;
+        while (n < cgraph->n_nodes && !ggml_cpu_node_is_computed(cgraph->nodes[n])) {
+            n++;
+        }
+        if (n < cgraph->n_nodes && ggml_cpu_can_fuse_gdn_state(cgraph, node, cgraph->nodes[n])) {
+            if (params) {
+                ggml_compute_forward_gated_delta_net_to(params, node, (float *) cgraph->nodes[n]->src[1]->data);
+            }
+            return n - node_n;
+        }
+    }
 
-// NOPs and nodes without the compute flag are skipped
-static bool ggml_cpu_node_is_computed(const struct ggml_tensor * node) {
-    return !ggml_op_is_empty(node->op) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    return 0;
 }
 
 // small ops without internal barriers run on thread 0 only, so no barrier is needed between two of them
