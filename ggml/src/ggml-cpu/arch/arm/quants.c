@@ -29,6 +29,29 @@
 #define GGML_ARM_SVE_K_DOT 1
 #endif
 
+// with SVE, tables of 4-byte grid entries are read 4 entries per gather into the low 128 bits of an SVE vector, which is
+// the NEON vector of the same register
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_NEON) && defined(__has_include)
+#if __has_include(<arm_neon_sve_bridge.h>)
+#include <arm_neon_sve_bridge.h>
+#define GGML_SVE_GRID_GATHER 1
+
+// iq3xxs_grid entries of the 4 index bytes at q3
+static inline uint32x4_t ggml_iq3xxs_grid4(const uint8_t * GGML_RESTRICT q3) {
+    const svbool_t pg = svptrue_pat_b32(SV_VL4);
+    return svget_neonq_u32(svld1_gather_u32index_u32(pg, iq3xxs_grid, svld1ub_u32(pg, q3)));
+}
+
+// iq3s_grid entries of the 4 index bytes at qs with bit 8 of entry j from bit (8 - shift[j]) of qh (as the NEON code:
+// (qh << shift) & 256)
+static inline uint32x4_t ggml_iq3s_grid4(const uint8_t * GGML_RESTRICT qs, uint32_t qh, svuint32_t shift) {
+    const svbool_t pg = svptrue_pat_b32(SV_VL4);
+    const svuint32_t hi = svand_n_u32_x(pg, svlsl_u32_x(pg, svdup_n_u32(qh), shift), 256);
+    return svget_neonq_u32(svld1_gather_u32index_u32(pg, iq3s_grid, svorr_u32_x(pg, svld1ub_u32(pg, qs), hi)));
+}
+#endif
+#endif
+
 #if defined(__ARM_NEON)
 #define B1(c,s,n)  0x ## n ## c ,  0x ## n ## s
 #define B2(c,s,n) B1(c,s,n ## c), B1(c,s,n ## s)
@@ -5257,10 +5280,17 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
         for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
             q8b = ggml_vld1q_s8_x4(q8); q8 += 64;
             memcpy(aux32, gas, 2*sizeof(uint32_t)); gas += 2*sizeof(uint32_t);
+#if defined(GGML_SVE_GRID_GATHER)
+            const uint32x4_t aux32x4_0 = ggml_iq3xxs_grid4(q3 +  0);
+            const uint32x4_t aux32x4_1 = ggml_iq3xxs_grid4(q3 +  4);
+            const uint32x4_t aux32x4_2 = ggml_iq3xxs_grid4(q3 +  8);
+            const uint32x4_t aux32x4_3 = ggml_iq3xxs_grid4(q3 + 12);
+#else
             const uint32x4_t aux32x4_0 = ggml_vld1q_u32(iq3xxs_grid[q3[ 0]], iq3xxs_grid[q3[ 1]], iq3xxs_grid[q3[ 2]], iq3xxs_grid[q3[ 3]]);
             const uint32x4_t aux32x4_1 = ggml_vld1q_u32(iq3xxs_grid[q3[ 4]], iq3xxs_grid[q3[ 5]], iq3xxs_grid[q3[ 6]], iq3xxs_grid[q3[ 7]]);
             const uint32x4_t aux32x4_2 = ggml_vld1q_u32(iq3xxs_grid[q3[ 8]], iq3xxs_grid[q3[ 9]], iq3xxs_grid[q3[10]], iq3xxs_grid[q3[11]]);
             const uint32x4_t aux32x4_3 = ggml_vld1q_u32(iq3xxs_grid[q3[12]], iq3xxs_grid[q3[13]], iq3xxs_grid[q3[14]], iq3xxs_grid[q3[15]]);
+#endif
             q3 += 16;
             q3s.val[0] = vcombine_s8(vld1_s8((const void *)(signs64 + ((aux32[0] >>  0) & 127))), vld1_s8((const void *)(signs64 + ((aux32[0] >>  7) & 127))));
             q3s.val[1] = vcombine_s8(vld1_s8((const void *)(signs64 + ((aux32[0] >> 14) & 127))), vld1_s8((const void *)(signs64 + ((aux32[0] >> 21) & 127))));
@@ -5302,30 +5332,24 @@ void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
 #if defined(__ARM_NEON)
 
-    typedef union {
-        uint16x8_t vec_index;
-        uint16_t   index[8];
-    } vec_index_t;
-
    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                                        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
    };
 
     static const uint8_t k_mask2[16] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,};
 
-    static const int16_t k_shift[8] = {8, 7, 6, 5, 4, 3, 2, 1};
-
     const ggml_uint8x16x2_t mask1 = ggml_vld1q_u8_x2(k_mask1);
     const uint8x16_t        mask2 = vld1q_u8(k_mask2);
 
-    const int16x8_t  hshift = vld1q_s16(k_shift);
-    const uint16x8_t m256   = vdupq_n_u16(256);
     const uint8x16_t m1     = vdupq_n_u8(1);
 
     uint8x16x2_t vs;
     ggml_int8x16x4_t q3s;
     ggml_int8x16x4_t q8b;
-    vec_index_t idx;
+#if defined(GGML_SVE_GRID_GATHER)
+    const svuint32_t shift_lo = svdupq_n_u32(8, 7, 6, 5);
+    const svuint32_t shift_hi = svdupq_n_u32(4, 3, 2, 1);
+#endif
 
     uint32_t scales32[2];
     const uint8_t * scales8 = (const uint8_t *)scales32;
@@ -5346,17 +5370,21 @@ void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
             q8b = ggml_vld1q_s8_x4(q8); q8 += 64;
 
-            const uint8x16_t idx_l = vld1q_u8(qs); qs += 16;
-            idx.vec_index = vorrq_u16(vmovl_u8(vget_low_u8 (idx_l)), vandq_u16(vshlq_u16(vdupq_n_u16(qh[ib32+0]), hshift), m256));
-            const uint32x4_t aux32x4_0 = ggml_vld1q_u32(iq3s_grid[idx.index[0]], iq3s_grid[idx.index[1]],
-                                                        iq3s_grid[idx.index[2]], iq3s_grid[idx.index[3]]);
-            const uint32x4_t aux32x4_1 = ggml_vld1q_u32(iq3s_grid[idx.index[4]], iq3s_grid[idx.index[5]],
-                                                        iq3s_grid[idx.index[6]], iq3s_grid[idx.index[7]]);
-            idx.vec_index = vorrq_u16(vmovl_u8(vget_high_u8(idx_l)), vandq_u16(vshlq_u16(vdupq_n_u16(qh[ib32+1]), hshift), m256));
-            const uint32x4_t aux32x4_2 = ggml_vld1q_u32(iq3s_grid[idx.index[0]], iq3s_grid[idx.index[1]],
-                                                        iq3s_grid[idx.index[2]], iq3s_grid[idx.index[3]]);
-            const uint32x4_t aux32x4_3 = ggml_vld1q_u32(iq3s_grid[idx.index[4]], iq3s_grid[idx.index[5]],
-                                                        iq3s_grid[idx.index[6]], iq3s_grid[idx.index[7]]);
+#if defined(GGML_SVE_GRID_GATHER)
+            const uint32x4_t aux32x4_0 = ggml_iq3s_grid4(qs +  0, qh[ib32+0], shift_lo);
+            const uint32x4_t aux32x4_1 = ggml_iq3s_grid4(qs +  4, qh[ib32+0], shift_hi);
+            const uint32x4_t aux32x4_2 = ggml_iq3s_grid4(qs +  8, qh[ib32+1], shift_lo);
+            const uint32x4_t aux32x4_3 = ggml_iq3s_grid4(qs + 12, qh[ib32+1], shift_hi);
+#else
+            // the 9-bit index of grid entry j of the 16: qs byte j, bit 8 from bit j % 8 of qh[ib32 + j/8]
+#define GGML_IQ3S_GRID(j) iq3s_grid[qs[j] | (((uint32_t) qh[ib32 + (j)/8] << (8 - (j)%8)) & 256)]
+            const uint32x4_t aux32x4_0 = ggml_vld1q_u32(GGML_IQ3S_GRID( 0), GGML_IQ3S_GRID( 1), GGML_IQ3S_GRID( 2), GGML_IQ3S_GRID( 3));
+            const uint32x4_t aux32x4_1 = ggml_vld1q_u32(GGML_IQ3S_GRID( 4), GGML_IQ3S_GRID( 5), GGML_IQ3S_GRID( 6), GGML_IQ3S_GRID( 7));
+            const uint32x4_t aux32x4_2 = ggml_vld1q_u32(GGML_IQ3S_GRID( 8), GGML_IQ3S_GRID( 9), GGML_IQ3S_GRID(10), GGML_IQ3S_GRID(11));
+            const uint32x4_t aux32x4_3 = ggml_vld1q_u32(GGML_IQ3S_GRID(12), GGML_IQ3S_GRID(13), GGML_IQ3S_GRID(14), GGML_IQ3S_GRID(15));
+#undef GGML_IQ3S_GRID
+#endif
+            qs += 16;
 
 
             vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs[0] | ((uint32_t) signs[1] << 16)));
