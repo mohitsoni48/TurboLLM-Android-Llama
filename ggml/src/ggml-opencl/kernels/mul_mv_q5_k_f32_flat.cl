@@ -38,7 +38,11 @@ typedef struct {
 #undef N_SIMDWIDTH
 
 #ifdef INTEL_GPU
+#ifdef SG16_GPU
+#define N_DST       2 // Mali-G715: more work-groups in flight (see mul_mv_q4_k_f32_flat.cl)
+#else
 #define N_DST       8 // Intel: 4->8 for 2x activation reuse (see mul_mv_q4_k_f32_flat.cl)
+#endif
 #define N_SIMDGROUP 1
 #define N_SIMDWIDTH 16
 #elif defined(ADRENO_GPU)
@@ -147,15 +151,38 @@ kernel void kernel_mul_mv_q5_K_f32_flat(
 
         global ushort * q1 = (global ushort *)(blk_q  + ib * (QK_K/2)) + (16 * iq + 4 * ir);
         global uchar  * qh = (global uchar  *)(blk_qh + ib * (QK_K/8)) + 8 * ir;
+#ifdef SG16_GPU
+        // the 8 scale bytes from one 12-byte load and the 8 high-bit bytes from two uints, in 32-bit registers; the rows
+        // unrolled (sumf stays in registers)
+        global uint   * sc = (global uint   *)(blk_s  + ib * K_SCALE_SIZE);
+        const uint sh = 16 * iq;
+#define Q5_QH(k) h##k
+#define Q5_SC(k) ((float) s8##k)
+#else
         global ushort * sc = (global ushort *)(blk_s  + ib * K_SCALE_SIZE) + iq;
+#define Q5_QH(k) qh[k]
+#define Q5_SC(k) sc8[k]
+#endif
         global half   * d  = blk_d  + ib;
         global half   * dm = blk_dm + ib;
 
+#ifdef SG16_GPU
+        #pragma unroll
+#endif
         for (int row = 0; row < N_DST; row++) {
+#ifdef SG16_GPU
+            uint3 su = vload3(0, sc);
+            uint sc0 = (su.s0 >> sh) & 0xFFFF, sc2 = (su.s1 >> sh) & 0xFFFF, sc4 = (su.s2 >> sh) & 0xFFFF;
+            uint s80 = sc0 & 0x3f, s81 = (sc0 >> 8) & 0x3f;
+            uint s82 = sc2 & 0x3f, s83 = (sc2 >> 8) & 0x3f;
+            uint s84 = (sc4 & 0x0f) | ((sc0 & 0xc0) >> 2), s85 = ((sc4 >> 8) & 0x0f) | (((sc0 >> 8) & 0xc0) >> 2);
+            uint s86 = ((sc4 >> 4) & 0x0f) | ((sc2 & 0xc0) >> 2), s87 = ((sc4 >> 12) & 0x0f) | (((sc2 >> 8) & 0xc0) >> 2);
+#else
             sc16[0] = sc[0] & kmask1;
             sc16[1] = sc[2] & kmask1;
             sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
             sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+#endif
 
             global ushort * q2 = q1 + 32;
 
@@ -168,66 +195,77 @@ kernel void kernel_mul_mv_q5_K_f32_flat(
             global uint * q1u = (global uint *)q1;
             global uint * q2u = (global uint *)q2;
             uint a0 = q1u[0], a1 = q1u[1], b0 = q2u[0], b1 = q2u[1];
+#ifdef SG16_GPU
+            uint2 hw = vload2(0, (global uint *)qh);
+            uint h0 = hw.s0 & 0xFF, h1 = (hw.s0 >> 8) & 0xFF, h2 = (hw.s0 >> 16) & 0xFF, h3 = hw.s0 >> 24;
+            uint h4 = hw.s1 & 0xFF, h5 = (hw.s1 >> 8) & 0xFF, h6 = (hw.s1 >> 16) & 0xFF, h7 = hw.s1 >> 24;
+#endif
             uint w0 = a0 & 0xFFFF, w1 = a0 >> 16, w2 = a1 & 0xFFFF, w3 = a1 >> 16;
             uint v0 = b0 & 0xFFFF, v1 = b0 >> 16, v2 = b1 & 0xFFFF, v3 = b1 >> 16;
 
             float4 acc1, acc2;
             acc1.s0 =
-                yl[0]*((w0&0x000F)+(qh[0]&u1_lo?16.f:0.f)) +
-                yl[2]*((w1&0x000F)+(qh[2]&u1_lo?16.f:0.f)) +
-                yl[4]*((w2&0x000F)+(qh[4]&u1_lo?16.f:0.f)) +
-                yl[6]*((w3&0x000F)+(qh[6]&u1_lo?16.f:0.f));
+                yl[0]*((w0&0x000F)+(Q5_QH(0)&u1_lo?16.f:0.f)) +
+                yl[2]*((w1&0x000F)+(Q5_QH(2)&u1_lo?16.f:0.f)) +
+                yl[4]*((w2&0x000F)+(Q5_QH(4)&u1_lo?16.f:0.f)) +
+                yl[6]*((w3&0x000F)+(Q5_QH(6)&u1_lo?16.f:0.f));
             acc1.s1 =
-                yl[1]*((w0&0x0F00)+(qh[1]&u1_lo?16.f*256.f:0.f)) +
-                yl[3]*((w1&0x0F00)+(qh[3]&u1_lo?16.f*256.f:0.f)) +
-                yl[5]*((w2&0x0F00)+(qh[5]&u1_lo?16.f*256.f:0.f)) +
-                yl[7]*((w3&0x0F00)+(qh[7]&u1_lo?16.f*256.f:0.f));
+                yl[1]*((w0&0x0F00)+(Q5_QH(1)&u1_lo?16.f*256.f:0.f)) +
+                yl[3]*((w1&0x0F00)+(Q5_QH(3)&u1_lo?16.f*256.f:0.f)) +
+                yl[5]*((w2&0x0F00)+(Q5_QH(5)&u1_lo?16.f*256.f:0.f)) +
+                yl[7]*((w3&0x0F00)+(Q5_QH(7)&u1_lo?16.f*256.f:0.f));
             acc1.s2 =
-                yl[ 8]*((w0&0x00F0)+(qh[0]&u2_lo?16.f*16.f:0.f)) +
-                yl[10]*((w1&0x00F0)+(qh[2]&u2_lo?16.f*16.f:0.f)) +
-                yl[12]*((w2&0x00F0)+(qh[4]&u2_lo?16.f*16.f:0.f)) +
-                yl[14]*((w3&0x00F0)+(qh[6]&u2_lo?16.f*16.f:0.f));
+                yl[ 8]*((w0&0x00F0)+(Q5_QH(0)&u2_lo?16.f*16.f:0.f)) +
+                yl[10]*((w1&0x00F0)+(Q5_QH(2)&u2_lo?16.f*16.f:0.f)) +
+                yl[12]*((w2&0x00F0)+(Q5_QH(4)&u2_lo?16.f*16.f:0.f)) +
+                yl[14]*((w3&0x00F0)+(Q5_QH(6)&u2_lo?16.f*16.f:0.f));
             acc1.s3 =
-                yl[ 9]*((w0&0xF000)+(qh[1]&u2_lo?16.f*4096.f:0.f)) +
-                yl[11]*((w1&0xF000)+(qh[3]&u2_lo?16.f*4096.f:0.f)) +
-                yl[13]*((w2&0xF000)+(qh[5]&u2_lo?16.f*4096.f:0.f)) +
-                yl[15]*((w3&0xF000)+(qh[7]&u2_lo?16.f*4096.f:0.f));
+                yl[ 9]*((w0&0xF000)+(Q5_QH(1)&u2_lo?16.f*4096.f:0.f)) +
+                yl[11]*((w1&0xF000)+(Q5_QH(3)&u2_lo?16.f*4096.f:0.f)) +
+                yl[13]*((w2&0xF000)+(Q5_QH(5)&u2_lo?16.f*4096.f:0.f)) +
+                yl[15]*((w3&0xF000)+(Q5_QH(7)&u2_lo?16.f*4096.f:0.f));
             acc2.s0 =
-                yh[0]*((v0&0x000F)+(qh[0]&u1_hi?16.f:0.f)) +
-                yh[2]*((v1&0x000F)+(qh[2]&u1_hi?16.f:0.f)) +
-                yh[4]*((v2&0x000F)+(qh[4]&u1_hi?16.f:0.f)) +
-                yh[6]*((v3&0x000F)+(qh[6]&u1_hi?16.f:0.f));
+                yh[0]*((v0&0x000F)+(Q5_QH(0)&u1_hi?16.f:0.f)) +
+                yh[2]*((v1&0x000F)+(Q5_QH(2)&u1_hi?16.f:0.f)) +
+                yh[4]*((v2&0x000F)+(Q5_QH(4)&u1_hi?16.f:0.f)) +
+                yh[6]*((v3&0x000F)+(Q5_QH(6)&u1_hi?16.f:0.f));
             acc2.s1 =
-                yh[1]*((v0&0x0F00)+(qh[1]&u1_hi?16.f*256.f:0.f)) +
-                yh[3]*((v1&0x0F00)+(qh[3]&u1_hi?16.f*256.f:0.f)) +
-                yh[5]*((v2&0x0F00)+(qh[5]&u1_hi?16.f*256.f:0.f)) +
-                yh[7]*((v3&0x0F00)+(qh[7]&u1_hi?16.f*256.f:0.f));
+                yh[1]*((v0&0x0F00)+(Q5_QH(1)&u1_hi?16.f*256.f:0.f)) +
+                yh[3]*((v1&0x0F00)+(Q5_QH(3)&u1_hi?16.f*256.f:0.f)) +
+                yh[5]*((v2&0x0F00)+(Q5_QH(5)&u1_hi?16.f*256.f:0.f)) +
+                yh[7]*((v3&0x0F00)+(Q5_QH(7)&u1_hi?16.f*256.f:0.f));
             acc2.s2 =
-                yh[ 8]*((v0&0x00F0)+(qh[0]&u2_hi?16.f*16.f:0.f)) +
-                yh[10]*((v1&0x00F0)+(qh[2]&u2_hi?16.f*16.f:0.f)) +
-                yh[12]*((v2&0x00F0)+(qh[4]&u2_hi?16.f*16.f:0.f)) +
-                yh[14]*((v3&0x00F0)+(qh[6]&u2_hi?16.f*16.f:0.f));
+                yh[ 8]*((v0&0x00F0)+(Q5_QH(0)&u2_hi?16.f*16.f:0.f)) +
+                yh[10]*((v1&0x00F0)+(Q5_QH(2)&u2_hi?16.f*16.f:0.f)) +
+                yh[12]*((v2&0x00F0)+(Q5_QH(4)&u2_hi?16.f*16.f:0.f)) +
+                yh[14]*((v3&0x00F0)+(Q5_QH(6)&u2_hi?16.f*16.f:0.f));
             acc2.s3 =
-                yh[ 9]*((v0&0xF000)+(qh[1]&u2_hi?16.f*4096.f:0.f)) +
-                yh[11]*((v1&0xF000)+(qh[3]&u2_hi?16.f*4096.f:0.f)) +
-                yh[13]*((v2&0xF000)+(qh[5]&u2_hi?16.f*4096.f:0.f)) +
-                yh[15]*((v3&0xF000)+(qh[7]&u2_hi?16.f*4096.f:0.f));
+                yh[ 9]*((v0&0xF000)+(Q5_QH(1)&u2_hi?16.f*4096.f:0.f)) +
+                yh[11]*((v1&0xF000)+(Q5_QH(3)&u2_hi?16.f*4096.f:0.f)) +
+                yh[13]*((v2&0xF000)+(Q5_QH(5)&u2_hi?16.f*4096.f:0.f)) +
+                yh[15]*((v3&0xF000)+(Q5_QH(7)&u2_hi?16.f*4096.f:0.f));
 
             float dall = *d;
             float dmin = *dm;
-            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8[0] +
-                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8[1] * 1.f/16.f +
-                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8[4] +
-                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8[5] * 1.f/16.f) -
-                         dmin * (sumy.s0 * sc8[2] + sumy.s1 * sc8[3] + sumy.s2 * sc8[6] + sumy.s3 * sc8[7]);
+            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * Q5_SC(0) +
+                                 (acc1.s2 + 1.f/256.f * acc1.s3) * Q5_SC(1) * 1.f/16.f +
+                                 (acc2.s0 + 1.f/256.f * acc2.s1) * Q5_SC(4) +
+                                 (acc2.s2 + 1.f/256.f * acc2.s3) * Q5_SC(5) * 1.f/16.f) -
+                         dmin * (sumy.s0 * Q5_SC(2) + sumy.s1 * Q5_SC(3) + sumy.s2 * Q5_SC(6) + sumy.s3 * Q5_SC(7));
 
             q1 += blk*64;
             qh += blk*32;
+#ifdef SG16_GPU
+            sc += blk*3;
+#else
             sc += blk*6;
+#endif
             d  += blk;
             dm += blk;
         }
 
+#undef Q5_QH
+#undef Q5_SC
         y4 += BLOCK_STRIDE * QK_K;
     }
 

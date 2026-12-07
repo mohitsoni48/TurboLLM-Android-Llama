@@ -173,6 +173,115 @@ inline void mul_vec_q_n_f32_8x_flat(
     }
 }
 
+
+#ifdef SG16_GPU
+// 16-wide subgroups (Mali and other GPUs without a required subgroup size), N_DST_SG16 rows per subgroup (one subgroup
+// per work-group). Lane L takes the weights 64*m + 4*L + c (m, c = 0..3) of each chunk of 8 blocks: the activations are
+// read as coalesced float4 (16 lanes = 256 contiguous bytes per load) instead of two 8-float stretches per lane. Those
+// weights are block 2*m + L/8, positions 4*(L%8) + c, i.e. the low (L%8 < 4) or high (L%8 >= 4) nibbles of the bytes
+// 4*(L%4) .. 4*(L%4) + 3 of that block. Sums in another order than the generic kernel above (fp32).
+#define N_DST_SG16 1
+
+// The values of four 4-bit indices (the low nibbles of the bytes of q): floor(P(n)) == kvalues_iq4nl[n] for n = 0..15
+// with this quartic in fp32 Horner form with fma (every P(n) is at least 0.067 away from an integer, the rounding errors
+// are below 1e-5), 6 ALU ops per value instead of a lookup (Mali serves lanes that read different entries of a table one
+// after the other)
+inline float4 iq4nl_values4(uint q) {
+    const float4 x = convert_float4(as_uchar4(q & 0x0F0F0F0Fu));
+    return floor(fma(fma(fma(fma((float4)0.0015860428102314472f, x, (float4)0.03108643926680088f), x,
+                 (float4)-1.37192702293396f), x, (float4)24.173830032348633f), x, (float4)-126.06700897216797f));
+}
+
+kernel void kernel_mul_mv_iq4_nl_f32_flat(
+        global uchar * src0_q,
+        global half  * src0_d,
+        global float * src1,
+        ulong offset1,
+        global float * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        int ne02,
+        int ne10,
+        int ne12,
+        int ne0,
+        int ne1,
+        int r2,
+        int r3
+) {
+    src1 = (global float*)((global char*)src1 + offset1);
+    dst = (global float*)((global char*)dst + offsetd);
+
+    const int L  = get_sub_group_local_id();
+    const int nb = ne00/QK4_NL;
+    const int first_row = get_group_id(0)*N_DST_SG16;
+    const int r1 = get_group_id(1);
+    const int im = get_group_id(2);
+    const int i12 = im%ne12;
+    const int i13 = im/ne12;
+
+    const ulong blk0 = (i12/r2)*((ulong)nb*ne01) + (i13/r3)*((ulong)nb*ne01*ne02);
+    global float * y = src1 + r1*ne10 + im*ne00*ne1;
+
+    // the blocks of the rows (rows past ne01 read the last row and are not written)
+    ulong blk[N_DST_SG16];
+    for (int row = 0; row < N_DST_SG16; ++row) {
+        blk[row] = blk0 + (ulong)min(first_row + row, ne01 - 1)*nb + L/8;
+    }
+    const uint nsh = (L%8) >= 4 ? 4 : 0;
+    const int  qo  = 4*(L%4);
+
+    // four partial sums per row in turn
+    float4 sumr[N_DST_SG16];
+    for (int row = 0; row < N_DST_SG16; ++row) {
+        sumr[row] = 0.f;
+    }
+    const int nc = nb/8;
+    for (int c = 0; c < nc; ++c) {
+        float4 yv[4];
+        for (int m = 0; m < 4; ++m) {
+            yv[m] = vload4(16*m + L, y + c*256);
+        }
+        for (int row = 0; row < N_DST_SG16; ++row) {
+            float acc = 0.f;
+            for (int m = 0; m < 4; ++m) {
+                const ulong b = blk[row] + 8*c + 2*m;
+                const uint  q = *(global uint *)(src0_q + 16*b + qo) >> nsh;
+                acc += (float)src0_d[b] * dot(yv[m], iq4nl_values4(q));
+            }
+            sumr[row] = (float4)(sumr[row].s1, sumr[row].s2, sumr[row].s3, sumr[row].s0 + acc);
+        }
+    }
+    if (8*nc < nb) {
+        // the last blocks: block 8*nc + 2*m + L/8 exists for m < (nb - 8*nc - L/8 + 1)/2
+        const int nm = (nb - 8*nc - L/8 + 1)/2;
+        float4 yv[4];
+        for (int m = 0; m < 4; ++m) {
+            yv[m] = m < nm ? vload4(16*m + L, y + nc*256) : 0.f;
+        }
+        for (int row = 0; row < N_DST_SG16; ++row) {
+            float acc = 0.f;
+            for (int m = 0; m < 4; ++m) {
+                if (m < nm) {
+                    const ulong b = blk[row] + 8*nc + 2*m;
+                    const uint  q = *(global uint *)(src0_q + 16*b + qo) >> nsh;
+                    acc += (float)src0_d[b] * dot(yv[m], iq4nl_values4(q));
+                }
+            }
+            sumr[row] = (float4)(sumr[row].s1, sumr[row].s2, sumr[row].s3, sumr[row].s0 + acc);
+        }
+    }
+
+    for (int row = 0; row < N_DST_SG16; ++row) {
+        const float t = sub_group_reduce_add((sumr[row].s0 + sumr[row].s1) + (sumr[row].s2 + sumr[row].s3));
+        if (L == 0 && first_row + row < ne01) {
+            dst[r1*ne0 + im*ne0*ne1 + first_row + row] = t;
+        }
+    }
+}
+
+#else
+
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_16
 #elif defined (ADRENO_GPU)
@@ -200,3 +309,5 @@ kernel void kernel_mul_mv_iq4_nl_f32_flat(
 
     mul_vec_q_n_f32_8x_flat(src0_q, src0_d, src1, dst, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3);
 }
+
+#endif // SG16_GPU

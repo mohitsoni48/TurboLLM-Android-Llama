@@ -120,8 +120,14 @@ inline float block_q_6_K_dot_y_flat(
 #undef N_SIMDWIDTH
 
 #ifdef INTEL_GPU
+#if defined(SG16_GPU) && defined(Q6K_ROWS)
+// rows per subgroup picked by the host from the matrix shape, one subgroup per work-group (see ggml_cl_q6_K_rows)
+#define N_DST Q6K_ROWS
+#define N_SIMDGROUP 1
+#else
 #define N_DST 4
 #define N_SIMDGROUP 2
+#endif
 #define N_SIMDWIDTH 16
 #elif defined (ADRENO_GPU)
 #define N_DST 16

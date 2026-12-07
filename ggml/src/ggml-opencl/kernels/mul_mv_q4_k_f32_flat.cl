@@ -40,7 +40,11 @@ typedef struct {
 #undef N_SIMDWIDTH
 
 #ifdef INTEL_GPU
+#ifdef SG16_GPU
+#define N_DST 2 // Mali-G715: with 16 rows a matrix of 1024 rows has 64 single-subgroup work-groups, too few in flight
+#else
 #define N_DST 16 // number of rows each SIMD group works on (Intel: 8->16, 2x further activation reuse; 32 spills registers)
+#endif
 #define N_SIMDGROUP 1 // number of SIMD groups in a thread group
 #define N_SIMDWIDTH 16 // SIMD group size
 #elif defined (ADRENO_GPU)
@@ -100,6 +104,11 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
     int r1 = get_group_id(1);
     int im = get_group_id(2);
     int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
+#ifdef SG16_GPU
+    if (first_row >= ne01) {
+        return; // the whole subgroup: first_row is the same for its work-items
+    }
+#endif
 
     int i12 = im%ne12;
     int i13 = im/ne12;
@@ -140,6 +149,49 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
             sumy.s3 += yh[i+8];
         }
 
+#ifdef SG16_GPU
+        // the rows unrolled with a clamped row index (rows past ne01 compute a copy of the last row and are not written):
+        // sumf stays in registers. The 8 scale bytes (sc8[0..7] below) from one 12-byte load, in 32-bit registers.
+        global uint * q1 = (global uint *)(blk_q + ib * (QK_K/2)) + (8 * iq + 2 * ir);
+        global uint * sc = (global uint *)(blk_s + ib * K_SCALE_SIZE);
+        global half * d  = blk_d + ib;
+        global half * dm = blk_dm + ib;
+        const uint sh = 16 * iq;
+
+        #pragma unroll
+        for (int row = 0; row < N_DST; row++) {
+            const int rr = min(row, ne01 - 1 - first_row);
+            uint a0 = q1[rr*blk*32 + 0], a1 = q1[rr*blk*32 + 1];
+            uint b0 = q1[rr*blk*32 + 16], b1 = q1[rr*blk*32 + 17];
+            uint3 su = vload3(0, sc + rr*blk*3);
+            uint sc0 = (su.s0 >> sh) & 0xFFFF, sc2 = (su.s1 >> sh) & 0xFFFF, sc4 = (su.s2 >> sh) & 0xFFFF;
+            float dall = d[rr*blk];
+            float dmin = dm[rr*blk];
+
+            uint w0 = a0 & 0xFFFF, w1 = a0 >> 16, w2 = a1 & 0xFFFF, w3 = a1 >> 16;
+            uint v0 = b0 & 0xFFFF, v1 = b0 >> 16, v2 = b1 & 0xFFFF, v3 = b1 >> 16;
+            uint s80 = sc0 & 0x3f, s81 = (sc0 >> 8) & 0x3f;
+            uint s82 = sc2 & 0x3f, s83 = (sc2 >> 8) & 0x3f;
+            uint s84 = (sc4 & 0x0f) | ((sc0 & 0xc0) >> 2), s85 = ((sc4 >> 8) & 0x0f) | (((sc0 >> 8) & 0xc0) >> 2);
+            uint s86 = ((sc4 >> 4) & 0x0f) | ((sc2 & 0xc0) >> 2), s87 = ((sc4 >> 12) & 0x0f) | (((sc2 >> 8) & 0xc0) >> 2);
+
+            float4 acc1, acc2;
+            acc1.s0 = yl[0]*(w0&0x000F) + yl[ 2]*(w1&0x000F) + yl[ 4]*(w2&0x000F) + yl[ 6]*(w3&0x000F);
+            acc1.s1 = yl[1]*(w0&0x0F00) + yl[ 3]*(w1&0x0F00) + yl[ 5]*(w2&0x0F00) + yl[ 7]*(w3&0x0F00);
+            acc1.s2 = yl[8]*(w0&0x00F0) + yl[10]*(w1&0x00F0) + yl[12]*(w2&0x00F0) + yl[14]*(w3&0x00F0);
+            acc1.s3 = yl[9]*(w0&0xF000) + yl[11]*(w1&0xF000) + yl[13]*(w2&0xF000) + yl[15]*(w3&0xF000);
+            acc2.s0 = yh[0]*(v0&0x000F) + yh[ 2]*(v1&0x000F) + yh[ 4]*(v2&0x000F) + yh[ 6]*(v3&0x000F);
+            acc2.s1 = yh[1]*(v0&0x0F00) + yh[ 3]*(v1&0x0F00) + yh[ 5]*(v2&0x0F00) + yh[ 7]*(v3&0x0F00);
+            acc2.s2 = yh[8]*(v0&0x00F0) + yh[10]*(v1&0x00F0) + yh[12]*(v2&0x00F0) + yh[14]*(v3&0x00F0);
+            acc2.s3 = yh[9]*(v0&0xF000) + yh[11]*(v1&0xF000) + yh[13]*(v2&0xF000) + yh[15]*(v3&0xF000);
+
+            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * (float)s80 +
+                                 (acc1.s2 + 1.f/256.f * acc1.s3) * (float)s81 * 1.f/16.f +
+                                 (acc2.s0 + 1.f/256.f * acc2.s1) * (float)s84 +
+                                 (acc2.s2 + 1.f/256.f * acc2.s3) * (float)s85 * 1.f/16.f) -
+                         dmin * (sumy.s0 * (float)s82 + sumy.s1 * (float)s83 + sumy.s2 * (float)s86 + sumy.s3 * (float)s87);
+        }
+#else
         global ushort * q1 = (global ushort *)(blk_q + ib * (QK_K/2)) + (16 * iq + 4 * ir);
         global ushort * sc = (global ushort *)(blk_s + ib * K_SCALE_SIZE) + iq;
         global half   * d  = blk_d + ib;
@@ -188,6 +240,8 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
             d  += blk;
             dm += blk;
         }
+
+#endif
 
         y4 += BLOCK_STRIDE * QK_K;
     }

@@ -44,6 +44,108 @@ typedef struct {
 // 8 threads cover one super block, so a wave covers N_SIMDWIDTH/8 of them
 #define BLOCK_STRIDE (N_SIMDWIDTH/8)
 
+#ifdef SG16_GPU
+// 16-wide subgroups (Mali and other GPUs without a required subgroup size), N_DST_SG16 rows per subgroup (one subgroup
+// per work-group). Lane L takes the weights 64*m + 4*L + c (m, c = 0..3) of each super block: the activations are read
+// as coalesced float4 (16 lanes = 256 contiguous bytes per load). Weight 128*h + 32*j + 16*k + l has its 2 low bits at
+// bits 2*j of qs byte 32*h + 16*k + l and scale number 8*h + 2*j + k; for lane L and m: h = m/2, j = 2*(m%2) + L/8,
+// k = (L%8)/4, l = 4*(L%4) + c, so one 32-bit word of qs per half holds the lane's 4 weights. Values and scales are
+// exact in fp32; the sums run in another order than the generic kernel below (fp32).
+#define N_DST_SG16 1
+// q3_K: the high bit of weight 128*h + 32*j + 16*k + l is bit 4*h + j of hmask byte 16*k + l; the 3-bit value is
+// (q | h << 2) - 4.
+#define BLOCK_T block_q3_K
+
+kernel void kernel_mul_mv_q3_K_f32_flat(
+        global uchar * src0_qs,
+        global uchar * src0_hm,
+        global uchar * src0_sc,
+        global half * src0_d,
+        ulong offset0,
+        global char * src1,
+        ulong offset1,
+        global char * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03,
+        int ne12,
+        ulong nb11,
+        ulong nb12,
+        ulong nb13,
+        int ne0,
+        int ne1,
+        int r2,
+        int r3
+) {
+    src1 = src1 + offset1;
+    dst  = dst  + offsetd;
+
+    const int L  = get_sub_group_local_id();
+    const int nb = ne00/QK_K;
+    const int first_row = get_group_id(0)*N_DST_SG16;
+    const int r1 = get_group_id(1);
+    const int im = get_group_id(2);
+    const int i12 = im%ne12;
+    const int i13 = im/ne12;
+
+    // the super blocks of the rows (rows past ne01 read the last row and are not written)
+    ulong blk[N_DST_SG16];
+    for (int row = 0; row < N_DST_SG16; ++row) {
+        blk[row] = (offset0 + min(first_row + row, ne01 - 1)*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03)/sizeof(BLOCK_T);
+    }
+    global float * y = (global float *)(src1 + r1*nb11 + i12*nb12 + i13*nb13);
+
+    const int jb = L/8;                          // j = 2*(m%2) + jb
+    const int qo = 16*((L%8)/4) + 4*(L%4);       // byte 16*k + l of a 32-byte half of qs (and of hmask)
+    const int sb = 8*(2*jb + (L%8)/4);           // scale 4*m + 2*jb + k: bit offset of its byte in the scale words
+
+    float4 sumr[N_DST_SG16];
+    for (int row = 0; row < N_DST_SG16; ++row) {
+        sumr[row] = 0.f;
+    }
+
+    for (int ib = 0; ib < nb; ++ib) {
+        float4 yv[4];
+        for (int m = 0; m < 4; ++m) {
+            yv[m] = vload4(16*m + L, y + ib*QK_K);
+        }
+        for (int row = 0; row < N_DST_SG16; ++row) {
+            const ulong b  = blk[row] + ib;
+            const uint  q0 = *(global uint *)(src0_qs + 64*b + qo);
+            const uint  q1 = *(global uint *)(src0_qs + 64*b + 32 + qo);
+            const uint  hm = *(global uint *)(src0_hm + 32*b + qo);
+            const uint3 a  = vload3(0, (global uint *)(src0_sc + 12*b));
+            float acc = 0.f;
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int  j  = 2*(m%2) + jb;
+                const uint q  = ((m < 2 ? q0 : q1) >> (2*j)) & 0x03030303u;
+                const uint hb = ((hm >> (4*(m/2) + j)) & 0x01010101u) << 2;
+                // 6-bit scale 4*m + 2*jb + k: low 4 bits in nibble m/2 of byte 4*(m%2) + 2*jb + k, high 2 bits at
+                // bits 2*m of byte 8 + 2*jb + k
+                const int  sc = ((((m%2) ? a.s1 : a.s0) >> (sb + 4*(m/2))) & 15) | (((a.s2 >> (sb + 2*m)) & 3) << 4);
+                acc += (float)(sc - 32) * dot(yv[m], convert_float4(as_uchar4(q | hb)) - 4.f);
+            }
+            const float d = (float)src0_d[b];
+            sumr[row] = (float4)(sumr[row].s1, sumr[row].s2, sumr[row].s3, sumr[row].s0 + d*acc);
+        }
+    }
+
+    global float * dst_f32 = (global float *) dst + im*ne0*ne1 + r1*ne0;
+    for (int row = 0; row < N_DST_SG16; ++row) {
+        const float t = sub_group_reduce_add((sumr[row].s0 + sumr[row].s1) + (sumr[row].s2 + sumr[row].s3));
+        if (L == 0 && first_row + row < ne01) {
+            dst_f32[first_row + row] = t;
+        }
+    }
+}
+
+#else
+
+#undef BLOCK_T
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_16
 #elif defined (ADRENO_GPU)
@@ -197,3 +299,5 @@ kernel void kernel_mul_mv_q3_K_f32_flat(
         }
     }
 }
+
+#endif // SG16_GPU

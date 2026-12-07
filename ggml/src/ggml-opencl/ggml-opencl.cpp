@@ -1275,8 +1275,11 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_mul_mv_q5_K_f32_flat;
     cl_kernel kernel_mul_mv_q6_K_f32;
     cl_kernel kernel_mul_mv_q6_K_f32_flat;
+    // the same kernel with 1 and 2 rows per subgroup and one subgroup per work-group (sg16 family, ggml_cl_q6_K_rows)
+    cl_kernel kernel_mul_mv_q6_K_f32_flat_r1 = nullptr, kernel_mul_mv_q6_K_f32_flat_r2 = nullptr;
     cl_kernel kernel_mul_mv_mxfp4_f32, kernel_mul_mv_mxfp4_f32_flat;
     cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat;
+    cl_kernel kernel_mul_mv_q8_0_f32_flat_r1 = nullptr; // one row per subgroup, few rows (16-wide path)
     cl_kernel kernel_mul_mv_iq4_nl_f32;
     cl_kernel kernel_mul_mv_iq4_nl_f32_flat;
     cl_kernel kernel_solve_tri_f32;
@@ -1904,6 +1907,19 @@ struct ggml_backend_opencl_context {
 // Mali has 16-wide subgroups like Intel and uses the Intel kernel variants.
 static inline bool use_intel_kernels(const ggml_backend_opencl_context * backend_ctx) {
     return backend_ctx->gpu_family == INTEL || ggml_cl_sg16_family(backend_ctx->gpu_family);
+}
+
+// Rows per subgroup of the flat q6_K GEMV on the sg16 family (1 or 2, one subgroup per work-group), or 0 for Intel's
+// launch (4 rows, 2 subgroups). Matrices with few rows need more subgroups in flight to keep the memory busy; the
+// output heads (100k+ rows) and short rows with many rows are fastest with Intel's launch. Measured on Mali-G715.
+static int ggml_cl_q6_K_rows(int64_t ne00, int64_t ne01) {
+    if (ne01 >= 32768) {
+        return 0;
+    }
+    if (ne00 >= 2048) {
+        return ne01 <= 3072 ? 1 : 2;
+    }
+    return ne01 <= 2048 ? 1 : 0;
 }
 
 // All registered devices with a default device in the front.
@@ -3045,9 +3061,9 @@ static std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_conte
     }
 
     // Mali and other non-Intel GPUs cannot require a subgroup size, ggml_opencl_is_device_supported accepts them only
-    // with 16-wide subgroups, so they build the 16-wide Intel variants.
+    // with 16-wide subgroups, so they build the 16-wide Intel variants (SG16_GPU: where their tuning differs).
     if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
-        compile_opts += " -DINTEL_GPU=1 -DREQD_SUBGROUP_SIZE_16= -DREQD_SUBGROUP_SIZE_32=";
+        compile_opts += " -DINTEL_GPU=1 -DSG16_GPU=1 -DREQD_SUBGROUP_SIZE_16= -DREQD_SUBGROUP_SIZE_32=";
     }
 
     return compile_opts;
@@ -4590,6 +4606,14 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 
         CL_CHECK((backend_ctx->kernel_mul_mv_q6_K_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q6_K_f32_flat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+        if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+            prog = build_program_from_source(backend_ctx, kernel_src.c_str(), q6k_opts + " -DQ6K_ROWS=1");
+            CL_CHECK((backend_ctx->kernel_mul_mv_q6_K_f32_flat_r1 = clCreateKernel(prog, "kernel_mul_mv_q6_K_f32_flat", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+            prog = build_program_from_source(backend_ctx, kernel_src.c_str(), q6k_opts + " -DQ6K_ROWS=2");
+            CL_CHECK((backend_ctx->kernel_mul_mv_q6_K_f32_flat_r2 = clCreateKernel(prog, "kernel_mul_mv_q6_K_f32_flat", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -4622,6 +4646,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat", &err), err));
+        CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat_r1 = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat_r1", &err), err));
         GGML_LOG_CONT(".");
     }
 
@@ -40896,7 +40921,13 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             // nth0 - subgroup size
             // nth1 - number of subgroups per workgroup
             // ndst - number of output values per workgroup = output per subgroup * number of subgroups
-            if (use_intel_kernels(backend_ctx)) {
+            if (use_intel_kernels(backend_ctx) && ne01 <= 256 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_r1 != nullptr) {
+                // few rows (Qwen3.5's ssm_alpha / ssm_beta: 16): one row per subgroup, 4x the subgroups in flight
+                kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat_r1;
+                nth0 = 16;
+                nth1 = 2;
+                ndst = nth1;
+            } else if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
@@ -40974,7 +41005,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 8;
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 1 : 8; // mul_mv_iq4_nl_f32_flat.cl: N_DST_SG16 with SG16_GPU, else N_DST
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
                 nth1 = 1;
@@ -41035,7 +41066,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 4;
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 1 : 4; // mul_mv_iq4_xs_f32_flat.cl: one row per subgroup with SG16_GPU, else N_DST
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
                 nth1 = 1;
@@ -41099,7 +41130,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 4;
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 1 : 4; // mul_mv_q2_k_f32_flat.cl: N_DST_SG16 with SG16_GPU, else N_DST
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
                 nth1 = 1;
@@ -41162,7 +41193,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 2;
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 1 : 2; // mul_mv_q3_k_f32_flat.cl: N_DST_SG16 with SG16_GPU, else N_DST
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
                 nth1 = 1;
@@ -41695,7 +41726,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 16; // 8->16 rows per subgroup — matches N_DST in mul_mv_q4_k_f32_flat.cl (32 spills)
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 2 : 16; // rows per subgroup, N_DST in mul_mv_q4_k_f32_flat.cl
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
                 nth1 = 2;
@@ -41769,7 +41800,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (use_intel_kernels(backend_ctx)) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 8; // 4->8 rows per subgroup (2x activation reuse)
+                ndst = ggml_cl_sg16_family(backend_ctx->gpu_family) ? 2 : 8; // rows per subgroup, N_DST in mul_mv_q5_k_f32_flat.cl
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
                 nth1 = 2;
@@ -41845,6 +41876,14 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = 4;
+                if (backend_ctx->kernel_mul_mv_q6_K_f32_flat_r1 != nullptr) {
+                    const int rows = ggml_cl_q6_K_rows(ne00, ne01);
+                    if (rows != 0) {
+                        kernel = rows == 1 ? backend_ctx->kernel_mul_mv_q6_K_f32_flat_r1 : backend_ctx->kernel_mul_mv_q6_K_f32_flat_r2;
+                        nth1 = 1;
+                        ndst = rows;
+                    }
+                }
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
                 nth1 = 2;
