@@ -34,7 +34,7 @@ the KleidiAI code), and other GPUs were not available.
 | `op_offload` | on | off | with layers on the CPU, results are those of a build without a GPU |
 | Vulkan paths on Arm Mali | fp16 cooperative matrix matmul | integer dot matmul, chosen at run time | last digits differ from upstream's Vulkan results on Mali (section 4.1) |
 | GPUs the OpenCL backend accepts | Adreno and Intel | also Mali and other GPUs with 16-wide subgroups, reported as integrated GPUs | a build with the OpenCL plugins (section 2) runs all layers on a Mali GPU when the app sets nothing (section 4.5): results close to the CPU's, not the same; `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses these GPUs |
-| GPU used when the app names none | the integrated GPUs of the first backend that has one (Vulkan before OpenCL) | an integrated GPU that OpenCL offers is taken from OpenCL (section 4.5) | on Mali with both backends built: OpenCL's results instead of Vulkan's |
+| GPU used when the app names none | the integrated GPUs of the first backend that has one (Vulkan before OpenCL) | an integrated GPU that OpenCL offers is taken from OpenCL, by the model and by an image projector (section 4.5) | on Mali with both backends built: OpenCL's results instead of Vulkan's; the hybrid (`n_gpu_layers = 0` with `op_offload`) needs the device named, or the context runs on the CPU (section 4.2) |
 | OpenCL prompt matmul on Adreno and Intel | vendor kernels | the half precision matmul where it is faster (section 4.3) | last digits of prompt results can differ |
 | size of a cache on a GPU | `n_ctx` at once | grows with use (section 4.6) | none |
 
@@ -55,11 +55,12 @@ variants contain the work of this fork; the i8mm variants (armv8.6 and later) ha
 (the q6_K single-token matmul, the q3_K and q4_K dot products), as it is faster on the Cortex cores of Android phones; the results
 are the same.
 
-For the GPU add `-DGGML_VULKAN=ON` and/or `-DGGML_OPENCL=ON`: both are off by default, in upstream and in the example app.
-Nothing else needs a build option: the GPU paths below, the backend that runs the phone's GPU (section 4.5) and the CPU variant are
-chosen at run time. `GGML_BACKEND_DL=ON` is what makes the CPU variant and the OpenCL variant run-time choices; without it the build
-has one CPU variant, and its OpenCL backend, with the Adreno kernels (`GGML_OPENCL_USE_ADRENO_KERNELS`, on by default), refuses
-every GPU but Adreno. `GGML_NATIVE=OFF` is needed too: with it on, the code is built for the CPU of the build machine.
+For the GPU add `-DGGML_VULKAN=ON` and/or `-DGGML_OPENCL=ON`: both are off by default, in upstream and in the example app. Nothing
+else needs a build option: the GPU paths below, the backend that runs the phone's GPU (section 4.5) and the CPU variant are chosen
+at run time. `GGML_CPU_ALL_VARIANTS=ON` builds the CPU variants and needs `GGML_BACKEND_DL=ON`, which also builds the OpenCL
+variants; without them the build has one CPU variant, and its OpenCL backend, with the Adreno kernels
+(`GGML_OPENCL_USE_ADRENO_KERNELS`, on by default), refuses every GPU but Adreno. `GGML_NATIVE=OFF` is needed too: with it on, the
+code is built for the CPU of the build machine.
 
 With plugins and OpenCL the build has two OpenCL plugins, `libggml-opencl.so` with Qualcomm's kernels for Adreno and
 `libggml-opencl-generic.so` for other GPUs; the loader loads the generic one on a phone whose GPU is not an Adreno, and
@@ -84,8 +85,9 @@ the library in `/vendor/etc/public.libraries.txt` does not let apps load it eith
 
 A build with plugins has the app load them from its native library directory (`ApplicationInfo.nativeLibraryDir`, with
 `android:extractNativeLibs="true"` in the manifest so that the libraries are files there) with `ggml_backend_load_all_from_path()`
-before any other call into llama, as the example app does (`examples/llama.android/lib/src/main/cpp/ai_chat.cpp`). Environment
-variables named on this page must be set before the backends are loaded, e.g. with `setenv` in the native code before that call.
+before it calls `llama_backend_init()` or loads a model, as the example app does
+(`examples/llama.android/lib/src/main/cpp/ai_chat.cpp`). Environment variables named on this page must be set before the backends
+are loaded, e.g. with `setenv` in the native code before that call.
 
 ## 3. Running on the CPU
 
@@ -185,6 +187,10 @@ It reads the layouts of both CPU kinds above. Before the first such weight of a 
 CPU repacked is checked against a reference computed on the CPU; a type that fails (logged) stays on the CPU.
 `GGML_VK_DISABLE_HOST_IMPORT=1` turns the in-place reading off. Then nothing is offloaded on Arm GPUs unless
 `GGML_OP_OFFLOAD_MIN_BATCH=<n>` is set, because copying the weights for every graph costs more than it saves there.
+
+Which of the two a context uses: the device the app names in `llama_model_params.devices`. With none named and both backends
+built, the default device on Mali is OpenCL's (section 4.5), which takes prompt batches only when named: the context then does not
+start it and runs on the CPU (logged). The Vulkan hybrid needs `-dev Vulkan0` (the Vulkan device in `devices`) there.
 
 A context uses the GPU this way only if it can take at least 90% of the weight matmuls of the model's layers (by size). With
 weights of other types, for example the IQ1 types, or float weight matrices larger than 8 MB, every layer would go back and
@@ -292,9 +298,11 @@ report themselves as GPUs come first, integrated GPUs are used only when there i
 as GPUs, and Mali and the other GPUs on its generic kernels as integrated GPUs; Vulkan reports phone GPUs as integrated. Where both
 backends offer an integrated GPU, this fork takes it from OpenCL (upstream takes it from the first backend, Vulkan): on the test
 phone OpenCL ran prompts faster than Vulkan and with less memory, with all layers on the GPU (where it also generated faster) and in
-the hybrid. So with both backends built (OpenCL as plugins, section 2), a Mali phone and an Adreno phone run on OpenCL, and a phone
-whose OpenCL library apps cannot load (section 2) runs on Vulkan. `llama_default_gpu_device()` returns that device, or `NULL` when
-there is no GPU (the hybrid below then runs as the CPU mode). Call it after the app has loaded the backends (section 2).
+the hybrid. So with both backends built (OpenCL as plugins, section 2), a phone whose GPU the OpenCL backend accepts (Adreno, or a
+GPU with 16-wide subgroups such as a recent Mali; OpenCL 2.0 and half precision in both cases:
+[backend/OPENCL.md](backend/OPENCL.md)) runs on OpenCL, and other phones, such as older Malis or a phone whose OpenCL library apps
+cannot load (section 2), run on Vulkan. `llama_default_gpu_device()` returns that device, or `NULL` when there is no GPU (the hybrid
+below then runs as the CPU mode). Call it after the app has loaded the backends (section 2).
 
 **The mode.** The defaults put all layers on that device, with `op_offload` off. The three modes, in code:
 
@@ -307,12 +315,16 @@ ggml_backend_dev_t          gpu[2]  = { llama_default_gpu_device(), NULL };
 switch (mode) {
     case MODE_CPU:    // results of a build without a GPU; no GPU backend is started
         mp.devices = none; mp.n_gpu_layers = 0; break;
-    case MODE_HYBRID: // layers on the CPU, prompt batches on the GPU (section 4.2)
+    case MODE_HYBRID: // layers on the CPU, prompt batches on the GPU (section 4.2: Mali)
         mp.devices = gpu; mp.n_gpu_layers = 0; cp.op_offload = true; break;
     case MODE_GPU:    // all layers on the GPU (the defaults)
         break;
 }
 ```
+
+An image or audio projector (`mtmd_init_from_file` with `mtmd_context_params`) takes its GPU the same way when `device` is `NULL`,
+and runs on it in every mode while `use_gpu` is on, which is its default: the CPU mode sets `use_gpu = false`, or a GPU backend is
+started for the projector. An app that names a device for the model passes the same one in `mtmd_context_params.device`.
 
 The hybrid needs the device named: the model puts its weights where the GPU reads them only for a device the app named, so that a
 run on the CPU never keeps its weights in the driver's memory. Generation with all layers on a phone GPU can be slower than on the
