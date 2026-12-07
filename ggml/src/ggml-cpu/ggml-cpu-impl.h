@@ -600,6 +600,9 @@ enum ggml_cpu_math {
 };
 enum ggml_cpu_math ggml_cpu_math_mode(void);
 
+// the internal ops of the CPU backend (see ggml_custom_4d)
+bool ggml_cpu_internal_op_supported(const char * id);
+
 #ifdef __cplusplus
 }
 #endif
