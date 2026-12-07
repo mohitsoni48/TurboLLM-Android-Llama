@@ -21424,7 +21424,10 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
             CL_CHECK(clEnqueueFillBuffer(queue, buf, &value, sizeof(value), bulk, buffer->size - bulk, 0, NULL, NULL));
         }
     }
-    CL_CHECK(clFinish(queue));
+    // submitted, not waited for: the transfers and kernels of this device go through the same in-order queue, so whatever
+    // reads the buffer next comes after the fill (a cache that grows clears each new buffer, and the host would wait for
+    // every one of them)
+    CL_CHECK(clFlush(queue));
 }
 
 static void ggml_backend_opencl_buffer_reset(ggml_backend_buffer_t buffer) {
