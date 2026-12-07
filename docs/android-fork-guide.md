@@ -15,6 +15,8 @@ Checked on a Tensor G4 phone against an upstream build of the same commit:
 - logits of 13 model files (Q4_0, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ4_XS; Qwen3, Llama 3.2, Gemma 3, Granite 4, LFM2, SmolLM2) for prompts
   of 300 to 2100 tokens followed by single-token steps, with 2, 3, 4 and 8 threads, with the f16 cache, and with the q8_0 cache under
   `GGML_CPU_EXACT=1`: identical;
+- logits of low-bit and MoE files (Q2_K, Q3_K_M, IQ2_M, IQ3_XXS; Granite MoE Q4_K_M without repacking; LFM2.5-8B-A1B IQ3_XXS) for
+  shorter prompts followed by single-token steps: identical;
 - randomized attention and matrix multiplication cases (all quantization types, repacked and plain weights, masks, sinks, NaN and
   infinity in the activations) for each CPU variant an app build can load (armv8.0, armv8.2 with and without fp16, armv8.6, armv9.0):
   identical;
@@ -48,7 +50,9 @@ The example app (`examples/llama.android`) builds the library with
 and, for arm64, `GGML_OPENMP=ON` and `GGML_CPU_KLEIDIAI=ON`. With these options the CPU backend is built once per instruction set
 (`libggml-cpu-android_armv8.0_1.so` to `..._armv9.2_2.so`) and the best one the phone supports is loaded at run time. All of the
 variants contain the work of this fork; the i8mm variants (armv8.6 and later) have the fastest K-quant kernels, the dotprod ones
-(armv8.2) have their own.
+(armv8.2) have their own. In Android builds the SVE variants (armv9) run the NEON code of a few kernels instead of their SVE code
+(the q6_K single-token matmul, the q3_K and q4_K dot products), as it is faster on the Cortex cores of Android phones; the results
+are the same.
 
 For the GPU add `-DGGML_VULKAN=ON` and/or `-DGGML_OPENCL=ON`. Nothing else is needed: the GPU paths below are chosen at run time.
 With OpenCL the build has two OpenCL plugins, `libggml-opencl.so` with Qualcomm's kernels for Adreno and
@@ -88,10 +92,28 @@ Environment variables named on this page must be set before the backends are loa
   file mapping, and a cleared cache takes memory only where it has been written. A context does not start the GPU backends it
   cannot use (no layer offloaded and `op_offload` off). Nothing to configure for these. One setting is the app's: the context
   reserves an output row for every token of a batch unless told otherwise, so an app that only samples the next token sets
-  `n_outputs_max = 1` in `llama_context_params` (on a GPU the reserve is real memory from the start: about 190 MB for a
-  vocabulary of 150 thousand tokens).
+  `n_outputs_max = 1` in `llama_context_params` (the reserve is n_vocab x n_ubatch floats, on a GPU real memory from the start:
+  about 300 MB for a vocabulary of 150 thousand tokens at the default `n_ubatch` of 512). A context keeps at least one row per
+  sequence, so with `n_seq_max` above 1 a smaller value is raised to `n_seq_max`.
+- **MoE models larger than the memory.** Repacked weights are copies in the process's own memory, so a MoE model whose weights
+  do not fit next to the rest of the phone's memory use cannot load with the default settings. With `--no-repack`
+  (`use_extra_bufts = false` in `llama_model_params`) the weights stay in the model file mapping: the kernel keeps the experts in
+  use in the page cache and reads the others from storage when a token selects them. On Android and Linux the fork then reads
+  the selected experts of each MoE layer ahead while pages are missing (only the missing pages, an I/O hint; Linux reports
+  which pages are in memory only for files the app owns or can write, so keep the model in the app's storage), and prompts
+  multiply the experts four tokens at a time where the weights are q2_K, q3_K, q4_0, q4_K, q5_0, q5_1, q5_K, q6_K, iq2_xxs,
+  iq2_xs, iq2_s, iq3_xxs, iq3_s or iq4_xs. Results are those of `--no-repack` without these changes; speed depends on the
+  storage. Experts of the types the CPU does not repack (q2_K, q3_K, q5_0, q5_1, the iq2 and iq3 types, iq4_xs) stay in the
+  mapping with the default settings as well, with the same read-ahead and four-token products, so a MoE model in these types
+  that is larger than the free memory runs with little process memory, the rest being page cache.
 
 ## 4. Using the GPU
+
+Which mode to use depends on the model and the context length; measure on the phones you target. On the test phone (Mali-G715,
+OpenCL): with all layers on the GPU (section 4.3) generation was fastest for models from about 1B parameters, for low-bit files
+and for long contexts, and prompts were fastest in every model; for the smallest models (a few hundred million parameters) at a
+short context, the CPU alone or the hybrid of section 4.2, which generates on the CPU, generated faster. The hybrid keeps the
+CPU's results for generation and uses the least GPU memory. MoE models generated faster on the CPU (section 4.3).
 
 ### 4.1 All layers on the GPU (Vulkan)
 
@@ -124,12 +146,16 @@ and one cache; nothing is handed over.
 
 **OpenCL on Arm Mali** (section 4.3). The app must name the OpenCL device in `llama_model_params.devices` (`-dev GPUOpenCL` on the
 command line): only then does the model put its weights where the GPU reads them. With the automatic device choice they stay in CPU
-memory, and the context runs on the CPU. The CPU's repacked Q4_0, Q8_0, Q4_K and Q6_K weights, the cache and the CPU's compute
-buffer are allocated in memory that OpenCL owns and the CPU uses through a mapping. A batch of at least 128 tokens runs on the GPU as one chain of layers,
-attention included; smaller batches and single tokens run on the CPU, as without a GPU. Flash attention stays on (the default).
+memory, and the context runs on the CPU. The CPU's repacked Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and IQ4_NL weights, the weights it does
+not repack that the GPU reads (Q2_K, Q3_K, Q4_1, Q5_0, Q5_1, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, float weights), the cache and the CPU's
+compute buffer are allocated in memory that OpenCL owns and the CPU uses through a mapping. A batch of at least 128 tokens runs on the GPU as one chain of layers,
+attention included, and in MoE models with the router and the expert matmuls once the batch holds about 32 tokens per expert
+(experts in Q4_0, Q8_0, Q4_K, Q6_K and the Q4_1 that a Q4_0 file holds for some of them); smaller batches and single tokens run on
+the CPU, as without a GPU. Flash attention stays on (the default).
 The GPU reads the layouts of CPUs with the int8 matrix multiply extension (armv8.6: Cortex-X2 / A710 / A510 and later) and of
 CPUs with the dot product extension only (armv8.2: Cortex-A55 / A76 / A78 / X1), which group the bytes of the rows differently.
-A CPU with neither repacks only Q4_0 weights; models of other types then stay on the CPU (the 90% rule below).
+A CPU with neither repacks only Q4_0 weights; models whose weights are mostly Q8_0, Q4_K, Q5_K or Q6_K then stay on the CPU (the
+90% rule below).
 The 8-bit cache (`type_k = type_v = GGML_TYPE_Q8_0`) works in this mode: the GPU writes and reads the 8-bit blocks in place.
 The results of a prompt are those of the OpenCL backend (section 4.3), the results of the tokens generated after it are computed
 by the CPU kernels from the cache the GPU wrote. `GGML_OPENCL_DISABLE_HOST_BUFFER=1` turns the shared memory off; the details are
@@ -143,10 +169,16 @@ CPU repacked is checked against a reference computed on the CPU; a type that fai
 `GGML_OP_OFFLOAD_MIN_BATCH=<n>` is set, because copying the weights for every graph costs more than it saves there.
 
 A context uses the GPU this way only if it can take at least 90% of the weight matmuls of the model's layers (by size). With
-weights of other types, for example Q5_K, IQ4_XS, or the Q5_0 that a K-quant file holds for tensors whose rows are not a multiple
-of 256 wide, every layer would go back and forth between the CPU and the GPU, which is slower than the CPU alone; the same holds
-for models with recurrent layers (Mamba, the convolution layers of LFM2), whose operations stay on the CPU. The log then says
-that `op_offload` is not used, and the context runs on the CPU.
+weights of other types, for example the IQ1 types, or float weight matrices larger than 8 MB, every layer would go back and
+forth between the CPU and the GPU, which is slower than the CPU alone; the same holds for models with recurrent layers (Mamba,
+Granite 4.0-H, LFM2-MoE, Qwen3.5-MoE and others), whose operations stay on the CPU. The log then says that `op_offload` is not
+used, and the context runs on the CPU. LFM2 and Qwen3.5 are the exceptions: with `n_ubatch` of at least 192 (the default is
+512), their recurrent state is allocated in the shared memory like the cache, and the layers of a batch of 192 tokens or more
+run on the GPU, recurrent operations included (the small copies that keep each sequence's recurrent state stay on the CPU);
+smaller batches and single tokens run on the CPU, as without a GPU. On the test phone, with OpenCL, the GPU was slower for
+these models at 128 tokens and faster from 192; the Vulkan hybrid also takes them but was slower than the CPU alone for
+LFM2-350M. The expert matmuls of MoE layers do not count: experts of types the GPU does not take run on the CPU inside each
+offloaded layer, which on the test phone was about as fast as the CPU alone.
 
 What to expect: the work of long prompts moves from the CPU cores to the GPU, at the price of more memory in use than a CPU-only
 context and of different results. On the test phone the OpenCL mode processes prompts much faster than the CPU and the
@@ -160,16 +192,47 @@ half precision, 16-wide subgroups, which on Mali means Mali-G57, G77 and later; 
 runs them on its generic kernels. `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses them. It is another implementation than the CPU path (half precision weights and activations in the prompt
 matmuls and in the attention of prompts), so its results are close to those of the CPU but not the same. On the test phone it is
 the fastest way to process long prompts; with all layers on the GPU, generation is about as fast as on the CPU with a short
-context and faster with a long one.
+context and faster with a long one. MoE models are the exception in generation: each token runs many small expert matmuls, and
+on the test phone (a 1B model with 32 experts) the CPU generated faster than the GPU at every tested context length. Their prompts
+run the expert matmuls of a batch sorted by expert: with a few tokens per expert on kernels that unpack the weights of an expert
+once for 2 to 4 of its tokens (q4_0; 2 or 3 for q4_K and q6_K), from about 32 tokens per expert (40 on q4_0; with 8 of 32 experts per
+token, 128 and 160 tokens) on the half precision matmul kernel. The CPU was faster up to 128 tokens, the two were even at about
+192, and the GPU was faster from 256 tokens on, by a margin that grew with the batch. The hybrid of section 4.2 combines the two:
+the CPU generates and the GPU takes these prompt batches, which on the test phone was faster than the CPU alone at 512 tokens and
+more, by a margin that grew with the prompt length.
 
 Flash attention runs on the GPU on Mali (prompts in query tiles on the half precision matmul kernel, single tokens with their own
 kernel). `GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back.
+
+Prompts run faster with `n_ubatch = 1024` than with the default 512, also when the OpenCL device takes the prompt batches of
+the hybrid of section 4.2 (`n_batch` at least as large, and prompts passed to `llama_decode` in pieces of that size): the
+weight matmuls run as fewer, wider launches, which fill the GPU better, and the weights are expanded to half precision once
+per ubatch. The compute buffers grow in proportion to `n_ubatch`. The results are the same, except that a piece smaller than
+where the half precision matmul starts (next paragraph) runs on other matmul kernels: where the split into ubatches leaves such
+a remainder with one size and not with the other, the results differ in the last digits. On the CPU the size makes no
+difference to speed or results.
+
+Batches of a few tokens (a short message in a chat, the end of a prompt split into ubatches, the draft tokens that speculative
+decoding checks) on q4_0, q4_K and q6_K weights, the types of most Q4_0 and Q4_K_M models, of layers on the GPU (the hybrid of
+section 4.2 leaves batches this small on the CPU) run on kernels that take 2 to 4 tokens at a time (q4_K and q6_K: 2 or 3) and
+unpack each weight once for them: up to 39 tokens on q4_0, 31 on q4_K and 29 on q6_K. Weights of the other types run each token through the
+single-token kernels up to 19 tokens. Larger batches expand the weights to half precision as for long prompts. Per token such
+batches still cost more than long prompts: on the test phone the CPU processed the small batches of Qwen3-0.6B, and those of
+16 tokens and more of Llama-3.2-1B, faster than the GPU. On Adreno and Intel GPUs the half precision matmul starts at 32
+tokens, and the smaller batches run on the backend's other kernels (on Adreno, its GEMMs for weights in the Adreno layouts).
 
 On Adreno and Intel GPUs the vendor kernels stay, except that the half precision prompt matmul and the prompt soft_max with the
 row in registers run there too. The matmul is timed against the vendor kernels for each weight type when the backend starts and
 takes over only where it is faster and passes its check (on Adreno only for weights not kept in the Adreno layouts), so prompt
 results can differ in the last digits; `GGML_OPENCL_DISABLE_F16_MATMUL=1` turns it off. None of this was run on such a device; it
 was reviewed in the source.
+
+The OpenCL backend keeps its compiled programs and the outcome of its start-up checks (`docs/backend/OPENCL.md`) in the directory
+named by `GGML_OPENCL_KERNEL_CACHE_DIR`, by default `llama.cpp/cl-cache` under the temp directory (`TMPDIR`). Where an app process
+has no `TMPDIR` it can write, the cache is off: every start then compiles each kernel it uses from source and runs the checks
+again, which makes the start much slower and leaves the compiler's memory in the process. An app should set
+`GGML_OPENCL_KERNEL_CACHE_DIR` to a directory inside its own cache directory before it loads the backends. The cache does not
+change results.
 
 ### 4.4 Two contexts: prompt on the GPU, generation on the CPU
 
@@ -224,10 +287,16 @@ in this fork:
 - A cache on the GPU, or in memory that a GPU shares with the CPU (section 4.2), starts with 256 cells and gets more when a batch
   does not fit (half as much again each time, up to `n_ctx`), so a large `n_ctx` costs nothing until it is used. Growing copies
   the cache once; `llama_memory_clear` gives the memory back. Applies on Android to the plain cache of one sequence or a unified
-  cache; caches of other kinds have their full size from the start. While the cache is moved, the old and the new one are both
-  held for a moment: the Mali driver returns released memory about half a second later. `LLAMA_KV_GROW=0` gives the cache its
-  full size at once instead.
-- OpenCL kernels are built when they are first used, not all at start.
+  cache; caches of other kinds have their full size from the start. The rows in use move one layer at a time, by a copy in the
+  GPU's memory where its backend has one (OpenCL, Vulkan), else through host memory, so the old and the new cache never exist
+  at once (one layer at most twice); but while a long prompt keeps the GPU busy, the Mali driver keeps part of
+  the memory the old layers released and gives it back only when the GPU goes idle. A prompt that fills the whole context can
+  therefore take somewhat more GPU memory at its peak than a cache with its full size from the start, and the moves take some
+  of the prompt time, most of it the driver's commit of the new memory, which the first prompt after loading pays in full.
+  `LLAMA_KV_GROW=0` gives the cache its full size at once instead (the time moves to the context creation), for an app that will
+  fill the context or wants its first prompt as fast as later ones.
+- OpenCL kernels are built when they are first used, not all at start; with the program cache (section 4.3), a later
+  start does not create the kernels the backend only asks about either. On Mali every kernel object holds GPU memory.
 - Set `n_outputs_max = 1` if the app reads the logits of one token per step (section 3).
 
 ## 5. Switches added by this fork
@@ -244,5 +313,5 @@ in this fork:
 | `GGML_OPENCL_EAGER_KERNELS=1` | unset | build every OpenCL kernel at start instead of when it is first used (slower start, more memory) | no |
 | `LLAMA_KV_GROW=0` / `1` | unset | section 4.6: `0` gives a cache on a GPU its full size at once, `1` lets a cache in CPU memory grow too | no |
 | `GGML_CPU_EXACT=1` | unset | upstream's code also for the 8-bit cache | yes, back to upstream's with the 8-bit cache |
-| `GGML_CPU_FAST=1` | unset | attention kernels for the f16 and f32 cache that sum in another order and take exp from a polynomial | yes, in the last bits |
+| `GGML_CPU_FAST=1` | unset | attention kernels for the f16 and f32 cache that sum in another order and take exp from a polynomial; MoE prompt matmuls through the repacked gemm also where it sums in another order than the gemv (q4_K, q5_K) | yes, in the last bits |
 | `-t`, `n_threads` | section 3 | | no |
