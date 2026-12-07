@@ -16996,6 +16996,76 @@ static cl_mem ggml_cl_create_temp_download_buffer(
     return buf;
 }
 
+// A temporary device copy of a whole tensor for its conversion to the flat layout made the peak of the device memory at load
+// for the output head of a large vocabulary (hundreds of MB). Larger tensors whose conversion kernel maps block i of the
+// source to block i of each output array are converted a chunk of blocks at a time, through one temporary buffer of about
+// this size, into sub-buffers of the outputs at the chunk's first block.
+#define GGML_CL_CVT_CHUNK_BYTES ((size_t)16 << 20)
+
+static bool ggml_cl_cvt_in_chunks(const ggml_tensor * tensor, size_t offset, size_t size) {
+    return offset == 0 && size == ggml_nbytes(tensor) && ggml_nbytes(tensor) > 2*GGML_CL_CVT_CHUNK_BYTES;
+}
+
+// dst: the output sub-buffers (kernel args 1..n). n_blk_arg: the index of the kernel's block count argument (the global size
+// is then rounded up to 64), or -1 for a kernel without one. The caller sets the other arguments.
+static void ggml_cl_convert_chunked(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, const void * data,
+                                    size_t n_blk, size_t blk_bytes, std::initializer_list<cl_mem> dst, int n_blk_arg,
+                                    const char * name) {
+    cl_command_queue queue = backend_ctx->queue;
+    // a multiple of the base address alignment (and of 64) of blocks keeps the origins of the sub-buffers aligned
+    const size_t step  = std::max<size_t>(backend_ctx->alignment, 64);
+    const size_t chunk = std::max<size_t>(GGML_CL_CVT_CHUNK_BYTES/blk_bytes/step, 1)*step;
+    GGML_ASSERT(n_blk > chunk);
+
+    struct cvt_out { cl_mem parent; size_t origin; size_t bytes_per_blk; };
+    std::vector<cvt_out> outs;
+    for (cl_mem d : dst) {
+        cvt_out o;
+        size_t bytes = 0;
+        CL_CHECK(clGetMemObjectInfo(d, CL_MEM_ASSOCIATED_MEMOBJECT, sizeof(cl_mem), &o.parent, NULL));
+        CL_CHECK(clGetMemObjectInfo(d, CL_MEM_OFFSET, sizeof(size_t), &o.origin, NULL));
+        CL_CHECK(clGetMemObjectInfo(d, CL_MEM_SIZE, sizeof(size_t), &bytes, NULL));
+        GGML_ASSERT(o.parent != NULL && bytes % n_blk == 0);
+        o.bytes_per_blk = bytes/n_blk;
+        outs.push_back(o);
+    }
+
+    // the same size for every chunk (Mali gives a released buffer back to a new one of the same size at once)
+    cl_mem src = ggml_cl_create_temp_upload_buffer(backend_ctx->context, queue, chunk*blk_bytes, data, name);
+    GGML_ASSERT(src != NULL && "set_tensor: temp upload buffer alloc failed");
+    for (size_t b0 = 0; b0 < n_blk; b0 += chunk) {
+        const size_t nb = std::min(chunk, n_blk - b0);
+        if (b0 > 0) {
+            CL_CHECK(clEnqueueWriteBuffer(queue, src, CL_TRUE, 0, nb*blk_bytes, (const char *) data + b0*blk_bytes, 0, NULL, NULL));
+        }
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &src));
+        std::vector<cl_mem> subs;
+        for (size_t i = 0; i < outs.size(); i++) {
+            cl_int err;
+            cl_buffer_region region = { outs[i].origin + b0*outs[i].bytes_per_blk, nb*outs[i].bytes_per_blk };
+            cl_mem sub = clCreateSubBuffer(outs[i].parent, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+            CL_CHECK(err);
+            subs.push_back(sub);
+            CL_CHECK(clSetKernelArg(kernel, 1 + i, sizeof(cl_mem), &sub));
+        }
+        if (n_blk_arg >= 0) {
+            const cl_ulong n = nb;
+            CL_CHECK(clSetKernelArg(kernel, n_blk_arg, sizeof(cl_ulong), &n));
+        }
+        size_t global_work_size[] = { n_blk_arg >= 0 ? (size_t)CEIL_DIV(nb, 64)*64 : nb, 1, 1 };
+        size_t local_work_size[]  = { 64, 1, 1 };
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+        // the sub-buffers of the next chunk do not overlap these, but the source buffer is rewritten
+        CL_CHECK(clFinish(queue));
+        for (cl_mem sub : subs) {
+            CL_CHECK(clReleaseMemObject(sub));
+        }
+    }
+    CL_CHECK(clReleaseMemObject(src));
+    GGML_LOG_DEBUG("ggml_opencl: %s converted in %zu chunks\n", name, CEIL_DIV(n_blk, chunk));
+}
+
 static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
     ggml_backend_opencl_context * backend_ctx = dev_ctx->backend_ctx;
@@ -18612,8 +18682,9 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         GGML_ASSERT(size_d + size_q == ggml_nbytes(tensor) && "Incorrect tensor size");
 
         cl_int err;
-        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
-        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+        const bool cvt_chunked = ggml_cl_cvt_in_chunks(tensor, offset, size);
+        cl_mem data_device = cvt_chunked ? nullptr : ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
+        GGML_ASSERT((cvt_chunked || data_device != NULL) && "set_tensor: temp upload buffer alloc failed");
 
         // The original tensor memory is divided into scales and quants, i.e.,
         // we first store scales, then quants.
@@ -18638,18 +18709,23 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
 
         cl_kernel kernel = backend_ctx->kernel_convert_block_q8_0;
 
-        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &data_device));
-        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &extra->q));
-        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem), &extra->d));
+        if (cvt_chunked) {
+            ggml_cl_convert_chunked(backend_ctx, kernel, data, ggml_nelements(tensor)/ggml_blck_size(tensor->type),
+                                    ggml_type_size(tensor->type), { extra->q, extra->d }, -1, tensor->name);
+        } else {
+            CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &data_device));
+            CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &extra->q));
+            CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem), &extra->d));
 
-        size_t global_work_size[] = {(size_t)ggml_nelements(tensor)/ggml_blck_size(tensor->type), 1, 1};
-        size_t local_work_size[] = {64, 1, 1};
+            size_t global_work_size[] = {(size_t)ggml_nelements(tensor)/ggml_blck_size(tensor->type), 1, 1};
+            size_t local_work_size[] = {64, 1, 1};
 
-        cl_event evt;
-        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
-        CL_CHECK(clWaitForEvents(1, &evt));
-        CL_CHECK(clReleaseMemObject(data_device));
+            cl_event evt;
+            ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseMemObject(data_device));
+        }
 
         tensor->extra = extra;
         ctx->q8_0_soa_tensors.insert(tensor);
@@ -19284,8 +19360,13 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             "Incorrect tensor size");
 
         cl_int err;
-        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
-        GGML_ASSERT(data_device != NULL && "q6_K set_tensor: temp upload buffer alloc failed");
+        // the Adreno MoE and tiled conversions index the source by row and column: whole tensor
+        bool cvt_chunked = ggml_cl_cvt_in_chunks(tensor, offset, size);
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+        cvt_chunked = cvt_chunked && !use_adreno_moe_kernels(backend_ctx, tensor) && !use_q6k_tiled(backend_ctx, tensor);
+#endif
+        cl_mem data_device = cvt_chunked ? nullptr : ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
+        GGML_ASSERT((cvt_chunked || data_device != NULL) && "q6_K set_tensor: temp upload buffer alloc failed");
 
         cl_buffer_region region;
 
@@ -19438,22 +19519,28 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
 
         cl_uchar mask = 0xff;
         cl_ulong n_blk = ggml_nelements(tensor)/ggml_blck_size(tensor->type);
-        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &data_device));
-        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra->ql));
-        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra->qh));
-        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extra->s));
-        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &extra->d));
-        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask));
-        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &n_blk));
+        if (cvt_chunked) {
+            CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask));
+            ggml_cl_convert_chunked(backend_ctx, kernel, data, n_blk, ggml_type_size(tensor->type),
+                                    { extra->ql, extra->qh, extra->s, extra->d }, 6, tensor->name);
+        } else {
+            CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &data_device));
+            CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra->ql));
+            CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra->qh));
+            CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extra->s));
+            CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &extra->d));
+            CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask));
+            CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &n_blk));
 
-        size_t global_work_size[] = {(size_t)CEIL_DIV(n_blk, 64)*64, 1, 1};
-        size_t local_work_size[] = {64, 1, 1};
+            size_t global_work_size[] = {(size_t)CEIL_DIV(n_blk, 64)*64, 1, 1};
+            size_t local_work_size[] = {64, 1, 1};
 
-        cl_event evt;
-        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
-        CL_CHECK(clWaitForEvents(1, &evt));
-        CL_CHECK(clReleaseMemObject(data_device));
+            cl_event evt;
+            ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseMemObject(data_device));
+        }
 
         extra->size_ql = size_ql;
         extra->size_qh = size_qh;
