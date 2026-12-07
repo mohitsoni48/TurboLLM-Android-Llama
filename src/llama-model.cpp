@@ -3082,8 +3082,10 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
-    // without op_offload the cache of CPU layers stays in CPU memory
+    // without op_offload the cache of CPU layers stays in CPU memory, and the recurrent state where the device does not take
+    // the recurrent layers whole
     llama_kv_cache_set_host_buffer_borrowing(cparams.op_offload);
+    llama_kv_cache_set_state_borrowing(cparams.op_offload && cparams.op_offload_min_batch > 0);
     llama_kv_cache_set_growable(false);
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept

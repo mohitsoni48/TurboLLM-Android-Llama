@@ -21,6 +21,17 @@ struct llama_context;
 // (for ops of CPU layers offloaded to it). Follows the op_offload of the context, default true.
 void llama_kv_cache_set_host_buffer_borrowing(bool value);
 
+// The host buffer type of the first GPU of the model, if that GPU reads it in place and would take some weight matmul of a
+// prefill batch, and the caches this thread creates may borrow it (see above); nullptr otherwise.
+ggml_backend_buffer_type_t llama_kv_cache_borrowing_buft(const llama_model & model, bool offload);
+
+// Whether the recurrent state of CPU layers that this thread creates next may be borrowed in the same way: only where the
+// device takes the recurrent layers whole (a context with an op_offload floor); default false.
+void llama_kv_cache_set_state_borrowing(bool value);
+
+// llama_kv_cache_borrowing_buft() for a recurrent state, nullptr without state borrowing
+ggml_backend_buffer_type_t llama_kv_cache_state_borrowing_buft(const llama_model & model, bool offload);
+
 // Whether the cache this thread creates next may start with a part of its cells and get the rest with use.
 // Only for a cache nothing else is built around; default false. See llama_kv_cache::grow().
 void llama_kv_cache_set_growable(bool value);
