@@ -8306,9 +8306,6 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         }
     case VK_VENDOR_ID_QUALCOMM:
         return false;
-    case VK_VENDOR_ID_ARM:
-        // On Mali the dequant shader is faster for q4_k decode
-        return src0_type != GGML_TYPE_Q4_K || !ggml_vk_mali_fast_paths();
     default:
         return true;
     }

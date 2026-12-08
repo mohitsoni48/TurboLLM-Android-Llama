@@ -141,7 +141,6 @@ nothing has to be set.
 | path | on other devices (upstream's default) | on Mali |
 |---|---|---|
 | matmul on quantized weights, prompts | fp16 cooperative matrix shader | integer dot product: activations quantized to 8 bits per 32 values, as the CPU kernels do |
-| Q4_K matmul, single token | MMVQ (8-bit activations) | dequantized weights, activations not quantized |
 | attention, prompts | upstream tile sizes | smaller tiles: sums grouped differently, last bits change |
 
 Mali reports cooperative matrix support without having the hardware for it, which makes upstream's default path very slow there.
