@@ -1639,8 +1639,8 @@ UseGgmlGemm2:;
     }
 
     // The number of elements in each chunk
-    const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-    int64_t       dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+    const int64_t dr0 = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, vec_dot_num_rows);
+    int64_t       dr1 = GGML_PAD((nr1 + nchunk1 - 1) / nchunk1, vec_dot_num_rows);
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
     // the four-token vec_dot (ggml_cpu_vec_dot_c4) takes the tokens of a chunk four at a time and the others one by one:
