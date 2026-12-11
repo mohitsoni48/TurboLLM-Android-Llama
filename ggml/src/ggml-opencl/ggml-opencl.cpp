@@ -1,6 +1,8 @@
 #include "cl-common.h"
 #include "ops.h"
 
+#include <CL/cl_ext.h>
+
 #include <climits>
 
 #ifdef __linux__
@@ -803,7 +805,36 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
 #ifdef GGML_OPENCL_PROFILING
     command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
 #endif
-    CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+    backend_ctx->queue = nullptr;
+#if CL_TARGET_OPENCL_VERSION >= 200
+    // The queue's priority against the other GPU work of the device, such as the drawing of the app and of the system
+    // (cl_khr_priority_hints): low by default, so that a phone stays responsive while a model runs; when nothing else uses
+    // the GPU the work runs as fast (measured on Mali-G715: a 60 Hz drawing load missed frames next to generation at the
+    // default priority and none at low, generation as fast). GGML_OPENCL_QUEUE_PRIORITY=default|low|medium|high:
+    // default creates the queue without the hint, as upstream.
+    {
+        const char * env = getenv("GGML_OPENCL_QUEUE_PRIORITY");
+        const std::string want = env ? env : "low";
+        const cl_queue_properties prio = want == "low" ? CL_QUEUE_PRIORITY_LOW_KHR : want == "medium" ? CL_QUEUE_PRIORITY_MED_KHR :
+                                         want == "high" ? CL_QUEUE_PRIORITY_HIGH_KHR : 0;
+        if (prio == 0 && want != "default") {
+            GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_QUEUE_PRIORITY=%s is not default, low, medium or high, ignored\n", want.c_str());
+        }
+        if (prio != 0 && strstr(ext_buffer.data(), "cl_khr_priority_hints") != nullptr) {
+            const cl_queue_properties props[] = { CL_QUEUE_PROPERTIES, command_queue_props, CL_QUEUE_PRIORITY_KHR, prio, 0 };
+            backend_ctx->queue = clCreateCommandQueueWithProperties(context, device, props, &err);
+            if (err != CL_SUCCESS) {
+                GGML_LOG_WARN("ggml_opencl: a queue with priority %s failed (%d), the driver's default priority is used\n", want.c_str(), err);
+                backend_ctx->queue = nullptr;
+            } else {
+                GGML_LOG_INFO("ggml_opencl: queue priority %s\n", want.c_str());
+            }
+        }
+    }
+#endif
+    if (backend_ctx->queue == nullptr) {
+        CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+    }
 
     // delay kernel loading until the first buffer is created
     // load_cl_kernels(backend_ctx.get());

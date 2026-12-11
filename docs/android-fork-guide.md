@@ -232,6 +232,12 @@ much slower. The 4-bit cache changes results more than the 8-bit one: on the tes
 from those of the f16 cache as the results of the CPU's own 4-bit cache. It saves memory, not time.
 `GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back.
 
+The OpenCL backend's work runs at low priority on GPUs that take priority hints (`cl_khr_priority_hints`, which Mali has), so
+the drawing of the app and of the system goes first and the phone stays responsive while a model runs; when nothing else uses
+the GPU, it runs as fast. On the test phone a load that draws at 60 Hz missed frames next to generation at the driver's default
+priority and none at low priority, with generation as fast. While the app draws a lot itself, generation can be slower.
+`GGML_OPENCL_QUEUE_PRIORITY=default` leaves the priority to the driver.
+
 Prompts run faster with `n_ubatch = 1024` than with the default 512, also when the OpenCL device takes the prompt batches of
 the hybrid of section 4.2 (`n_batch` at least as large, and prompts passed to `llama_decode` in pieces of that size): the
 weight matmuls run as fewer, wider launches, which fill the GPU better, and the weights are expanded to half precision once
@@ -370,6 +376,7 @@ in this fork:
 | `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` | unset | refuse Mali and the other GPUs on the generic kernels in the OpenCL backend (section 4.3) | where that GPU was used |
 | `GGML_OPENCL_DISABLE_HOST_BUFFER=1` | unset | no memory shared between OpenCL and the CPU (section 4.2); CPU memory as without OpenCL | only together with `op_offload` |
 | `GGML_OPENCL_DISABLE_FLASH_ATTN=1` | unset | no flash attention in the OpenCL backend on Mali (section 4.3) | yes, in the last digits |
+| `GGML_OPENCL_QUEUE_PRIORITY=default` / `low` / `medium` / `high` | `low` where the GPU takes priority hints | the priority of the OpenCL backend's GPU work against the drawing of the app and the system (section 4.3); `default` leaves it to the driver, as upstream | no |
 | `GGML_OPENCL_EAGER_KERNELS=1` | unset | build every OpenCL kernel at start instead of when it is first used (slower start, more memory) | no |
 | `LLAMA_KV_GROW=0` / `1` | unset | section 4.6: `0` gives a cache on a GPU its full size at once, `1` lets a cache in CPU memory grow too | no |
 | `GGML_CPU_EXACT=1` | unset | upstream's code also for the 8-bit cache | yes, back to upstream's with the 8-bit cache |

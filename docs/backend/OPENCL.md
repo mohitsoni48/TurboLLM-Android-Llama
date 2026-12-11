@@ -269,6 +269,14 @@ The P8 path rounds scratch row pitches for P and transposed V up to a multiple o
 
 `GGML_OPENCL_FA_KV_PITCH_ROUND` sets the rounding granule in bytes to a positive power of two; `0` restores the previous layout. `GGML_OPENCL_FA_KV_PITCH_ROUND_MIN` sets the KV-length threshold (default `16384`), and `GGML_OPENCL_FA_KV_PITCH_ROUND_MAX_DV` sets the largest V head size to round (default `256`). These settings do not change the existing attention dispatch conditions.
 
+## Queue priority
+
+On devices with `cl_khr_priority_hints` (Mali has it) the backend creates its command queue with
+`CL_QUEUE_PRIORITY_LOW_KHR`, so that the drawing of the app and of the system goes first while a model runs; with nothing
+else on the GPU its work runs as fast (Mali-G715: a 60 Hz drawing load next to generation missed frames at the driver's
+default priority and none at low, with the same generation speed). `GGML_OPENCL_QUEUE_PRIORITY` selects `low` (the
+default), `medium`, `high` or `default` (no hint: the driver's default, as upstream). Results do not change.
+
 ## Program Binary Cache
 
 Compiled `cl_program` binaries are cached on disk, so subsequent runs skip the expensive
