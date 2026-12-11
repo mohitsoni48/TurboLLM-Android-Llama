@@ -377,6 +377,49 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    // mul_mv_q8_ncol: q4_0, q4_K, q5_K, q6_K and q8_0 weights times batches of a few tokens quantized to 8 bits, with signed 8-bit dot
+    // products, on the 16-wide family where the device accelerates them
+    if (ggml_cl_sg16_family(backend_ctx->gpu_family) && backend_ctx->has_integer_dot_s8) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_q8_ncol.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_q8_ncol.cl");
+#endif
+        for (int i = 0; i < 2; i++) {
+            // the q4_K kernel spills with 4 tokens in the default register allocation on Mali-G715
+            const std::string opts = compile_opts + " -DNC=" + std::to_string(2*(i + 1)) +
+                                     (backend_ctx->has_arm_register_allocation ? " -fregister-allocation=64" : "");
+            // the quantization kernel from the first program that gives it
+            const struct { const char * name; cl_kernel * k; } ks[] = {
+                { "kernel_quantize_q8_32",      backend_ctx->kernel_quantize_q8_32 == nullptr ? &backend_ctx->kernel_quantize_q8_32 : nullptr },
+                { "kernel_mul_mv_q4_0_q8_ncol", &backend_ctx->kernel_mul_mv_q4_0_q8_ncol[i] },
+                { "kernel_mul_mv_q4_K_q8_ncol", &backend_ctx->kernel_mul_mv_q4_K_q8_ncol[i] },
+                { "kernel_mul_mv_q5_K_q8_ncol", &backend_ctx->kernel_mul_mv_q5_K_q8_ncol[i] },
+                { "kernel_mul_mv_q6_K_q8_ncol", &backend_ctx->kernel_mul_mv_q6_K_q8_ncol[i] },
+                { "kernel_mul_mv_q8_0_q8_ncol", &backend_ctx->kernel_mul_mv_q8_0_q8_ncol[i] },
+            };
+            cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+            for (const auto & k : ks) {
+                if (k.k == nullptr) {
+                    continue;
+                }
+                if (prog) {
+                    *k.k = clCreateKernel(prog, k.name, &err);
+                    if (err != CL_SUCCESS) {
+                        *k.k = nullptr;
+                    }
+                }
+                ggml_cl_require_wg_size(backend_ctx, k.k, k.k == &backend_ctx->kernel_quantize_q8_32 ? 64 : 16, k.name);
+            }
+            if (prog) {
+                CL_CHECK(clReleaseProgram(prog));
+            }
+        }
+        GGML_LOG_CONT(".");
+    }
+
     // mul_mm_f32_f32_small: f32 weights with few rows times a batch on the 16-wide family
     if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2522,6 +2565,18 @@ int ggml_cl_ncol_max_n(ggml_type type) {
     return type == GGML_TYPE_Q4_0 ? 40 : type == GGML_TYPE_Q4_K ? 32 : 30;
 }
 
+// the shapes the few-token kernels take: one 2D matmul of f32 tokens on a weight with an even number of rows in the flat
+// layout of this backend (not a view, not in a layout of the CPU backend)
+static bool ggml_cl_ncol_shape_ok(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return dst->op == GGML_OP_MUL_MAT && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[1] % 2 == 0 &&
+        src0->view_src == nullptr && ggml_is_contiguous(src0) && src0->buffer != nullptr &&
+        src0->buffer->buft->iface.get_name == ggml_backend_opencl_buffer_type_get_name && !ggml_cl_cpu_layout(src0) &&
+        src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 && dst->nb[0] == sizeof(float) && dst->nb[1] % sizeof(float) == 0;
+}
+
 static cl_kernel ggml_cl_mul_mat_ncol_kernel(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst, int * n_ct) {
 #ifdef GGML_OPENCL_SOA_Q
     const ggml_tensor * src0 = dst->src[0];
@@ -2532,12 +2587,7 @@ static cl_kernel ggml_cl_mul_mat_ncol_kernel(const ggml_backend_opencl_context *
     const cl_kernel * ks = src0->type == GGML_TYPE_Q4_0 ? backend_ctx->kernel_mul_mv_q4_0_f32_ncol :
                            src0->type == GGML_TYPE_Q4_K ? backend_ctx->kernel_mul_mv_q4_K_f32_ncol : backend_ctx->kernel_mul_mv_q6_K_f32_ncol;
     const int64_t n = src1->ne[1];
-    if (n < 2 || n >= ggml_cl_ncol_max_n(src0->type) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-        src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src0->ne[1] % 2 != 0 ||
-        // weights in the flat layout of this backend (not a view, not in a layout of the CPU backend)
-        src0->view_src != nullptr || !ggml_is_contiguous(src0) || src0->buffer == nullptr ||
-        src0->buffer->buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name || ggml_cl_cpu_layout(src0) ||
-        src1->nb[0] != sizeof(float) || src1->nb[1] % sizeof(float) != 0 || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0) {
+    if (n < 2 || n >= ggml_cl_ncol_max_n(src0->type) || !ggml_cl_ncol_shape_ok(dst)) {
         return nullptr;
     }
     // the fewest work-groups, weighted by their cost: the relative times of a work-group of 2, 3 and 4 tokens on Mali-G715
@@ -2561,8 +2611,135 @@ static cl_kernel ggml_cl_mul_mat_ncol_kernel(const ggml_backend_opencl_context *
 #endif
 }
 
+// Batches of a few tokens on q4_0, q4_K, q5_K, q6_K and q8_0 weights with the tokens quantized to 8 bits (mul_mv_q8_ncol.cl):
+// the weights stay bytes and four products take one signed 8-bit dot product, where the fp32 few-token kernels (q4_0, q4_K,
+// q6_K) convert every weight once per 2 to 4 tokens and the single-token kernels (q5_K, q8_0) once per token. On Mali-G715 a
+// batch of 4 tokens cost little more than a single token's GEMV and larger batches far less than on the fp32 few-token
+// kernels. The rounding of the tokens to 8 bits is the only difference in the results.
+//
+// The largest batch + 1: on Mali-G715 the kernels were faster than the fp16 matmul also beyond it with Nanbeige4.3-3B and
+// LFM3-1.7B; they stay below the 40 tokens of the fp16 matmul's accuracy check (ggml_cl_choose_f16_matmul), which must keep
+// reaching the fp16 matmul.
+static const int64_t ggml_cl_ncol_q8_max_n = 40;
+
+// the 8-bit few-token kernel for the batch of dst (4 tokens per work-group, 2 for a batch of 2), or nullptr; from the shapes
+// only (supports_op asks through ggml_cl_f16_img_shape_ok), ggml_cl_mul_mat_ncol_q8 also needs the tokens 16-byte aligned
+static cl_kernel ggml_cl_mul_mat_ncol_q8_kernel(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+#ifndef GGML_OPENCL_SOA_Q
+    GGML_UNUSED(backend_ctx);
+    GGML_UNUSED(dst);
+    return nullptr;
+#else
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (backend_ctx->disable_q8_ncol || dst->op != GGML_OP_MUL_MAT || backend_ctx->kernel_quantize_q8_32 == nullptr) {
+        return nullptr;
+    }
+    const ggml_type t = src0->type;
+    const cl_kernel * ks = t == GGML_TYPE_Q4_0 ? backend_ctx->kernel_mul_mv_q4_0_q8_ncol :
+                           t == GGML_TYPE_Q4_K ? backend_ctx->kernel_mul_mv_q4_K_q8_ncol :
+                           t == GGML_TYPE_Q5_K ? backend_ctx->kernel_mul_mv_q5_K_q8_ncol :
+                           t == GGML_TYPE_Q6_K ? backend_ctx->kernel_mul_mv_q6_K_q8_ncol :
+                           t == GGML_TYPE_Q8_0 ? backend_ctx->kernel_mul_mv_q8_0_q8_ncol : nullptr;
+    const int64_t n = src1->ne[1];
+    // the quantization kernel reads the tokens as float4
+    if (ks == nullptr || n < 2 || n >= ggml_cl_ncol_q8_max_n || !ggml_cl_ncol_shape_ok(dst) || src1->nb[1] % 16 != 0) {
+        return nullptr;
+    }
+    return ks[n <= 2 ? 0 : 1];
+#endif
+}
+
+#ifdef GGML_OPENCL_SOA_Q
+static bool ggml_cl_mul_mat_ncol_q8(ggml_backend_opencl_context * backend_ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    cl_kernel kernel = ggml_cl_mul_mat_ncol_q8_kernel(backend_ctx, dst);
+    if (kernel == nullptr) {
+        return false;
+    }
+    const ggml_type t = src0->type;
+    const ggml_tensor_extra_cl * extra1 = (const ggml_tensor_extra_cl *) src1->extra;
+    const ggml_tensor_extra_cl * extrad = (const ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    if (offset1 % 16 != 0) {
+        return false;
+    }
+    const int ne11 = (int) src1->ne[1];
+    const int ldy  = (int) (src1->nb[1]/sizeof(float));
+    const int nc   = ne11 <= 2 ? 2 : 4;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+    const int ne00 = (int) src0->ne[0];
+    const int ne01 = (int) src0->ne[1];
+    const int ldd  = (int) (dst->nb[1]/sizeof(float));
+    const int nb32 = ne00/32;
+
+    // the 8-bit tokens and their {d, d*sum} per block of 32, in the scratch buffers of the q8_1 activations of the MoE and
+    // integer matrix paths (each of them fills and reads them within one op)
+    backend_ctx->prealloc_moe_qa.allocate(backend_ctx->context, (size_t) ne11*ne00);
+    backend_ctx->prealloc_moe_da.allocate(backend_ctx->context, (size_t) ne11*nb32*2*sizeof(float));
+    cl_kernel quant = backend_ctx->kernel_quantize_q8_32;
+    CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem),   &extra1->data_device));
+    CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(quant, 2, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(quant, 3, sizeof(int),      &ldy));
+    CL_CHECK(clSetKernelArg(quant, 4, sizeof(cl_mem),   &backend_ctx->prealloc_moe_qa.buffer));
+    CL_CHECK(clSetKernelArg(quant, 5, sizeof(cl_mem),   &backend_ctx->prealloc_moe_da.buffer));
+    size_t q_global[] = { (size_t) (nb32 + 63)/64*64, (size_t) ne11, 1 };
+    size_t q_local[]  = { 64, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(quant, 3, q_global, q_local, dst);
+
+    cl_uint a = 0;
+    if (t == GGML_TYPE_Q4_K) {
+        const ggml_tensor_extra_cl_q4_K * e = (const ggml_tensor_extra_cl_q4_K *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->q));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->s));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->dm));
+    } else if (t == GGML_TYPE_Q5_K) {
+        const ggml_tensor_extra_cl_q5_K * e = (const ggml_tensor_extra_cl_q5_K *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->q));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->qh));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->s));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->dm));
+    } else if (t == GGML_TYPE_Q4_0) {
+        const ggml_tensor_extra_cl_q4_0 * e = (const ggml_tensor_extra_cl_q4_0 *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->q));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+    } else if (t == GGML_TYPE_Q8_0) {
+        const ggml_tensor_extra_cl_q8_0 * e = (const ggml_tensor_extra_cl_q8_0 *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->q));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+    } else {
+        const ggml_tensor_extra_cl_q6_K * e = (const ggml_tensor_extra_cl_q6_K *) src0->extra;
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->ql));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->qh));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->s));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &e->d));
+    }
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->prealloc_moe_qa.buffer));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->prealloc_moe_da.buffer));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne11));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ldd));
+
+    // a 16-wide work-group per 2 rows and nc tokens
+    size_t global_work_size[] = { (size_t) ne01/2*16, (size_t) (ne11 + nc - 1)/nc, 1 };
+    size_t local_work_size[]  = { 16, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    return true;
+}
+#endif
+
 static bool ggml_cl_mul_mat_ncol(ggml_backend_opencl_context * backend_ctx, ggml_tensor * dst) {
 #ifdef GGML_OPENCL_SOA_Q
+    if (ggml_cl_mul_mat_ncol_q8(backend_ctx, dst)) {
+        return true;
+    }
     int n_ct = 0;
     cl_kernel kernel = ggml_cl_mul_mat_ncol_kernel(backend_ctx, dst, &n_ct);
     if (kernel == nullptr) {
@@ -2630,7 +2807,7 @@ static bool ggml_cl_f16_img_shape_ok(ggml_backend_opencl_context * backend_ctx, 
         src0->ne[2]*src0->ne[3] == 1 && src1->ne[2]*src1->ne[3] == 1 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
         // batches the few-token kernels take (ggml_cl_mul_mat_ncol)
-        ggml_cl_mul_mat_ncol_kernel(backend_ctx, dst, &n_ct) == nullptr;
+        ggml_cl_mul_mat_ncol_kernel(backend_ctx, dst, &n_ct) == nullptr && ggml_cl_mul_mat_ncol_q8_kernel(backend_ctx, dst) == nullptr;
 }
 
 // a matmul on a weight in a layout of the CPU backend, which only the fp16 matmul reads: it must not fall back (see ggml_cl_mul_mat)
@@ -7499,7 +7676,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         return;
     }
 
-    // batches of a few tokens on q4_0 / q4_K / q6_K weights
+    // batches of a few tokens on q4_0, q4_K, q5_K, q6_K and q8_0 weights
     if (ggml_cl_mul_mat_ncol(backend_ctx, dst)) {
         return;
     }

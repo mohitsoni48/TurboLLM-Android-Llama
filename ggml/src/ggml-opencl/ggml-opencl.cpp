@@ -660,6 +660,19 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // while cl_khr_integer_dot_product uses signed * signed -- we stick with khr for now
     backend_ctx->has_integer_dot =
         strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL;
+#ifdef CL_DEVICE_INTEGER_DOT_PRODUCT_ACCELERATION_PROPERTIES_4x8BIT_PACKED_KHR
+    // the few-token q8 kernels (mul_mv_q8_ncol.cl) take signed 4x8-bit packed dot products where the device has them in the
+    // packed form and accelerates them
+    if (strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL) {
+        cl_device_integer_dot_product_capabilities_khr caps = 0;
+        cl_device_integer_dot_product_acceleration_properties_khr acc = {};
+        backend_ctx->has_integer_dot_s8 =
+            clGetDeviceInfo(device, CL_DEVICE_INTEGER_DOT_PRODUCT_CAPABILITIES_KHR, sizeof(caps), &caps, NULL) == CL_SUCCESS &&
+            (caps & CL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_PACKED_KHR) &&
+            clGetDeviceInfo(device, CL_DEVICE_INTEGER_DOT_PRODUCT_ACCELERATION_PROPERTIES_4x8BIT_PACKED_KHR, sizeof(acc), &acc, NULL) == CL_SUCCESS &&
+            acc.signed_accelerated;
+    }
+#endif
     backend_ctx->has_arm_matrix_multiply = strstr(ext_buffer.data(), "cl_arm_matrix_multiply") != NULL;
     {
         cl_bool images = CL_FALSE;
@@ -869,6 +882,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
 
     backend_ctx->disable_fusion = getenv("GGML_OPENCL_DISABLE_FUSION") != nullptr;
     backend_ctx->disable_f16_matmul = getenv("GGML_OPENCL_DISABLE_F16_MATMUL") != nullptr;
+    backend_ctx->disable_q8_ncol = getenv("GGML_OPENCL_DISABLE_INT8_BATCH") != nullptr;
     backend_ctx->disable_fa_img = getenv("GGML_OPENCL_DISABLE_FLASH_ATTN") != nullptr;
     if (const char * env = getenv("GGML_OPENCL_FA_TILE_MB")) {
         backend_ctx->fai_tile_bytes = (size_t)std::max(1, atoi(env)) << 20;
@@ -4564,6 +4578,10 @@ static std::string ggml_cl_check_fingerprint(const ggml_backend_opencl_context *
         c->kernel_mul_mv_id_q4_0_f32_ncol[0], c->kernel_mul_mv_id_q4_0_f32_ncol[1], c->kernel_mul_mv_id_q4_0_f32_ncol[2],
         c->kernel_mul_mv_id_q4_K_f32_ncol[0], c->kernel_mul_mv_id_q4_K_f32_ncol[1],
         c->kernel_mul_mv_id_q6_K_f32_ncol[0], c->kernel_mul_mv_id_q6_K_f32_ncol[1],
+        c->kernel_quantize_q8_32, c->kernel_mul_mv_q4_0_q8_ncol[0], c->kernel_mul_mv_q4_0_q8_ncol[1],
+        c->kernel_mul_mv_q4_K_q8_ncol[0], c->kernel_mul_mv_q4_K_q8_ncol[1],
+        c->kernel_mul_mv_q5_K_q8_ncol[0], c->kernel_mul_mv_q5_K_q8_ncol[1], c->kernel_mul_mv_q6_K_q8_ncol[0],
+        c->kernel_mul_mv_q6_K_q8_ncol[1], c->kernel_mul_mv_q8_0_q8_ncol[0], c->kernel_mul_mv_q8_0_q8_ncol[1],
     };
     const bool flags[] = {
         c->disable_fusion, c->disable_f16_matmul, c->fai_loaded, c->disable_gemv_norm, c->qk_norm_rope_rows,
@@ -4677,7 +4695,10 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
         backend_ctx->kernel_mul_mv_q4_K_f32_flat_multi  = nullptr;
         backend_ctx->kernel_mul_mv_q4_K_f32_flat_swiglu = nullptr;
     }
-    // the few-token kernels: 2 tokens, 5 (3 per work-group, the last one partial), 7 (q4_0: 4 per work-group)
+    // the few-token kernels: 2 tokens, 5 (3 per work-group, the last one partial), 7 (q4_0: 4 per work-group); in fp32, the
+    // 8-bit ones (below) off
+    const bool q8_ncol_off = backend_ctx->disable_q8_ncol;
+    backend_ctx->disable_q8_ncol = true;
     for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         cl_kernel * ks = t == GGML_TYPE_Q4_0 ? backend_ctx->kernel_mul_mv_q4_0_f32_ncol :
                          t == GGML_TYPE_Q4_K ? backend_ctx->kernel_mul_mv_q4_K_f32_ncol : backend_ctx->kernel_mul_mv_q6_K_f32_ncol;
@@ -4691,6 +4712,34 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
                     if (ks[c] != nullptr) {
                         CL_CHECK(clReleaseKernel(ks[c]));
                         ks[c] = nullptr;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    backend_ctx->disable_q8_ncol = q8_ncol_off;
+    // the 8-bit few-token kernels: 2 tokens (2 per work-group, also on 3 super-blocks or 17 blocks per row), 3 and 5 (4 per
+    // work-group, the last one partial), 8, 39 (past the fp32 few-token kernels); on 1, 2 and 3 super-blocks per row (the two
+    // halves of a subgroup take alternate super-blocks), q4_0 and q8_0 on 3 and 17 blocks of 32 per row (lanes without a
+    // block, a lane with two)
+    for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+        cl_kernel * ks = t == GGML_TYPE_Q4_0 ? backend_ctx->kernel_mul_mv_q4_0_q8_ncol :
+                         t == GGML_TYPE_Q4_K ? backend_ctx->kernel_mul_mv_q4_K_q8_ncol :
+                         t == GGML_TYPE_Q5_K ? backend_ctx->kernel_mul_mv_q5_K_q8_ncol :
+                         t == GGML_TYPE_Q6_K ? backend_ctx->kernel_mul_mv_q6_K_q8_ncol : backend_ctx->kernel_mul_mv_q8_0_q8_ncol;
+        if (q8_ncol_off || backend_ctx->kernel_quantize_q8_32 == nullptr || (ks[0] == nullptr && ks[1] == nullptr)) {
+            continue;
+        }
+        static const int cases_k[][2] = { { 256, 2 }, { 768, 2 }, { 512, 3 }, { 768, 5 }, { 512, 8 }, { 256, 39 } };
+        static const int cases_0[][2] = { { 96, 2 }, { 544, 2 }, { 544, 3 }, { 256, 5 }, { 512, 8 }, { 256, 39 } };
+        for (const auto & c : t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 ? cases_0 : cases_k) {
+            if (!(ggml_cl_check_mul_mat(backend, t, c[0], 64, c[1], 1) < tol)) {
+                GGML_CL_FAIL("ggml_opencl: 8-bit few-token %s matmul failed its self-check on %s, disabled\n", ggml_type_name(t), dev);
+                for (int i = 0; i < 2; i++) {
+                    if (ks[i] != nullptr) {
+                        CL_CHECK(clReleaseKernel(ks[i]));
+                        ks[i] = nullptr;
                     }
                 }
                 break;

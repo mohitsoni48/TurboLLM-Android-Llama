@@ -249,11 +249,17 @@ difference to speed or results.
 Batches of a few tokens (a short message in a chat, the end of a prompt split into ubatches, the draft tokens that speculative
 decoding checks) on q4_0, q4_K and q6_K weights, the types of most Q4_0 and Q4_K_M models, of layers on the GPU (the hybrid of
 section 4.2 leaves batches this small on the CPU) run on kernels that take 2 to 4 tokens at a time (q4_K and q6_K: 2 or 3) and
-unpack each weight once for them: up to 39 tokens on q4_0, 31 on q4_K and 29 on q6_K. Weights of the other types run each token through the
-single-token kernels up to 19 tokens. Larger batches expand the weights to half precision as for long prompts. Per token such
-batches still cost more than long prompts: on the test phone the CPU processed the small batches of Qwen3-0.6B, and those of
-16 tokens and more of Llama-3.2-1B, faster than the GPU. On Adreno and Intel GPUs the half precision matmul starts at 32
-tokens, and the smaller batches run on the backend's other kernels (on Adreno, its GEMMs for weights in the Adreno layouts).
+unpack each weight once for them: up to 39 tokens on q4_0, 31 on q4_K and 29 on q6_K. Weights of the other types run each token
+through the single-token kernels up to 19 tokens. Larger batches expand the weights to half precision as for long prompts. Where
+the GPU accelerates signed 8-bit dot products (Mali-G715 does), batches of 2 to 39 tokens on q4_0, q4_K, q5_K, q6_K and q8_0
+weights run on kernels that round the tokens to 8 bits, in blocks of 32 values (the CPU rounds them too, per 256 values for the
+k-quants), and multiply the weights as integers. On the test phone a batch of 4 tokens then cost little more than one, and
+larger batches far less than without them, so speculative decoding (a drafter proposes a few tokens, the model checks them in
+one batch) speeds up generation with the model on the GPU, which it did not before. The rounding moves the results about as far
+from the CPU's as the other GPU kernels are; `GGML_OPENCL_DISABLE_INT8_BATCH=1` keeps the kernels without it. Per token such
+batches still cost more than long prompts: on the test phone the CPU processed the small batches of Qwen3-0.6B, and those of 16
+tokens and more of Llama-3.2-1B, faster than the GPU. On Adreno and Intel GPUs the half precision matmul starts at 32 tokens,
+and the smaller batches run on the backend's other kernels (on Adreno, its GEMMs for weights in the Adreno layouts).
 
 On Adreno and Intel GPUs the vendor kernels stay, except that the half precision prompt matmul and the prompt soft_max with the
 row in registers run there too. The matmul is timed against the vendor kernels for each weight type when the backend starts and
@@ -348,9 +354,16 @@ CPU (section 4); measured on the test phone, a policy by the GPU (`ggml_backend_
 **Heat and battery.** On the test phone, generation with all layers on the GPU (OpenCL) took less energy per token than
 generation on the CPU, which the hybrid also uses, and drew less power. The OpenCL backend runs at low priority on the GPU
 (section 4.3), so the app and the system keep drawing smoothly while a model runs. An app that wants the phone cooler during
-long answers can generate slower than the GPU can: wait between `llama_decode` calls up to a target rate. A moderate cut of
-the rate lowered the power in proportion, at the same energy per token; a large cut cost more energy per token. Measure the
-rate on the target phones. Pacing does not change results.
+long answers can generate slower than the GPU can: wait between `llama_decode` calls up to a target rate. A moderate cut of the
+rate lowered the power in proportion, at the same energy per token; a large cut cost more energy per token. Measure the rate on
+the target phones. Pacing does not change results. Speculative decoding with a drafter for the model (a small model that
+proposes a few tokens per step, such as the DFlash drafters, `common_speculative` in `common/`) also cut the energy per token on
+the GPU, where the model checks the proposed tokens in one batch for little more than the cost of one token (section 4.3):
+Nanbeige4.3-3B with its DFlash2 drafter, both on the GPU and three tokens proposed per step, generated much faster than plain
+and at less energy per token, with the drafter on the CPU a little less so; more proposed tokens were accepted less often and
+gained less. Self-speculation from repeated n-grams of the context (`ngram-map-k`, no drafter) sped generation up only where the
+answer repeats text of the prompt, as in editing code, and slowed it down on fresh text. The text can differ from plain
+generation once a batch rounds differently.
 
 ### 4.6 Memory of a context on the GPU
 
@@ -384,6 +397,7 @@ in this fork:
 | `GGML_OPENCL_DISABLE_HOST_BUFFER=1` | unset | no memory shared between OpenCL and the CPU (section 4.2); CPU memory as without OpenCL | only together with `op_offload` |
 | `GGML_OPENCL_DISABLE_FLASH_ATTN=1` | unset | no flash attention in the OpenCL backend on Mali (section 4.3) | yes, in the last digits |
 | `GGML_OPENCL_QUEUE_PRIORITY=default` / `low` / `medium` / `high` | `low` where the GPU takes priority hints | the priority of the OpenCL backend's GPU work against the drawing of the app and the system (section 4.3); `default` leaves it to the driver, as upstream | no |
+| `GGML_OPENCL_DISABLE_INT8_BATCH=1` | unset | batches of 2 to 39 tokens on q4_0, q4_K, q5_K, q6_K and q8_0 weights without rounding the tokens to 8 bits (section 4.3) | yes, slightly |
 | `GGML_OPENCL_EAGER_KERNELS=1` | unset | build every OpenCL kernel at start instead of when it is first used (slower start, more memory) | no |
 | `LLAMA_KV_GROW=0` / `1` | unset | section 4.6: `0` gives a cache on a GPU its full size at once, `1` lets a cache in CPU memory grow too | no |
 | `GGML_CPU_EXACT=1` | unset | upstream's code also for the 8-bit cache | yes, back to upstream's with the 8-bit cache |

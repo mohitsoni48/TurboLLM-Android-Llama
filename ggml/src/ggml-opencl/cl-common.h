@@ -801,10 +801,12 @@ struct ggml_backend_opencl_context {
     bool has_khr_subgroup_clustered_reduce = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
+    bool has_integer_dot_s8   = false;       // cl_khr_integer_dot_product with accelerated signed 4x8-bit packed dot products
     bool has_arm_matrix_multiply = false;
     bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
     bool disable_fusion;
     bool disable_f16_matmul;  // GGML_OPENCL_DISABLE_F16_MATMUL: no kernel_mul_mm_f16_img for weight matmuls
+    bool disable_q8_ncol = false; // GGML_OPENCL_DISABLE_INT8_BATCH (and while the fp32 few-token kernels are checked): no kernel_mul_mv_*_q8_ncol
     bool f16_matmul_type[GGML_TYPE_COUNT];  // weight types the fp16 matmul passed its self-check and timing for
     std::atomic<bool> self_checked { false };  // set once the self-check has finished
     bool self_check_running = false;            // guarded by g_cl_self_check_mutex
@@ -1317,6 +1319,14 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_mul_mv_q4_0_f32_ncol[3] = { nullptr, nullptr, nullptr };
     cl_kernel kernel_mul_mv_q4_K_f32_ncol[3] = { nullptr, nullptr, nullptr };
     cl_kernel kernel_mul_mv_q6_K_f32_ncol[3] = { nullptr, nullptr, nullptr };
+    // batches of a few tokens on q4_0, q4_K, q5_K, q6_K and q8_0 weights with the tokens quantized to 8 bits (kernel_quantize_q8_32)
+    // and signed 8-bit dot products (mul_mv_q8_ncol.cl), where the device accelerates them; [0] 2 tokens per work-group, [1] 4
+    cl_kernel kernel_quantize_q8_32 = nullptr;
+    cl_kernel kernel_mul_mv_q4_0_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q4_K_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q5_K_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q6_K_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q8_0_q8_ncol[2] = { nullptr, nullptr };
     // 16-wide family: f32 weights with few rows (MoE routers) times a batch (mul_mm_f32_f32_small.cl), [0] tiles of 2 rows x 2
     // tokens per work-group, [1] 4 x 4
     cl_kernel kernel_mul_mm_f32_f32_small[2] = { nullptr, nullptr };
