@@ -175,7 +175,7 @@ The GPU reads the layouts of CPUs with the int8 matrix multiply extension (armv8
 CPUs with the dot product extension only (armv8.2: Cortex-A55 / A76 / A78 / X1), which group the bytes of the rows differently.
 A CPU with neither repacks only Q4_0 weights; models whose weights are mostly Q8_0, Q4_K, Q5_K or Q6_K then stay on the CPU (the
 90% rule below).
-The 8-bit cache (`type_k = type_v = GGML_TYPE_Q8_0`) works in this mode: the GPU writes and reads the 8-bit blocks in place.
+The 8-bit and 4-bit caches (`GGML_TYPE_Q8_0`, `GGML_TYPE_Q4_0`) work in this mode: the GPU writes and reads their blocks in place.
 The results of a prompt are those of the OpenCL backend (section 4.3), the results of the tokens generated after it are computed
 by the CPU kernels from the cache the GPU wrote. `GGML_OPENCL_DISABLE_HOST_BUFFER=1` turns the shared memory off; the details are
 in [backend/OPENCL.md](backend/OPENCL.md).
@@ -225,7 +225,11 @@ the CPU generates and the GPU takes these prompt batches, which on the test phon
 more, by a margin that grew with the prompt length.
 
 Flash attention runs on the GPU on Mali (prompts in query tiles on the half precision matmul kernel, single tokens with their own
-kernel). `GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back.
+kernel), on f16, 8-bit and 4-bit caches (`type_k` and `type_v` each `GGML_TYPE_F16`, `GGML_TYPE_Q8_0` or `GGML_TYPE_Q4_0`),
+which it reads in place. With other quantized cache types the attention of every layer runs on the CPU, which makes generation
+much slower. The 4-bit cache changes results more than the 8-bit one: on the test phone, its results on the GPU were about as far
+from those of the f16 cache as the results of the CPU's own 4-bit cache. It saves memory, not time.
+`GGML_OPENCL_DISABLE_FLASH_ATTN=1` gives the graph without flash attention back.
 
 Prompts run faster with `n_ubatch = 1024` than with the default 512, also when the OpenCL device takes the prompt batches of
 the hybrid of section 4.2 (`n_batch` at least as large, and prompts passed to `llama_decode` in pieces of that size): the

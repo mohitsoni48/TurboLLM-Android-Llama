@@ -3709,11 +3709,25 @@ static int ggml_cl_fa_row_align(int gqa, int rows_per_tile) {
     return rows_per_tile/pow2;
 }
 
-// a q8_0 tensor, or a view of one, that holds the plain blocks: in memory shared with the CPU, or in a buffer of this
+// a q8_0 or q4_0 tensor, or a view of one, that holds the plain blocks: in memory shared with the CPU, or in a buffer of this
 // backend that set_tensor has not split into scales and values
-static bool ggml_cl_q8_0_plain(const ggml_tensor * t) {
+static bool ggml_cl_kv_blocks_plain(const ggml_tensor * t) {
     const ggml_tensor * root = t->view_src ? t->view_src : t;
-    return root->type == GGML_TYPE_Q8_0 && root->buffer != nullptr && !ggml_cl_is_q8_0_soa(root);
+    if (root->buffer == nullptr) {
+        return false;
+    }
+    switch (root->type) {
+        case GGML_TYPE_Q8_0: return !ggml_cl_is_q8_0_soa(root);
+        case GGML_TYPE_Q4_0: return !ggml_cl_is_q4_0_soa(root);
+        default:             return false;
+    }
+}
+
+// the row type of a K or V cache as the kernels of flash_attn_img.cl take it (their FA_KV_F16, FA_KV_Q8_0, FA_KV_Q4_0)
+enum { GGML_CL_FA_KV_F16 = 0, GGML_CL_FA_KV_Q8_0 = 1, GGML_CL_FA_KV_Q4_0 = 2 };
+
+static int ggml_cl_fa_kv_type(const ggml_tensor * t) {
+    return t->type == GGML_TYPE_Q8_0 ? GGML_CL_FA_KV_Q8_0 : t->type == GGML_TYPE_Q4_0 ? GGML_CL_FA_KV_Q4_0 : GGML_CL_FA_KV_F16;
 }
 
 bool ggml_cl_fa_img_supported(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
@@ -3731,10 +3745,10 @@ bool ggml_cl_fa_img_supported(const ggml_backend_opencl_context * backend_ctx, c
     if (op->src[4] != nullptr || max_bias != 0.0f || softcap != 0.0f) {
         return false;
     }
-    // K and V are f16, or the plain q8_0 blocks of an 8-bit cache, which the kernels that read the cache expand
-    const bool k_q8 = k->type == GGML_TYPE_Q8_0;
-    const bool v_q8 = v->type == GGML_TYPE_Q8_0;
-    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F16 && !k_q8) || (v->type != GGML_TYPE_F16 && !v_q8) || op->type != GGML_TYPE_F32 ||
+    // K and V are f16, or the plain q8_0 or q4_0 blocks of a quantized cache, which the kernels that read the cache expand
+    const bool k_q = k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0;
+    const bool v_q = v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0;
+    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F16 && !k_q) || (v->type != GGML_TYPE_F16 && !v_q) || op->type != GGML_TYPE_F32 ||
         q->nb[0] != sizeof(float) || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type) || op->nb[0] != sizeof(float) ||
         q->nb[1] % sizeof(float) != 0 || q->nb[2] % sizeof(float) != 0 || op->nb[1] % sizeof(float) != 0 || op->nb[2] % sizeof(float) != 0 ||
         k->nb[1] % sizeof(ggml_fp16_t) != 0 || k->nb[2] % sizeof(ggml_fp16_t) != 0 ||
@@ -3744,10 +3758,13 @@ bool ggml_cl_fa_img_supported(const ggml_backend_opencl_context * backend_ctx, c
     const int64_t dk = q->ne[0];
     const int64_t dv = v->ne[0];
     const int64_t n_q = q->ne[1];
-    if (k_q8 || v_q8) {
-        if (!backend_ctx->fai_q8_ok ||
-            (k_q8 && (dk % 32 != 0 || k->nb[2] != ggml_row_size(k->type, dk) || !ggml_cl_q8_0_plain(k))) ||
-            (v_q8 && (dv % 32 != 0 || v->nb[2] != ggml_row_size(v->type, dv) || !ggml_cl_q8_0_plain(v)))) {
+    if (k_q || v_q) {
+        const auto type_ok = [&](ggml_type t) {
+            return t == GGML_TYPE_F16 || (t == GGML_TYPE_Q8_0 && backend_ctx->fai_q8_ok) || (t == GGML_TYPE_Q4_0 && backend_ctx->fai_q4_ok);
+        };
+        if (!type_ok(k->type) || !type_ok(v->type) ||
+            (k_q && (dk % 32 != 0 || k->nb[2] != ggml_row_size(k->type, dk) || !ggml_cl_kv_blocks_plain(k))) ||
+            (v_q && (dv % 32 != 0 || v->nb[2] != ggml_row_size(v->type, dv) || !ggml_cl_kv_blocks_plain(v)))) {
             return false;
         }
     }
@@ -3828,8 +3845,8 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
     }
     const int mask_type = !mask ? 0 : mask->type == GGML_TYPE_F16 ? 1 : 2;
     const cl_ulong mask_nb1 = mask ? mask->nb[1] : 0;
-    const int k_q8 = k->type == GGML_TYPE_Q8_0;
-    const int v_q8 = v->type == GGML_TYPE_Q8_0;
+    const int k_type = ggml_cl_fa_kv_type(k);
+    const int v_type = ggml_cl_fa_kv_type(v);
 
     if (n_q == 1) {
         // query heads per work-group (measured on Mali-G715 with f16 and q8_0 caches, gqa 2 to 8, D 64 to 256): two where gqa
@@ -3838,7 +3855,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         // are twice as many; with rows of 64 to 112 values one head per work-group was slower on caches of 4K-8K tokens;
         // with gqa 3 three heads were faster)
         int hpw = gqa % 2 == 0 ? 2 : gqa % 3 == 0 ? 3 : 1;
-        if (gqa == 2 && !k_q8 && !v_q8 && dk <= 128 && dv <= 128 && (dk > 112 || dv > 112) && backend_ctx->fa_dec_sg16) {
+        if (gqa == 2 && k_type == GGML_CL_FA_KV_F16 && v_type == GGML_CL_FA_KV_F16 && dk <= 128 && dv <= 128 && (dk > 112 || dv > 112) && backend_ctx->fa_dec_sg16) {
             hpw = 1;
         }
         const int n_split = CEIL_DIV(n_kv, FA_DEC_CHUNK);
@@ -3869,8 +3886,8 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &gqa));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ng));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float),    &scale));
-        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &k_q8));
-        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &v_q8));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &k_type));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &v_type));
         // one counter per head group of the launch; the kernels for two or three heads per work-group have no fold
         const int fold = backend_ctx->fa_dec_fold && hpw == 1 && n_head_kv*(gqa/hpw) <= 256;
         cl_mem cnt = backend_ctx->fa_dec_fold ? backend_ctx->fa_dec_cnt : backend_ctx->fai_part.buffer;
@@ -3952,7 +3969,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &n_kv));
         CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &K4));
         CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &n_rows16));
-        CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &k_q8));
+        CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &k_type));
         CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_mem),   &backend_ctx->fai_kmax.buffer));
         const cl_uint zero = 0;
         CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, backend_ctx->fai_kmax.buffer, &zero, sizeof(zero), 0, n_head_kv*sizeof(cl_uint), 0, nullptr, nullptr));
@@ -3972,7 +3989,7 @@ static void ggml_cl_fa_img_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &dv));
         CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &K4n));
         CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &n_cols16));
-        CL_CHECK(clSetKernelArg(kernel, 9, sizeof(int),      &v_q8));
+        CL_CHECK(clSetKernelArg(kernel, 9, sizeof(int),      &v_type));
         size_t global[] = { ggml_cl_fa_pad(K4n, 16), ggml_cl_fa_pad(n_cols16, 4), (size_t)n_head_kv };
         size_t local[]  = { 16, 4, 1 };
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global, local, dst);
@@ -4295,6 +4312,26 @@ void ggml_cl_self_check_fa(ggml_backend_t backend) {
     if (!(e8[0] < tol && e8[1] < tol && e8[2] < tol && e8[3] < tol)) {
         GGML_CL_FAIL("ggml_opencl: flash attention on a q8_0 cache failed its self-check on %s, not offered\n", backend_ctx->device_name.c_str());
         backend_ctx->fai_q8_ok = false;
+    }
+
+    // and on a 4-bit cache
+    backend_ctx->fai_q4_ok = true;
+    const double e4[] = {
+        ggml_cl_check_fa(backend, 128, 128, 4, 2, 40, 70,  true,  small, GGML_TYPE_Q4_0),
+        ggml_cl_check_fa(backend,  64,  96, 4, 4, 33, 256, false, backend_ctx->fai_tile_bytes, GGML_TYPE_Q4_0),
+        ggml_cl_check_fa(backend, 128, 128, 4, 2, 1,  300, true,  small, GGML_TYPE_Q4_0),
+        ggml_cl_check_fa(backend,  96,  64, 6, 2, 1,  200, false, small, GGML_TYPE_Q4_0),
+        ggml_cl_check_fa(backend,  64,  64, 8, 2, 1,  130, true,  small, GGML_TYPE_Q4_0),
+        // one query head per KV head (the build with one head per work-group) and rows of 256 values (the V path for rows
+        // longer than a subgroup's 128)
+        ggml_cl_check_fa(backend, 256, 256, 2, 2, 1,  150, true,  small, GGML_TYPE_Q4_0),
+    };
+    if (backend_ctx->attn_debug) {
+        fprintf(stderr, "ggml_opencl: attn: flash attention on a q4_0 cache self-check nmse %.1e %.1e %.1e %.1e %.1e %.1e\n", e4[0], e4[1], e4[2], e4[3], e4[4], e4[5]);
+    }
+    if (!(e4[0] < tol && e4[1] < tol && e4[2] < tol && e4[3] < tol && e4[4] < tol && e4[5] < tol)) {
+        GGML_CL_FAIL("ggml_opencl: flash attention on a q4_0 cache failed its self-check on %s, not offered\n", backend_ctx->device_name.c_str());
+        backend_ctx->fai_q4_ok = false;
     }
 }
 

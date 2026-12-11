@@ -1444,6 +1444,7 @@ struct ggml_backend_opencl_context {
     bool      fai_loaded = false;       // the kernels above built
     bool      fai_ok = false;           // and the self-check passed: FLASH_ATTN_EXT is reported as supported
     bool      fai_q8_ok = false;        // K and V in q8_0 blocks passed it too
+    bool      fai_q4_ok = false;        // and in q4_0 blocks
     bool      disable_fa_img = false;   // GGML_OPENCL_DISABLE_FLASH_ATTN
     size_t    fai_tile_bytes = 32u << 20;  // GGML_OPENCL_FA_TILE_MB: probabilities and partial results of one query tile (half of it up to 2048 cache rows)
     cl_mem    fai_img_q = nullptr;      // Q rows of the tile

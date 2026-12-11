@@ -4614,6 +4614,7 @@ static void ggml_cl_self_check(ggml_backend_t backend) {
         }
         backend_ctx->fai_ok    = backend_ctx->fai_loaded;
         backend_ctx->fai_q8_ok = backend_ctx->fai_loaded;
+        backend_ctx->fai_q4_ok = backend_ctx->fai_loaded;
         GGML_LOG_INFO("ggml_opencl: self-checks passed before with this device, driver, build and kernels, not run again (%.1f ms)\n",
                       (ggml_time_us() - t0)/1000.0);
         backend_ctx->self_check_running = false;

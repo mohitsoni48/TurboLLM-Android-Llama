@@ -25,6 +25,42 @@
 #define FA_IS_NEG_INF(x) (as_uint(x) == 0xff800000u)
 #define FA_DEC_D     256
 
+// The type of the K or V rows of a cache: f16 (FA_KV_F16), q8_0 blocks (the scale as half, then 32 int8) or q4_0 blocks (the
+// scale as half, then 16 bytes: value j of the block in the low 4 bits of byte j, value j + 16 in the high bits, both offset by 8)
+#define FA_KV_F16  0
+#define FA_KV_Q8_0 1
+#define FA_KV_Q4_0 2
+
+// 8 values of a K or V row starting at value i (a multiple of 8)
+inline float8 fa_kv_load8(global const char * row, int i, int t) {
+    if (t == FA_KV_Q8_0) {
+        global const char * blk = row + (i/32)*34;
+        return vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + i%32));
+    }
+    if (t == FA_KV_Q4_0) {
+        global const uchar * blk = (global const uchar *)row + (i/32)*18;
+        const int j = i%32;
+        const uchar8 b = vload8(0, blk + 2 + (j & 15));
+        return vload_half(0, (global const half *)blk)*(convert_float8(j < 16 ? (b & (uchar8)(0xF)) : (b >> (uchar8)(4))) - 8.0f);
+    }
+    return convert_float8(vload8(0, (global const half *)row + i));
+}
+
+// 2 values of a K or V row starting at value 2*u
+inline float2 fa_kv_load2(global const char * row, int u, int t) {
+    if (t == FA_KV_Q8_0) {
+        global const char * blk = row + (u/16)*34;
+        return vload_half(0, (global const half *)blk)*convert_float2(vload2(0, blk + 2 + 2*(u%16)));
+    }
+    if (t == FA_KV_Q4_0) {
+        global const uchar * blk = (global const uchar *)row + (u/16)*18;
+        const int j = 2*(u%16);
+        const uchar2 b = vload2(0, blk + 2 + (j & 15));
+        return vload_half(0, (global const half *)blk)*(convert_float2(j < 16 ? (b & (uchar2)(0xF)) : (b >> (uchar2)(4))) - 8.0f);
+    }
+    return vload_half2(u, (global const half *)row);
+}
+
 #ifndef FA_DECODE_ONLY
 __constant sampler_t smp_fa = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 
@@ -111,12 +147,19 @@ kernel void kernel_fa_q_to_image(
     }
 }
 
-// 4 values of a K or V row starting at value 4*i4: the row is f16, or q8_0 blocks (the scale as half, then 32 int8)
-inline half4 fa_kv_load4(global const char * row, int i4, int q8) {
-    if (q8) {
+// 4 values of a K or V row starting at value 4*i4
+inline half4 fa_kv_load4(global const char * row, int i4, int t) {
+    if (t == FA_KV_Q8_0) {
         global const char * blk = row + (i4/8)*34;
         const float d = vload_half(0, (global const half *)blk);
         return convert_half4(d*convert_float4(vload4(0, blk + 2 + 4*(i4%8))));
+    }
+    if (t == FA_KV_Q4_0) {
+        global const uchar * blk = (global const uchar *)row + (i4/8)*18;
+        const float d = vload_half(0, (global const half *)blk);
+        const int j = 4*(i4%8);
+        const uchar4 b = vload4(0, blk + 2 + (j & 15));
+        return convert_half4(d*(convert_float4(j < 16 ? (b & (uchar4)(0xF)) : (b >> (uchar4)(4))) - 8.0f));
     }
     return vload4(i4, (global const half *)row);
 }
@@ -132,7 +175,7 @@ kernel void kernel_fa_k_to_weights(
         int n_kv,
         int K4,
         int n_rows16,
-        int q8,
+        int kv_type,
         global uint * kmax
 ) {
     const int s = get_global_id(0);
@@ -145,7 +188,7 @@ kernel void kernel_fa_k_to_weights(
     half4 m = (half4)(0);
     for (int r = 0; r < 16; r++) {
         const int row = 16*G + r;
-        v[r] = row < n_kv ? fa_kv_load4(k + offset + row*nb1 + h*nb2, s, q8) : (half4)(0);
+        v[r] = row < n_kv ? fa_kv_load4(k + offset + row*nb1 + h*nb2, s, kv_type) : (half4)(0);
         m = fmax(m, fabs(v[r]));
     }
     // the bits of non-negative floats order as unsigned integers
@@ -174,7 +217,7 @@ kernel void kernel_fa_v_to_weights(
         int dv,
         int K4,
         int n_cols16,
-        int q8
+        int kv_type
 ) {
     const int s = get_global_id(0);
     const int G = get_global_id(1);
@@ -187,7 +230,7 @@ kernel void kernel_fa_v_to_weights(
         const int row = 4*s + i;
         for (int jq = 0; jq < 4; jq++) {
             const int col = 16*G + 4*jq;
-            val[i][jq] = (row < n_kv && col < dv) ? fa_kv_load4(v + offset + row*nb1 + h*nb2, col/4, q8) : (half4)(0);
+            val[i][jq] = (row < n_kv && col < dv) ? fa_kv_load4(v + offset + row*nb1 + h*nb2, col/4, kv_type) : (half4)(0);
         }
     }
     global half4 * out = dst + ((size_t)h*n_cols16*K4 + (size_t)G*K4 + s)*16;
@@ -637,8 +680,8 @@ kernel void kernel_fa_decode_split(
         int gqa,
         int ng,
         float scale,
-        int k_q8,
-        int v_q8,
+        int k_type,
+        int v_type,
         global int * cnt,
         global char * dst,
         ulong d_off,
@@ -726,13 +769,7 @@ kernel void kernel_fa_decode_split(
             }
             if ((hf ? live1 : live0) && 8*l8 < D) {
                 global const char * kr = k + k_off + (kb + j + 8*hf)*k_nb1 + hk*k_nb2;
-                float8 kv;
-                if (k_q8) {
-                    global const char * blk = kr + (8*l8/32)*34;
-                    kv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + (8*l8)%32));
-                } else {
-                    kv = convert_float8(vload8(0, (global const half *)kr + 8*l8));
-                }
+                const float8 kv = fa_kv_load8(kr, 8*l8, k_type);
                 for (int g = 0; g < FA_HPW; g++) {
                     acc[g] += dot(kv.lo, q0[g].lo) + dot(kv.hi, q0[g].hi);
                 }
@@ -764,13 +801,7 @@ kernel void kernel_fa_decode_split(
                 acc[g] = 0.0f;
             }
             for (int i = 8*sgl; i < D; i += 8*FA_DEC_SG) {
-                float8 kv;
-                if (k_q8) {
-                    global const char * blk = kr + (i/32)*34;
-                    kv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + i%32));
-                } else {
-                    kv = convert_float8(vload8(0, (global const half *)kr + i));
-                }
+                const float8 kv = fa_kv_load8(kr, i, k_type);
                 if (i == 8*sgl) {
                     for (int g = 0; g < FA_HPW; g++) {
                         acc[g] += dot(kv.lo, q0[g].lo) + dot(kv.hi, q0[g].hi);
@@ -798,14 +829,7 @@ kernel void kernel_fa_decode_split(
             acc[g] = 0.0f;
         }
         for (int i = 0; i < D; i += 8) {
-            float8 kv;
-            if (k_q8) {
-                // q8_0 blocks: the scale as half, then 32 int8
-                global const char * blk = kr + (i/32)*34;
-                kv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + i%32));
-            } else {
-                kv = convert_float8(vload8(0, (global const half *)kr + i));
-            }
+            const float8 kv = fa_kv_load8(kr, i, k_type);
             for (int g = 0; g < FA_HPW; g++) {
                 acc[g] += dot(kv.lo, vload4(0, q_loc + g*D + i)) + dot(kv.hi, vload4(0, q_loc + g*D + i + 4));
             }
@@ -932,13 +956,7 @@ kernel void kernel_fa_decode_split(
                 }
                 if (col < DV && j + 8*hf < jn) {
                     global const char * vr = v + v_off + (c*FA_DEC_CHUNK + kb + j + 8*hf)*v_nb1 + hk*v_nb2;
-                    float8 vv;
-                    if (v_q8) {
-                        global const char * blk = vr + (col/32)*34;
-                        vv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + col%32));
-                    } else {
-                        vv = convert_float8(vload8(0, (global const half *)vr + col));
-                    }
+                    const float8 vv = fa_kv_load8(vr, col, v_type);
                     for (int g = 0; g < FA_HPW; g++) {
                         va[g] += w[g]*vv;
                     }
@@ -955,13 +973,7 @@ kernel void kernel_fa_decode_split(
             }
             if (col < DV) {
                 global const char * vr = v + v_off + (c*FA_DEC_CHUNK + kb + j)*v_nb1 + hk*v_nb2;
-                float8 vv;
-                if (v_q8) {
-                    global const char * blk = vr + (col/32)*34;
-                    vv = vload_half(0, (global const half *)blk)*convert_float8(vload8(0, blk + 2 + col%32));
-                } else {
-                    vv = convert_float8(vload8(0, (global const half *)vr + col));
-                }
+                const float8 vv = fa_kv_load8(vr, col, v_type);
                 for (int g = 0; g < FA_HPW; g++) {
                     va[g] += w[g]*vv;
                 }
@@ -1034,13 +1046,7 @@ kernel void kernel_fa_decode_split(
     if (gk < ng) {
         for (int j = gk; j < n; j += ng) {
             global const char * vr = v + v_off + (c*FA_DEC_CHUNK + j)*v_nb1 + hk*v_nb2;
-            float2 vv;
-            if (v_q8) {
-                global const char * blk = vr + (u/16)*34;
-                vv = vload_half(0, (global const half *)blk)*convert_float2(vload2(0, blk + 2 + 2*(u%16)));
-            } else {
-                vv = vload_half2(u, (global const half *)vr);
-            }
+            const float2 vv = fa_kv_load2(vr, u, v_type);
             for (int g = 0; g < FA_HPW; g++) {
                 acc[g] += p_loc[g*FA_DEC_CHUNK + j]*vv;
             }
