@@ -195,13 +195,14 @@ A context uses the GPU this way only if it can take at least 90% of the weight m
 weights of other types, for example the IQ1 types, or float weight matrices larger than 8 MB, every layer would go back and
 forth between the CPU and the GPU, which is slower than the CPU alone; the same holds for models with recurrent layers (Mamba,
 Granite 4.0-H, LFM2-MoE, Qwen3.5-MoE and others), whose operations stay on the CPU. The log then says that `op_offload` is not
-used, and the context runs on the CPU. LFM2 and Qwen3.5 are the exceptions: with `n_ubatch` of at least 192 (the default is
-512), their recurrent state is allocated in the shared memory like the cache, and the layers of a batch of 192 tokens or more
-run on the GPU, recurrent operations included (the small copies that keep each sequence's recurrent state stay on the CPU);
-smaller batches and single tokens run on the CPU, as without a GPU. On the test phone, with OpenCL, the GPU was slower for
-these models at 128 tokens and faster from 192; the Vulkan hybrid also takes them but was slower than the CPU alone for
-LFM2-350M. The expert matmuls of MoE layers do not count: experts of types the GPU does not take run on the CPU inside each
-offloaded layer, which on the test phone was about as fast as the CPU alone.
+used, and the context runs on the CPU. LFM2, LFM3 and Qwen3.5 are the exceptions: with `n_ubatch` of at least 192 (LFM3: 128; the
+default is 512), their recurrent state is allocated in the shared memory like the cache, and the layers of a batch of 192
+tokens or more (LFM3: 128) run on the GPU, recurrent operations included (the small copies that keep each sequence's recurrent
+state stay on the CPU); smaller batches and single tokens run on the CPU, as without a GPU. On the test phone, with OpenCL, the
+GPU was slower for LFM2 and Qwen3.5 at 128 tokens and faster from 192, and faster for LFM3-1.7B from 128; the Vulkan hybrid
+also takes them but was slower than the CPU alone for LFM2-350M. The expert matmuls of MoE layers do not count: experts of
+types the GPU does not take run on the CPU inside each offloaded layer, which on the test phone was about as fast as the CPU
+alone.
 
 What to expect: the work of long prompts moves from the CPU cores to the GPU, at the price of more memory in use than a CPU-only
 context and of different results. On the test phone the OpenCL mode processes prompts much faster than the CPU and the

@@ -174,11 +174,12 @@ the GPU and single tokens on the CPU, with one model and one context:
   whose small float weight is in the host buffer type, runs on the GPU with them, so a MoE layer is not cut either.
 - llama.cpp uses the device this way only for a model whose layer weights it reads nearly all (90% by size); otherwise the
   layers would be cut between the CPU and the GPU.
-- Models with recurrent layers stay on the CPU (their convolution and scan operations would cut every layer), except LFM2
-  and Qwen3.5 (not their MoE versions): when `n_ubatch` is at least 192, the recurrent state of their CPU layers is
-  allocated in the host buffer type like the cache, their short convolutions go where the matmuls around them go, and
-  no operation of a batch of fewer than 192 tokens is offloaded (on Mali-G715 their layer chain is slower on the GPU
-  below that). The layers of a batch of 192 tokens or more then run on the GPU, recurrent operations and attention
+- Models with recurrent layers stay on the CPU (their convolution and scan operations would cut every layer), except LFM2,
+  LFM3 and Qwen3.5 (not their MoE versions): when `n_ubatch` is at least 192 (LFM3: 128), the recurrent state of their CPU
+  layers is allocated in the host buffer type like the cache, their short convolutions go where the matmuls around them go,
+  and no operation of a batch of fewer than 192 tokens (LFM3: 128) is offloaded (on Mali-G715 the layer chain of LFM2 and
+  Qwen3.5 is slower on the GPU below that; that of LFM3-1.7B was already faster at 128 tokens, the smallest batch the
+  backend takes). The layers of a batch of at least that size then run on the GPU, recurrent operations and attention
   included; the small copies that keep each sequence's recurrent state stay on the CPU. Smaller batches and single
   tokens run on the CPU as without the GPU. With a smaller `n_ubatch` the log says so and the context runs on the CPU.
 - The host buffers a graph uses are unmapped while it runs and mapped again when it ends, as the OpenCL specification requires

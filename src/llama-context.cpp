@@ -195,11 +195,14 @@ static float op_offload_share(const llama_model & model, ggml_backend_dev_t dev,
 // The prompt batch from which a device that reads CPU buffers in place takes the layers of a model with recurrent layers in the
 // hybrid mode, with their state in its host buffer and their convolutions following the matmuls; 0: the recurrent layers stay
 // on the CPU, and with them the whole model (their ops would cut every layer into splits). Below it the chain of a layer is
-// slower on the device than on the CPU (measured on Mali-G715 with LFM2-350M: slower at 128 tokens, faster from 192).
+// slower on the device than on the CPU (measured on Mali-G715 with LFM2-350M: slower at 128 tokens, faster from 192; with
+// LFM3-1.7B already faster at 128, the smallest batch the OpenCL backend takes).
 static uint32_t op_offload_recurrent_min_batch(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_LFM2:
             return 192;
+        case LLM_ARCH_LFM3:
+            return 128;
         case LLM_ARCH_QWEN35:
             return 192;
         default:
