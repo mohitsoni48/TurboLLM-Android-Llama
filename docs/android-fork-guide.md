@@ -300,7 +300,7 @@ The mode is the app's choice; llama picks the device.
 | results exactly as upstream, lowest memory | CPU |
 | fastest prompts with generation as fast as the CPU, one copy of the weights (Mali) | OpenCL hybrid: the OpenCL device in `devices`, `n_gpu_layers = 0`, `op_offload` |
 | the same with less memory for long contexts and faster generation in them | the OpenCL hybrid with the 8-bit cache |
-| CPU cores free during prompts and generation | all layers on the GPU (`n_gpu_layers`) |
+| fastest generation for models from about 1B parameters, least energy per token, CPU cores free (Mali) | all layers on the GPU (`n_gpu_layers`) |
 | a GPU that cannot share memory with the CPU | two contexts (section 4.4) |
 
 **The device.** When the app names none (`llama_model_params.devices` is `NULL`), llama takes the first GPU it finds: devices that
@@ -341,9 +341,16 @@ run on the CPU never keeps its weights in the driver's memory. Generation with a
 CPU (section 4); measured on the test phone, a policy by the GPU (`ggml_backend_dev_description`) and its backend
 (`ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))`, `"OpenCL"` or `"Vulkan"`):
 
-- Mali on OpenCL: the hybrid;
+- Mali on OpenCL: all layers on the GPU for models from about 1B parameters, the hybrid for smaller ones and for MoE models;
 - Adreno on OpenCL: measure all layers on the GPU against the CPU on the target phones;
 - any other GPU or backend: the CPU.
+
+**Heat and battery.** On the test phone, generation with all layers on the GPU (OpenCL) took less energy per token than
+generation on the CPU, which the hybrid also uses, and drew less power. The OpenCL backend runs at low priority on the GPU
+(section 4.3), so the app and the system keep drawing smoothly while a model runs. An app that wants the phone cooler during
+long answers can generate slower than the GPU can: wait between `llama_decode` calls up to a target rate. A moderate cut of
+the rate lowered the power in proportion, at the same energy per token; a large cut cost more energy per token. Measure the
+rate on the target phones. Pacing does not change results.
 
 ### 4.6 Memory of a context on the GPU
 
