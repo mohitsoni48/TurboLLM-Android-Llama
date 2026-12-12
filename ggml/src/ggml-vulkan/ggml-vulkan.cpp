@@ -3936,7 +3936,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
         rm_stdq_int = 2;
-    } else if (device->vendor_id == VK_VENDOR_ID_ARM) {
+    } else if (device->vendor_id == VK_VENDOR_ID_ARM && ggml_vk_mali_fast_paths()) {
         rm_stdq_int = 4;
     }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
@@ -6345,7 +6345,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             // Arm GPUs have 64 registers per thread and spill above that (Arm GPU Best Practices): the large tile of the
             // float matmul shader keeps 128 accumulators per thread, the medium one 32. The int shader's large tile has
             // Mali values of its own (4 outputs per thread) and stays.
-            if (device->vendor_id == VK_VENDOR_ID_ARM) {
+            if (device->vendor_id == VK_VENDOR_ID_ARM && ggml_vk_mali_fast_paths()) {
                 device->mul_mat_l[i]    = false;
                 device->mul_mat_id_l[i] = false;
             }
