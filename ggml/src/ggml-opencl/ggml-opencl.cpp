@@ -303,15 +303,15 @@ static bool ggml_cl_pin_current(cpu_set_t * prev_out) {
     return true;
 }
 
-// Restore the caller's affinity before other backends run.
+// Restore the caller's affinity before other backends run, unless keep is set.
 struct ggml_cl_pin_self {
     cpu_set_t prev;
-    bool      pinned = false;
+    bool      restore = false;
 
-    ggml_cl_pin_self() { pinned = ggml_cl_pin_current(&prev); }
+    explicit ggml_cl_pin_self(bool keep = false) { restore = ggml_cl_pin_current(&prev) && !keep; }
 
     ~ggml_cl_pin_self() {
-        if (pinned) {
+        if (restore) {
             sched_setaffinity(0, sizeof(prev), &prev);
         }
     }
@@ -322,7 +322,7 @@ struct ggml_cl_pin_self {
 // Non-trivial constructor, so the scoped local is not flagged by -Wunused-variable (an error under
 // GGML_FATAL_WARNINGS).
 struct ggml_cl_pin_self {
-    ggml_cl_pin_self() {}
+    explicit ggml_cl_pin_self(bool keep = false) { GGML_UNUSED(keep); }
 };
 
 #endif // __linux__
@@ -2730,7 +2730,13 @@ static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend
 
 // a graph that uses host memory returns when it has finished, with the memory mapped for the CPU again
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+#if defined(__ANDROID__)
+    // the thread keeps the fast cores: between graphs it samples and enqueues the next graph, and Android moves a thread
+    // that mostly waits for the GPU to slow cores
+    ggml_cl_pin_self pin(true);
+#else
     ggml_cl_pin_self pin;
+#endif
 
     const std::vector<ggml_cl_host_alloc *> unmapped = ggml_cl_host_unmap_graph(cgraph);
     ggml_cl_uploads uploads;

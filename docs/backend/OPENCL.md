@@ -278,6 +278,11 @@ else on the GPU its work runs as fast (Mali-G715: a 60 Hz drawing load next to g
 default priority and none at low, with the same generation speed). `GGML_OPENCL_QUEUE_PRIORITY` selects `low` (the
 default), `medium`, `high` or `default` (no hint: the driver's default, as upstream). Results do not change.
 
+On Android the thread that computes a graph stays on the fast cores after the graph instead of getting its previous affinity
+back: there it samples and enqueues the next graph, where Android would move a thread that mostly waits for the GPU to the
+slow cores. The backend only narrows the affinity of the thread, so an affinity that the app sets stays in force.
+`GGML_OPENCL_PIN_DRIVER_CORES=0` turns the pinning off.
+
 ## Program Binary Cache
 
 Compiled `cl_program` binaries are cached on disk, so subsequent runs skip the expensive

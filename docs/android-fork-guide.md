@@ -241,6 +241,13 @@ the GPU, it runs as fast. On the test phone a load that draws at 60 Hz missed fr
 priority and none at low priority, with generation as fast. While the app draws a lot itself, generation can be slower.
 `GGML_OPENCL_QUEUE_PRIORITY=default` leaves the priority to the driver.
 
+The thread that runs a graph on the OpenCL backend stays on the fast cores of the CPU after the graph (upstream pins it there
+only while it enqueues the graph). Between graphs that thread samples the next token and enqueues the next graph, and Android
+moves a thread that mostly waits for the GPU to the slow cores, where this work takes longer: on the test phone single-token
+generation through `llama-server` was then slower than through `llama-completion`. An affinity that the app sets for the
+thread stays in force: the backend only narrows it to the fast cores within it. `GGML_OPENCL_PIN_DRIVER_CORES=0` turns the
+pinning off. Results do not change.
+
 Prompts run faster with `n_ubatch = 1024` than with the default 512, also when the OpenCL device takes the prompt batches of
 the hybrid of section 4.2 (`n_batch` at least as large, and prompts passed to `llama_decode` in pieces of that size): the
 weight matmuls run as fewer, wider launches, which fill the GPU better, and the weights are expanded to half precision once
