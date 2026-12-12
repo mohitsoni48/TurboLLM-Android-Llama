@@ -23,8 +23,7 @@ set(GGML_OPENCL_SOURCES
     ops.h
     repack.cpp
     unpack.cpp
-    ops/nop.cpp
-    ops/unary-ext.cpp
+    ops/unary_ext.cpp
     ops/get_rows.cpp
     ops/set_rows.cpp
     ops/add.cpp
@@ -70,12 +69,6 @@ set(GGML_OPENCL_SOURCES
     ops/mul_mat_id.cpp
     ops/scale.cpp
     ops/cpy.cpp
-    ops/dup.cpp
-    ops/cont.cpp
-    ops/reshape.cpp
-    ops/view.cpp
-    ops/permute.cpp
-    ops/transpose.cpp
     ops/set.cpp
     ops/diag.cpp
     ops/soft_max.cpp
