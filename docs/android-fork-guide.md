@@ -381,6 +381,8 @@ in this fork:
   of the prompt time, most of it the driver's commit of the new memory, which the first prompt after loading pays in full.
   `LLAMA_KV_GROW=0` gives the cache its full size at once instead (the time moves to the context creation), for an app that will
   fill the context or wants its first prompt as fast as later ones.
+  When the memory for the larger cache cannot be allocated, the cache keeps its size and contents and the `llama_decode` that
+  needed the space returns 1, as for a full cache of fixed size; the app can then shorten the context and continue.
 - OpenCL kernels are built when they are first used, not all at start; with the program cache (section 4.3), a later
   start does not create the kernels the backend only asks about either. On Mali every kernel object holds GPU memory.
 - Set `n_outputs_max = 1` if the app reads the logits of one token per step (section 3).

@@ -370,8 +370,11 @@ private:
     uint32_t size_max  = 0;
     uint32_t size_init = 0;
 
-    // new tensors with size_new cells, the rows in use copied over
-    void resize_storage(uint32_t size_new);
+    // new tensors with size_new cells, the rows in use copied over; false, with the cache unchanged, if a buffer cannot be allocated
+    bool resize_storage(uint32_t size_new);
+
+    // one layer of resize_storage, from size_cur to size_new cells; false, with the layer unchanged, if its buffer cannot be allocated
+    bool resize_layer(kv_layer & layer, uint32_t size_cur, uint32_t size_new, uint32_t n_keep);
 
     // make the cache hold at least n_cells; false if it cannot get larger
     bool grow(uint32_t n_cells);
