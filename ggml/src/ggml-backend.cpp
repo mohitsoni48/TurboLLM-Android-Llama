@@ -29,7 +29,7 @@
 #include <sys/sysctl.h>
 #endif
 
-#ifdef __linux__
+#ifdef __ANDROID__
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -3209,7 +3209,7 @@ static void ggml_backend_cpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t 
 // so a large cleared buffer (e.g. the KV cache of a long context) takes memory only where it has been written
 static void ggml_backend_cpu_buffer_clear_owned(ggml_backend_buffer_t buffer, uint8_t value) {
     GGML_ASSERT(buffer);
-#if defined(__linux__) && !defined(GGML_USE_CPU_HBM)
+#if defined(__ANDROID__) && !defined(GGML_USE_CPU_HBM)
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
     if (value == 0 && buffer->size >= 64*page) {
         uint8_t * data  = (uint8_t *) buffer->context;

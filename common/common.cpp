@@ -59,7 +59,7 @@
 #include <pwd.h>
 #endif
 
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && defined(__ANDROID__)
 #include <sched.h>
 #endif
 
@@ -223,7 +223,7 @@ int32_t common_cpu_get_num_math() {
             }
         }
     }
-#elif defined(__aarch64__) && defined(__linux__)
+#elif defined(__aarch64__) && defined(__ANDROID__)
     // skip the slowest core class if it is at most half as fast as the fastest core and at least 3 faster cores remain
     cpu_set_t affinity;
     if (!sched_getaffinity(0, sizeof(affinity), &affinity)) {

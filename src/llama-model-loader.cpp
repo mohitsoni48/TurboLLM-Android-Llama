@@ -1950,7 +1950,12 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
                 mmaps_used_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
             } else {
-                if (use_mmap && !lmlocks) {
+#if defined(__ANDROID__)
+                const bool read_ahead = use_mmap && !lmlocks;
+#else
+                const bool read_ahead = false;
+#endif
+                if (read_ahead) {
                     if (prefetched != cur) {
                         prefetch_weight(cur);
                     }
@@ -2101,6 +2106,7 @@ bool llama_model_loader::load_all_data(
                 // tensors copied to another buffer (repacked or offloaded weights) also lie between the mapped ones
                 auto & used = mmaps_used_ranges.at(idx);
                 std::sort(used.begin(), used.end());
+#if defined(__ANDROID__)
                 size_t pos = mmap_used.first;
                 for (const auto & range : used) {
                     if (range.first > pos) {
@@ -2108,6 +2114,7 @@ bool llama_model_loader::load_all_data(
                     }
                     pos = std::max(pos, range.second);
                 }
+#endif
                 // a weight that is both mapped and copied (an embedding matrix that is also the repacked output matrix) was read
                 // in full for the copy: drop those pages, the mapped tensor reads back only what it uses
                 if (!lmlocks) {

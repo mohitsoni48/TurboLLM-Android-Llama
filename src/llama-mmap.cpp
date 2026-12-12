@@ -773,6 +773,7 @@ struct llama_mmap::impl {
     }
 
     void drop_fragment(size_t first, size_t last) {
+#if defined(__ANDROID__)
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
         if (last > first) {
@@ -781,6 +782,11 @@ struct llama_mmap::impl {
                 LLAMA_LOG_DEBUG("madvise(MADV_DONTNEED) failed: %s\n", strerror(errno));
             }
         }
+#else
+        // a desktop keeps the page cache, as upstream
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+#endif
     }
 
     void unmap_fragment(size_t first, size_t last) {

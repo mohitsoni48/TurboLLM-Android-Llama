@@ -3569,7 +3569,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+#if defined(__ANDROID__)
+        // waking all threads costs more than a small op on a phone
         const bool serial = params.nth > 1 && ggml_cpu_node_is_serial(node);
+#else
+        const bool serial = false;
+#endif
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute

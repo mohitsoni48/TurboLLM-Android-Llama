@@ -1877,7 +1877,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // resident next to the copy on the device. Here the loader releases every range it has copied (see load_all_data), so the
     // file stays mapped where that is possible: the weights that remain on the CPU, such as the token embeddings, then cost
     // only the pages that are used, instead of being read into anonymous memory.
-#if defined(__linux__)
+#if defined(__ANDROID__)
     const bool mapping_releases_copied_ranges = true;
 #else
     const bool mapping_releases_copied_ranges = false;
@@ -2096,7 +2096,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             (mapped ? bytes_mapped : bytes_copied) += ggml_nbytes(t);
         }
     }
+#if defined(__ANDROID__)
     const bool prefetch_file = repack_host_buft == nullptr && !ml.no_alloc && bytes_copied <= bytes_mapped;
+#else
+    // a desktop has the memory for the whole file: read it in first, as upstream
+    const bool prefetch_file = true;
+    GGML_UNUSED(bytes_mapped);
+    GGML_UNUSED(bytes_copied);
+#endif
     ml.init_mappings(prefetch_file, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2256,7 +2263,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-#if defined(__linux__)
+#if defined(__ANDROID__)
     // experts read from the mapped file: pages the kernel dropped are read again while generating, so the MoE layers read
     // the selected experts ahead while major page faults occur (an I/O hint, the results are the same)
     {

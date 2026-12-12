@@ -722,7 +722,11 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+#if defined(__ANDROID__)
         const bool flash_attn_was_auto = cparams.auto_fa;
+#else
+        const bool flash_attn_was_auto = false;
+#endif
 
         sched_reserve();
 

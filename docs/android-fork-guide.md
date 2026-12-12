@@ -4,6 +4,10 @@ This fork carries Android work on top of upstream llama.cpp: a faster CPU backen
 phones, mainly Arm Mali through OpenCL and Vulkan. This page is for people who put it into an app. Build instructions that are the
 same as upstream are in [android.md](android.md).
 
+On Windows, macOS and desktop Linux the fork's memory and scheduling changes are off: the model loader reads and keeps the file as
+upstream, the CPU backend runs every op on all threads, and the default thread count and the flash attention setting of the cache
+are upstream's. The faster CPU kernels (same results) and the GPU paths for Arm GPUs apply on every platform.
+
 ## 1. What you can rely on
 
 **Same results as upstream on the CPU.** For the same model, prompt, thread count and build options the fork computes the same
