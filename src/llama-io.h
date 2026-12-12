@@ -14,6 +14,9 @@ public:
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
+    // true if tensor data ends up in host memory or a file (false for a writer that only counts, or that keeps the data on the device)
+    virtual bool copies_to_host() const { return false; }
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 

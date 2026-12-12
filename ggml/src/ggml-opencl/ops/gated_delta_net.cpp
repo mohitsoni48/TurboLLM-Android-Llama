@@ -15,32 +15,19 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
     #endif
 
         const int gdn_sizes[4] = { 16, 32, 64, 128 };
-        const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+        const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 :
+                          ggml_cl_sg16_family(backend_ctx->gpu_family) ? 16 : -1;
         if (sg_size < 0) {
-            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and GPUs with 16-wide subgroups are supported.\n");
             exit(1);
         }
 
         for (int si = 0; si < 4; si++) {
             const int S_V = gdn_sizes[si];
 
-            // MUST match the dispatcher heuristic in ggml_cl_gated_delta_net exactly.
-            int lanes_per_column;
-            if (S_V >= 128) {
-                lanes_per_column = 8;
-            } else {
-                lanes_per_column = std::min(S_V, sg_size);
-            }
-
-            // Round LANES_PER_COLUMN down until it is:
-            //  * power-of-two
-            //  * divides both S_V and sg_size
-            while (lanes_per_column > 1 &&
-                    (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
-                    (S_V % lanes_per_column) != 0 ||
-                    (sg_size % lanes_per_column) != 0)) {
-                lanes_per_column >>= 1;
-            }
+            // the same layout as the dispatch in ggml_cl_gated_delta_net
+            int lanes_per_column, cpl_unused;
+            ggml_cl_gdn_layout(S_V, sg_size, false, &lanes_per_column, &cpl_unused);
 
             GGML_ASSERT(lanes_per_column >= 1);
             GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
@@ -49,14 +36,18 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
 
             const bool is_partial_reduce = (lanes_per_column != 1) && (lanes_per_column < sg_size);
             int use_qcom_shuffle = 0;
+            int use_khr_shuffle  = 0;
             if (is_partial_reduce) {
                 if (backend_ctx->has_qcom_subgroup_shuffle) {
                     use_qcom_shuffle = 1;
+                } else if (backend_ctx->has_khr_subgroup_shuffle) {
+                    use_khr_shuffle = 1;
                 }
             }
             for (int kda = 0; kda < 2; kda++) {
                 for (int tgpp = 0; tgpp < 2; tgpp++) {
-                    const int cpl = (tgpp == 0) ? 1 : 4;
+                    int lpc_unused, cpl;
+                    ggml_cl_gdn_layout(S_V, sg_size, tgpp == 1, &lpc_unused, &cpl);
                     const int spw  = (tgpp == 0) ? 1 : 1;
 
                     std::string opts = compile_opts;
@@ -66,6 +57,7 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
                     opts += " -DLANES_PER_COLUMN=" + std::to_string(lanes_per_column);
                     opts += " -DCOLS_PER_LANE_GROUP=" + std::to_string(cpl);
                     opts += " -DUSE_QCOM_SUBGROUP_SHUFFLE=" + std::to_string(use_qcom_shuffle);
+                    opts += " -DUSE_KHR_SUBGROUP_SHUFFLE=" + std::to_string(use_khr_shuffle);
 
                     // Since spw=1 is found to be optimal, SUBGROUPS_PER_WG > 1 code in
                     // the kernel is removed. If you want to experiment with spw > 1,
@@ -87,7 +79,7 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
     }
 }
 
-void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * state_dst) {
     GGML_ASSERT(dst);
     GGML_ASSERT(dst->extra);
 
@@ -143,8 +135,8 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     // subgroups_per_workgroup (spw) can be set to 1,2,4,8,16 for tg and 1,2,4 for pp
     // for S_v=128.
     // Empirically found that when spw=1, we get the best performance for both tg and pp
+    // (16-wide subgroups: a whole subgroup per column and cpl 2, see ggml_cl_gdn_layout)
     const int tgpp = (n_tokens == 1) ? 0 : 1;
-    const int cpl  = (tgpp == 0) ? 1 : 4;
     // spw needs adjustment when S_v != 128
     const int spw  = (tgpp == 0) ? 1 : 1;
 
@@ -274,36 +266,29 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_rep));
     }
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &K));
+    // the final state: the cache rows of a fused CPY (ggml_cl_gdn_cache_cpy), else the state part of dst
+    cl_mem   sout_mem = extra_dst->data_device;
+    cl_ulong off_sout = off_dst + (cl_ulong) s_off*sizeof(float);
+    if (state_dst != nullptr) {
+        ggml_cl_tensor_mem(state_dst, &sout_mem, &off_sout);
+    }
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &sout_mem));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_sout));
 
-    // Subgroup size is 64 for Adreno and 32 for Intel
-    const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+    // Subgroup size is 64 for Adreno, 32 for Intel and 16 for Mali
+    const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 :
+                          ggml_cl_sg16_family(backend_ctx->gpu_family) ? 16 : -1;
     if (sg_size < 0) {
-        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, Intel and GPUs with 16-wide subgroups are supported.\n");
         exit(1);
     }
 
-    // For the subgroup-shuffle kernel, we can safely prefer 8 lanes/column for S_v>=128
-    // For the subgroup-shuffle kernel:
-    //   S_v >= 128  -> prefer 8 lanes/column (good occupancy & register pressure tradeoff)
-    //   else        -> min(S_v, subgroup_size)
-    int lanes_per_column;
-    if ((int)S_v >= 128) {
-        lanes_per_column = 8;
-    } else {
-        lanes_per_column = std::min((int)S_v, sg_size);
-    }
+    // the same layout as the kernel builds in load_cl_kernels
+    int lanes_per_column, cpl;
+    ggml_cl_gdn_layout((int) S_v, sg_size, tgpp == 1, &lanes_per_column, &cpl);
 
     // Max workgroup size for Adreno 750 is 1024
     const int wg_size = sg_size * spw;
-
-    // Ensure lanes_per_column is a power-of-two and divides both S_v and subgroup_size.
-    // (Required for lane-group shuffle-xor reduction correctness.)
-    while (lanes_per_column > 1 &&
-            (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
-            (((int)S_v % lanes_per_column) != 0) ||
-            (sg_size % lanes_per_column) != 0)) {
-        lanes_per_column >>= 1;
-    }
     GGML_ASSERT(lanes_per_column >= 1);
     GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
     GGML_ASSERT(((int)S_v % lanes_per_column) == 0);

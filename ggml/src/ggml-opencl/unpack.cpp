@@ -551,6 +551,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset, size, data, 0, NULL, NULL));
@@ -1768,6 +1769,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         size_t local_work_size[] = { 64, 1, 1 };
 
         cl_event evt;
+        ggml_cl_clamp_local_size(backend_ctx->gpu_family, 3, global_work_size, local_work_size);
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));

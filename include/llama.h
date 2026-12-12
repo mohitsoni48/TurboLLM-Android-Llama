@@ -579,6 +579,14 @@ extern "C" {
     LLAMA_API bool llama_supports_gpu_offload(void);
     LLAMA_API bool llama_supports_rpc        (void);
 
+    // The first local GPU of the device list a model uses when llama_model_params.devices is NULL, with the default split
+    // mode (RPC servers come before it there), NULL if there is none; call it after the backends are loaded. An integrated
+    // GPU that OpenCL runs on its generic kernels (Arm Mali and other GPUs with 16-wide subgroups) is taken from OpenCL,
+    // also where Vulkan offers it too; otherwise the order is upstream's (GPUs first, then the integrated GPUs of the first
+    // backend). Name it in llama_model_params.devices for the hybrid (n_gpu_layers = 0 with op_offload): the OpenCL backend
+    // takes prompt batches only from a device the application named.
+    LLAMA_API ggml_backend_dev_t llama_default_gpu_device(void);
+
     // NOTE: After creating a llama_context, it is recommended to query the actual values using these functions
     //       In some cases the requested values via llama_context_params may differ from the actual values used by the context
     //       ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -1192,6 +1200,12 @@ extern "C" {
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
+
+    // The output heads of a draft context score the first n_vocab tokens only, and give the others -inf logits: the head is
+    // most of a draft step's work. BPE vocabularies are ordered by merge, so the first tokens are the frequent ones.
+    // The target scores all tokens, so outputs do not change. n_vocab is rounded up to a multiple of 256; 0 (the default)
+    // scores all tokens.
+    LLAMA_API void llama_set_draft_vocab(struct llama_context * ctx, int32_t n_vocab);
 
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);

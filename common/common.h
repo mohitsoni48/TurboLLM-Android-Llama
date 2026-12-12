@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    int32_t n_vocab = 0; // the draft scores the first n_vocab tokens of the vocabulary only (0 - all), see llama_set_draft_vocab()
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

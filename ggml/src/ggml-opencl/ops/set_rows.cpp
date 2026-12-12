@@ -28,6 +28,10 @@ void ggml_cl_load_kernels_set_rows(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->set_rows.kernel_set_rows_q4_0_i32     = clCreateKernel(prog, "kernel_set_rows_q4_0_i32",     &err), err));
         CL_CHECK((backend_ctx->set_rows.kernel_set_rows_q4_0_soa_i64 = clCreateKernel(prog, "kernel_set_rows_q4_0_soa_i64", &err), err));
         CL_CHECK((backend_ctx->set_rows.kernel_set_rows_q4_0_soa_i32 = clCreateKernel(prog, "kernel_set_rows_q4_0_soa_i32", &err), err));
+        CL_CHECK((backend_ctx->kernel_cpy_q8_0[0] = clCreateKernel(prog, "kernel_cpy_f32_q8_0", &err), err));
+        CL_CHECK((backend_ctx->kernel_cpy_q8_0[1] = clCreateKernel(prog, "kernel_cpy_q8_0_f32", &err), err));
+        CL_CHECK((backend_ctx->kernel_cpy_q4_0[0] = clCreateKernel(prog, "kernel_cpy_f32_q4_0", &err), err));
+        CL_CHECK((backend_ctx->kernel_cpy_q4_0[1] = clCreateKernel(prog, "kernel_cpy_q4_0_f32", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }

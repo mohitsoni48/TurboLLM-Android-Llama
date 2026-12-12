@@ -1,82 +1,104 @@
 find_package(OpenCL REQUIRED)
 find_package(Python3 REQUIRED)
 
-set(TARGET_NAME ggml-opencl)
+# With the Adreno kernels the backend refuses other GPUs, so a plugin build (GGML_BACKEND_DL) also builds it without them as
+# ggml-opencl-generic. Each scores itself (ggml_backend_score): the generic variant GPUs that are not Adreno when no Adreno is
+# present, the plain ggml-opencl an Adreno. The loader tries the plain name when no variant scores.
+if (GGML_BACKEND_DL AND GGML_OPENCL_USE_ADRENO_KERNELS)
+    set(GGML_OPENCL_VARIANTS ON)
+    set(GGML_OPENCL_TARGETS             ggml-opencl ggml-opencl-generic)
+    set(GGML_OPENCL_ADRENO_TARGETS      ggml-opencl)
+    set(GGML_OPENCL_ADRENO_BIN_TARGETS  ggml-opencl)
+else ()
+    set(GGML_OPENCL_VARIANTS OFF)
+    set(GGML_OPENCL_TARGETS             ggml-opencl)
+    set(GGML_OPENCL_ADRENO_TARGETS      ggml-opencl)
+    set(GGML_OPENCL_ADRENO_BIN_TARGETS  ggml-opencl)
+endif ()
 
-ggml_add_backend_library(${TARGET_NAME}
-                         ggml-opencl.cpp
-                         cl-common.h
-                         cl-common.cpp
-                         ops.h
-                         repack.cpp
-                         unpack.cpp
-                         ops/unary_ext.cpp
-                         ops/get_rows.cpp
-                         ops/set_rows.cpp
-                         ops/add.cpp
-                         ops/add_id.cpp
-                         ops/mul.cpp
-                         ops/div.cpp
-                         ops/sub.cpp
-                         ops/sqr.cpp
-                         ops/sqrt.cpp
-                         ops/mean.cpp
-                         ops/ssm_conv.cpp
-                         ops/ssm_scan.cpp
-                         ops/gelu.cpp
-                         ops/silu.cpp
-                         ops/relu.cpp
-                         ops/sigmoid.cpp
-                         ops/tri.cpp
-                         ops/fill.cpp
-                         ops/arange.cpp
-                         ops/clamp.cpp
-                         ops/norm.cpp
-                         ops/rms_norm.cpp
-                         ops/group_norm.cpp
-                         ops/l2_norm.cpp
-                         ops/tanh.cpp
-                         ops/neg.cpp
-                         ops/exp.cpp
-                         ops/expm1.cpp
-                         ops/abs.cpp
-                         ops/xielu.cpp
-                         ops/softplus.cpp
-                         ops/repeat.cpp
-                         ops/pad.cpp
-                         ops/upscale.cpp
-                         ops/concat.cpp
-                         ops/timestep_embedding.cpp
-                         ops/flash_attn.cpp
-                         ops/mul_mat.cpp
-                         ops/mul_mat_adreno.cpp
-                         ops/conv_2d.cpp
-                         ops/conv_2d_dw.cpp
-                         ops/mul_mat_id.cpp
-                         ops/scale.cpp
-                         ops/cpy.cpp
-                         ops/set.cpp
-                         ops/diag.cpp
-                         ops/soft_max.cpp
-                         ops/rope.cpp
-                         ops/solve_tri.cpp
-                         ops/im2col.cpp
-                         ops/im2col_3d.cpp
-                         ops/argmax.cpp
-                         ops/lightning_indexer.cpp
-                         ops/top_k.cpp
-                         ops/top_k_mask.cpp
-                         ops/argsort.cpp
-                         ops/dsv4_hc.cpp
-                         ops/sum_rows.cpp
-                         ops/cumsum.cpp
-                         ops/glu.cpp
-                         ops/gated_delta_net.cpp
-                         cl-program-cache.cpp
-                         cl-program-cache.h
-                         ../../include/ggml-opencl.h)
-target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
-target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_INCLUDE_DIRS})
+set(GGML_OPENCL_SOURCES
+    ggml-opencl.cpp
+    cl-common.h
+    cl-common.cpp
+    ops.h
+    repack.cpp
+    unpack.cpp
+    ops/unary_ext.cpp
+    ops/get_rows.cpp
+    ops/set_rows.cpp
+    ops/add.cpp
+    ops/add_id.cpp
+    ops/mul.cpp
+    ops/div.cpp
+    ops/sub.cpp
+    ops/sqr.cpp
+    ops/sqrt.cpp
+    ops/mean.cpp
+    ops/ssm_conv.cpp
+    ops/ssm_scan.cpp
+    ops/gelu.cpp
+    ops/silu.cpp
+    ops/relu.cpp
+    ops/sigmoid.cpp
+    ops/tri.cpp
+    ops/fill.cpp
+    ops/arange.cpp
+    ops/clamp.cpp
+    ops/norm.cpp
+    ops/rms_norm.cpp
+    ops/group_norm.cpp
+    ops/l2_norm.cpp
+    ops/tanh.cpp
+    ops/neg.cpp
+    ops/exp.cpp
+    ops/expm1.cpp
+    ops/abs.cpp
+    ops/xielu.cpp
+    ops/softplus.cpp
+    ops/repeat.cpp
+    ops/pad.cpp
+    ops/upscale.cpp
+    ops/concat.cpp
+    ops/timestep_embedding.cpp
+    ops/flash_attn.cpp
+    ops/attn_prompt.cpp
+    ops/mul_mat.cpp
+    ops/mul_mat_adreno.cpp
+    ops/conv_2d.cpp
+    ops/conv_2d_dw.cpp
+    ops/mul_mat_id.cpp
+    ops/scale.cpp
+    ops/cpy.cpp
+    ops/set.cpp
+    ops/diag.cpp
+    ops/soft_max.cpp
+    ops/rope.cpp
+    ops/solve_tri.cpp
+    ops/im2col.cpp
+    ops/im2col_3d.cpp
+    ops/argmax.cpp
+    ops/lightning_indexer.cpp
+    ops/top_k.cpp
+    ops/top_k_mask.cpp
+    ops/argsort.cpp
+    ops/dsv4_hc.cpp
+    ops/sum_rows.cpp
+    ops/cumsum.cpp
+    ops/glu.cpp
+    ops/gated_delta_net.cpp
+    cl-program-cache.cpp
+    cl-program-cache.h
+    ../../include/ggml-opencl.h)
+
+foreach (TARGET_NAME ${GGML_OPENCL_TARGETS})
+    ggml_add_backend_library(${TARGET_NAME}
+                             ${GGML_OPENCL_SOURCES})
+    target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
+    target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_INCLUDE_DIRS})
+    if (GGML_OPENCL_VARIANTS)
+        target_compile_definitions(${TARGET_NAME} PRIVATE GGML_OPENCL_VARIANT)
+    endif ()
+endforeach ()
 
 if (GGML_OPENCL_PROFILING)
     message(STATUS "OpenCL profiling enabled (increases CPU overhead)")
@@ -88,7 +110,9 @@ add_compile_definitions(GGML_OPENCL_TARGET_VERSION=${GGML_OPENCL_TARGET_VERSION}
 
 if (GGML_OPENCL_USE_ADRENO_KERNELS)
     message(STATUS "OpenCL will use matmul kernels optimized for Adreno")
-    add_compile_definitions(GGML_OPENCL_USE_ADRENO_KERNELS)
+    foreach (TARGET_NAME ${GGML_OPENCL_ADRENO_TARGETS})
+        target_compile_definitions(${TARGET_NAME} PRIVATE GGML_OPENCL_USE_ADRENO_KERNELS)
+    endforeach ()
 endif ()
 
 if (GGML_OPENCL_EMBED_KERNELS)
@@ -97,13 +121,17 @@ if (GGML_OPENCL_EMBED_KERNELS)
     set(EMBED_KERNEL_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/embed_kernel.py")
     file(MAKE_DIRECTORY     "${CMAKE_CURRENT_BINARY_DIR}/autogenerated")
 
-    target_include_directories(${TARGET_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/autogenerated")
+    foreach (TARGET_NAME ${GGML_OPENCL_TARGETS})
+        target_include_directories(${TARGET_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/autogenerated")
+    endforeach ()
 endif ()
 
 if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
     message(STATUS "OpenCL will use precompiled binary kernels for Adreno (improved performance on some platforms)")
-    add_compile_definitions(GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
-    target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
+    foreach (TARGET_NAME ${GGML_OPENCL_ADRENO_BIN_TARGETS})
+        target_compile_definitions(${TARGET_NAME} PRIVATE GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
+        target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
+    endforeach ()
 endif ()
 
 # The library is only published for Windows on ARM64. A failed download is not
@@ -171,7 +199,9 @@ if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH 
             COMMAND ${CMAKE_COMMAND} -E make_directory "${ADRENO_BIN_KERNELS_OUTPUT_DIR}"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ADRENO_BIN_KERNELS_DLL}" "${ADRENO_BIN_KERNELS_OUTPUT_DIR}/adreno-opencl-kernels.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ADRENO_BIN_KERNELS_LICENSE}" "${ADRENO_BIN_KERNELS_OUTPUT_DIR}/LICENSE-adreno-opencl-kernels.txt")
-        add_dependencies(${TARGET_NAME} ggml-opencl-adreno-bin-kernels)
+        foreach (TARGET_NAME ${GGML_OPENCL_ADRENO_BIN_TARGETS})
+            add_dependencies(${TARGET_NAME} ggml-opencl-adreno-bin-kernels)
+        endforeach ()
         install(FILES "${ADRENO_BIN_KERNELS_DLL}" DESTINATION ${CMAKE_INSTALL_BINDIR})
         install(FILES "${ADRENO_BIN_KERNELS_LICENSE}" DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME LICENSE-adreno-opencl-kernels.txt)
     endif ()
@@ -192,7 +222,7 @@ function(ggml_opencl_add_kernel KNAME)
             COMMENT "Generate ${KERN_HDR}"
         )
 
-        target_sources(${TARGET_NAME} PRIVATE ${KERN_HDR})
+        set(GGML_OPENCL_KERNEL_HEADERS ${GGML_OPENCL_KERNEL_HEADERS} ${KERN_HDR} PARENT_SCOPE)
     else ()
         message(STATUS "opencl: adding kernel ${KNAME}")
         configure_file(${KERN_SRC} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${KNAME}.cl COPYONLY)
@@ -337,6 +367,10 @@ set(GGML_OPENCL_KERNELS
     mul_mm_id_f32_f32
     mul_mv_id_q8_0_f32
     mul_mv_id_q8_0_f32_flat
+    mul_mv_id_q4_1_f32_flat
+    mul_mv_id_q4_k_f32_flat
+    mul_mv_id_q5_k_f32_flat
+    mul_mv_id_q6_k_f32_flat
     mul_mv_id_mxfp4_f32
     mul_mv_id_mxfp4_f32_flat
     mul_mat_id_utils
@@ -393,6 +427,21 @@ set(GGML_OPENCL_KERNELS
     mul_mm_f16_f32_l4_lm
     mul_mm_q1_0_f32_l4_lm
     mul_mm_q4_0_f32_l4_lm
+    mul_mm_q8_1_mma
+    mul_mm_f16_f32_mma
+    mul_mm_f16_img
+    mul_mv_q4_0_f32_8x_flat_multi
+    mul_mv_q4_0_f32_sg16
+    mul_mv_q4_0_f32_ncol
+    mul_mv_q4_k_f32_ncol
+    mul_mv_q6_k_f32_ncol
+    mul_mv_q8_ncol
+    mul_mm_f32_f32_small
+    mul_mv_id_q4_0_f32_ncol
+    mul_mv_id_q4_k_f32_ncol
+    mul_mv_id_q6_k_f32_ncol
+    softmax_4_wg
+    attn_decode
     mul_mm_q4_1_f32_l4_lm
     mul_mm_q5_0_f32_l4_lm
     mul_mm_q5_1_f32_l4_lm
@@ -441,6 +490,10 @@ set(GGML_OPENCL_KERNELS
     rope
     scale
     set_rows
+    set_rows_vt
+    rms_norm_rows
+    qk_norm_rope
+    flash_attn_img
     sigmoid
     silu
     softmax_4_f32
@@ -506,3 +559,15 @@ endif ()
 foreach (K ${GGML_OPENCL_KERNELS})
     ggml_opencl_add_kernel(${K})
 endforeach()
+
+if (GGML_OPENCL_EMBED_KERNELS)
+    if (GGML_OPENCL_VARIANTS)
+        # one target generates the headers both variants include
+        add_custom_target(ggml-opencl-kernels DEPENDS ${GGML_OPENCL_KERNEL_HEADERS})
+        foreach (TARGET_NAME ${GGML_OPENCL_TARGETS})
+            add_dependencies(${TARGET_NAME} ggml-opencl-kernels)
+        endforeach ()
+    else ()
+        target_sources(ggml-opencl PRIVATE ${GGML_OPENCL_KERNEL_HEADERS})
+    endif ()
+endif ()

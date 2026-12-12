@@ -483,7 +483,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
     printf("                                                    (default: disabled)\n");
-    printf("  -nopo, --no-op-offload <0|1>                      (default: 0)\n");
+    printf("  -nopo, --no-op-offload <0|1>                      (default: %s)\n",
+           join(cmd_params_defaults.no_op_offload, ",").c_str());
     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
     printf("\n");
@@ -1286,6 +1287,11 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        // a prompt batch reads the logits of its last token only, a generation step those of its one token: reserve one
+        // output row instead of one per token of a batch (n_vocab floats each, allocated at once by a GPU backend)
+        if (!embeddings) {
+            cparams.n_outputs_max = 1;
+        }
 
         return cparams;
     }

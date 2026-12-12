@@ -152,6 +152,8 @@ void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, const gg
     }
     else if (backend_ctx->gpu_family == ADRENO) {
         nth = 64;
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+        nth = MIN(16, ne00);
     } else {
         GGML_ASSERT(false && "TODO: Unknown GPU");
     }
@@ -170,6 +172,24 @@ void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, const gg
         } else {
             kernel = backend_ctx->soft_max.kernel_soft_max;
         }
+    }
+
+    // prefill: a work-group keeps the row in registers, up to 8 float4 per work-item (SOFT_MAX_WG_N4)
+    bool use_wg = false;
+    if (backend_ctx->kernel_soft_max_4_wg != nullptr && ne00 % 4 == 0 && ne01 > 1) {
+        const int n4     = ne00/4;
+        const int max_wg = (int)backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_soft_max_4_wg);
+        const int nth_wg = MIN(MIN(256, max_wg), (CEIL_DIV(n4, 8) + 15)/16*16);
+        if (n4 <= nth_wg*8) {
+            kernel = backend_ctx->kernel_soft_max_4_wg;
+            nth    = nth_wg;
+            use_wg = true;
+        }
+    }
+    // f16 output asked for by ggml_cl_attn_soft_max_f16
+    if (use_wg && backend_ctx->soft_max_f16_dst == dst && backend_ctx->kernel_soft_max_4_wg_f16 != nullptr) {
+        kernel = backend_ctx->kernel_soft_max_4_wg_f16;
+        backend_ctx->soft_max_f16_dst = nullptr;
     }
 
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
@@ -197,6 +217,10 @@ void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, const gg
     CL_CHECK(clSetKernelArg(kernel, 22, sizeof(float),    &m0));
     CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),    &m1));
     CL_CHECK(clSetKernelArg(kernel, 24, sizeof(int),      &n_head_log2));
+    if (use_wg) {
+        const int mask_f16 = use_f16;
+        CL_CHECK(clSetKernelArg(kernel, 25, sizeof(int),  &mask_f16));
+    }
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};

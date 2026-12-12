@@ -4541,6 +4541,91 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_SCALE of q and of k, views of one row per token (the l2 norm of a gated delta net layer)
+struct test_gdn_l2_norm : public test_case {
+    const int64_t head_dim;
+    const int64_t n_head;
+    const int64_t n_tokens;
+
+    ggml_tensor * qn = nullptr;
+    ggml_tensor * kn = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_L2_NORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { qn, kn }; }
+
+    std::string vars() override { return VARS_TO_STR3(head_dim, n_head, n_tokens); }
+
+    test_gdn_l2_norm(int64_t head_dim = 128, int64_t n_head = 16, int64_t n_tokens = 1)
+        : head_dim(head_dim), n_head(n_head), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // q, k and v side by side in the row of a token
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*head_dim*n_head, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * q = ggml_view_3d(ctx, x, head_dim, n_head, n_tokens, head_dim*sizeof(float), x->nb[1], 0);
+        ggml_tensor * k = ggml_view_3d(ctx, x, head_dim, n_head, n_tokens, head_dim*sizeof(float), x->nb[1], head_dim*n_head*sizeof(float));
+
+        const float eps = 1e-6f;
+        const float s   = 1.0f/sqrtf((float) head_dim);
+        qn = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps), s);
+        ggml_set_name(qn, "qn");
+        kn = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps), s);
+        ggml_set_name(kn, "kn");
+
+        ggml_tensor * out = ggml_add(ctx, qn, kn);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GGML_OP_ADD of a row + GGML_UNARY_OP_SOFTPLUS + GGML_OP_MUL by a row (the gate of a gated delta net layer)
+struct test_gdn_gate : public test_case {
+    const int64_t n_head;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_GATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR2(n_head, n_tokens); }
+
+    test_gdn_gate(int64_t n_head = 16, int64_t n_tokens = 1) : n_head(n_head), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * alpha = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_tokens);
+        ggml_set_name(alpha, "alpha");
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_head);
+        ggml_set_name(dt, "dt");
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_head);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "alpha") == 0) {
+                init_tensor_uniform(t, -25.f, 25.f); // all the branches of softplus
+            } else if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -8.f, -0.01f);
+            } else {
+                init_tensor_uniform(t, -2.f, 2.f);
+            }
+        }
+    }
+};
+
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
     const ggml_type type;
@@ -10033,6 +10118,47 @@ struct test_mul_mat_add : public test_case {
     }
 };
 
+// mul_mat, the add of a residual, and the RMS_NORM + MUL of the sum, which a later add reads again (the residual stream
+// between two blocks of a transformer)
+struct test_mul_mat_add_norm : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    test_mul_mat_add_norm(ggml_type type_a, int64_t m, int64_t n, int64_t k)
+        : type_a(type_a), m(m), n(n), k(k) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, m, n, k);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ADD_NORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a,        k, m);
+        ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n);
+        ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+
+        ggml_tensor * sum = ggml_add(ctx, ggml_mul_mat(ctx, a, b), res);
+        ggml_tensor * y   = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-6f), w);
+        ggml_tensor * out = ggml_add(ctx, sum, y);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -12892,6 +13018,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 16, 4, 1, 1 }));
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_TANH, GGML_TYPE_F32, { 16, 4, 1, 1 }));
 
+    // gated delta net: the l2 norms of q and k, the gate
+    for (int64_t n_tokens : { 1, 3, 64 }) {
+        test_cases.emplace_back(new test_gdn_l2_norm(128, 16, n_tokens));
+        test_cases.emplace_back(new test_gdn_gate(16, n_tokens));
+    }
+    test_cases.emplace_back(new test_gdn_l2_norm(64, 3, 2));
+    test_cases.emplace_back(new test_gdn_l2_norm(4, 1, 1));
+    test_cases.emplace_back(new test_gdn_gate(32, 5));
+    test_cases.emplace_back(new test_gdn_gate(4, 1));
+
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_relu_sqr(type, { 128, 2, 2, 2 }));
@@ -14757,6 +14893,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
             test_cases.emplace_back(new test_mul_mat_add(type_a, 2048, n, 2048, MUL_MAT_ADD_B_INPLACE));
         }
+        // one token: a GEMV that adds the residual as it writes its rows (OpenCL, 16-wide family)
+        if (n == 2) {
+            for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+                test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, mode));
+                test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1024, 1, 3072, mode));
+            }
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 2048, 1, 2048, MUL_MAT_ADD_B_INPLACE));
+        }
         // the widest tiles with two src1 tiles, and src1 rows padded in memory
         for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 8192, n, 512,  {1, 1}, {1, 1}));
@@ -16556,6 +16700,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, glu_op, 1, 32, k,
                 false, 16, 8, false, false, true, false, {1, 1}));
         }
+    }
+
+    // one token: the q4_0 GEMV, the residual add and the next block's input norm (OpenCL 16-wide family: one launch)
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{1024, 1024}, {2048, 1024}, {1000, 3072}, {640, 256}}) {
+        for (int64_t n : {1, 2}) {
+            test_cases.emplace_back(new test_mul_mat_add_norm(GGML_TYPE_Q4_0, m, n, k));
+        }
+    }
+
+    // q5_K and q6_K matmuls large enough for the large tile (Vulkan on Mali: the wide q8_0 tile), partial tiles in m and n
+    for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 600, 333, 1024, {1, 1}, {1, 1}));
+    }
+
+    // one token, q4_0 gate and up of FFN sizes and an odd row count (OpenCL: one GEMV launch with the SwiGLU on the 16-wide family)
+    for (auto [n, k] : std::vector<std::pair<int64_t, int64_t>>{{3072, 1024}, {1001, 1024}, {1024, 3072}}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU, 1, n, k,
+            false, 16, 8, false, false, true, false, {1, 1}));
     }
 
     // Fused row-pair coverage: minimum rows, an even pair, and an odd tail.

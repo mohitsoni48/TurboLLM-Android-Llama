@@ -759,7 +759,6 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4;
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a;
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_act_vload4;
-    cl_kernel kernel_quant_a_q8_1;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_r1;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_kimg;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok;
@@ -984,7 +983,8 @@ void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor *
 void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_cl_timestep_embedding(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
-void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst);
+// state_dst: the cache rows the final state goes to when the CPY after the GDN is fused (ggml_cl_gdn_cache_cpy)
+void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * state_dst = nullptr);
 bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS

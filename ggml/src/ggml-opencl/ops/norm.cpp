@@ -107,6 +107,7 @@ void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor
     size_t sgs;
     if (backend_ctx->gpu_family == ADRENO) sgs = 64;
     else if (backend_ctx->gpu_family == INTEL) sgs = 32;
+    else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) sgs = 16;
     else GGML_ASSERT(false && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->norm.kernel_norm_mul_add;

@@ -24,6 +24,10 @@
     #endif
 #endif
 
+#if defined(__linux__)
+    #include <sys/resource.h>
+#endif
+
 #if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
     #ifndef NOMINMAX
@@ -768,6 +772,23 @@ struct llama_mmap::impl {
         }
     }
 
+    void drop_fragment(size_t first, size_t last) {
+#if defined(__ANDROID__)
+        int page_size = sysconf(_SC_PAGESIZE);
+        align_range(&first, &last, page_size);
+        if (last > first) {
+            // the mapping is a read-only view of the file, so nothing is lost
+            if (madvise((uint8_t *) addr + first, last - first, MADV_DONTNEED)) {
+                LLAMA_LOG_DEBUG("madvise(MADV_DONTNEED) failed: %s\n", strerror(errno));
+            }
+        }
+#else
+        // a desktop keeps the page cache, as upstream
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+#endif
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
@@ -863,6 +884,11 @@ struct llama_mmap::impl {
         }
     }
 
+    void drop_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -892,6 +918,11 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
+    void drop_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -912,6 +943,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::drop_fragment(size_t first, size_t last) { pimpl->drop_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
@@ -1062,6 +1094,57 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
+size_t llama_prefetch_missing(const void * addr, size_t size) {
+#if defined(__linux__)
+    static const long page_size = sysconf(_SC_PAGESIZE);
+    if (!addr || size == 0 || page_size <= 0) {
+        return 0;
+    }
+    const uintptr_t page  = (uintptr_t) page_size;
+    const uintptr_t first = (uintptr_t) addr / page * page;
+    const uintptr_t last  = ((uintptr_t) addr + size + page - 1) / page * page;
+    const size_t n = (last - first) / page;
+    thread_local std::vector<unsigned char> resident;
+    resident.resize(n);
+    if (mincore((void *) first, last - first, resident.data()) != 0) {
+        return 0;
+    }
+    // one MADV_WILLNEED reads at most one readahead window (see llama_prefetch), so runs are hinted 128 KiB at a time
+    const size_t step = std::max<size_t>(1, 128*1024 / page);
+    size_t hinted = 0;
+    for (size_t i = 0; i < n; ) {
+        if (resident[i] & 1) {
+            i++;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n && j - i < step && !(resident[j] & 1)) {
+            j++;
+        }
+        if (madvise((void *) (first + i*page), (j - i)*page, MADV_WILLNEED) != 0) {
+            break;
+        }
+        hinted += (j - i)*page;
+        i = j;
+    }
+    return hinted;
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+    return 0;
+#endif
+}
+
+long llama_major_faults() {
+#if defined(__linux__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return ru.ru_majflt;
+    }
+#endif
+    return -1;
+}
+
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
@@ -1126,11 +1209,21 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
+#if defined(__linux__)
+    // one MADV_WILLNEED reads at most one readahead window on Linux (force_page_cache_ra clamps it to
+    // max(io_pages, ra_pages), 128 KiB by default), so a longer range is hinted in steps of that size
+    const size_t step = std::max<size_t>(128*1024, page);
+#else
+    const size_t step = SIZE_MAX;
+#endif
     for (const auto & range : mr) {
-        // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+        for (size_t offs = 0; offs < range.size; offs += step) {
+            const size_t len = std::min(step, range.size - offs);
+            // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
+            if (madvise((char *) const_cast<void *>(range.addr) + offs, len, MADV_WILLNEED) != 0) {
+                LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
+                return;
+            }
         }
     }
 #endif

@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -159,6 +160,55 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
 };
+
+// The share of the layers' weight matmuls, by the size of the weights, that a device would take from the CPU for a batch of
+// n_batch tokens (see ggml_backend_dev_offload_op).
+static float op_offload_share(const llama_model & model, ggml_backend_dev_t dev, uint32_t n_batch) {
+    size_t total = 0;
+    size_t taken = 0;
+    for (const auto & [name, w] : model.tensors_by_name) {
+        if (name.rfind("blk.", 0) != 0 || ggml_n_dims(w) != 2 || w->buffer == nullptr) {
+            continue;
+        }
+        ggml_tensor x = {};
+        x.type = GGML_TYPE_F32;
+        x.ne[0] = w->ne[0]; x.ne[1] = n_batch; x.ne[2] = 1; x.ne[3] = 1;
+        x.nb[0] = sizeof(float); x.nb[1] = x.nb[0] * x.ne[0]; x.nb[2] = x.nb[1] * x.ne[1]; x.nb[3] = x.nb[2];
+        ggml_tensor mm = x;
+        mm.op = GGML_OP_MUL_MAT;
+        mm.ne[0] = w->ne[1];
+        mm.nb[1] = mm.nb[0] * mm.ne[0]; mm.nb[2] = mm.nb[1] * mm.ne[1]; mm.nb[3] = mm.nb[2];
+        mm.src[0] = w;
+        mm.src[1] = &x;
+        // the graph gives the matmul the scale of the weight, if the model has one
+        mm.src[2] = model.w_scales.get(w);
+
+        const size_t size = ggml_nbytes(w);
+        total += size;
+        if (ggml_backend_dev_supports_op(dev, &mm) && ggml_backend_dev_offload_op(dev, &mm)) {
+            taken += size;
+        }
+    }
+    return total > 0 ? (float) taken / total : 0.0f;
+}
+
+// The prompt batch from which a device that reads CPU buffers in place takes the layers of a model with recurrent layers in the
+// hybrid mode, with their state in its host buffer and their convolutions following the matmuls; 0: the recurrent layers stay
+// on the CPU, and with them the whole model (their ops would cut every layer into splits). Below it the chain of a layer is
+// slower on the device than on the CPU (measured on Mali-G715 with LFM2-350M: slower at 128 tokens, faster from 192; with
+// LFM3-1.7B already faster at 128, the smallest batch the OpenCL backend takes).
+static uint32_t op_offload_recurrent_min_batch(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_LFM2:
+            return 192;
+        case LLM_ARCH_LFM3:
+            return 128;
+        case LLM_ARCH_QWEN35:
+            return 192;
+        default:
+            return 0;
+    }
+}
 
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
@@ -330,7 +380,10 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // a context keeps at least one output row per sequence (output_reserve asserts it): a smaller limit (a tool that reads
+    // the logits of one token per batch) is raised to the number of sequences
+    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch :
+                            std::max(params.n_outputs_max, cparams.n_seq_max);
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -354,6 +407,7 @@ llama_context::llama_context(
     }
 
     cparams.op_offload     = params.op_offload;
+    cparams.op_offload_min_batch = 0;
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
@@ -456,14 +510,73 @@ llama_context::llama_context(
         }
     }
 
+    // A device that holds no layer can only take work through op_offload. Without it the context has no use for the
+    // device, and initialising its backend costs memory and time (the OpenCL backend loads all of its kernels).
+    bool devices_unused = model.n_gpu_layers() == 0 && !cparams.op_offload && !model.has_tensor_overrides() && cparams.ctx_other == nullptr;
+
     if (!hparams.vocab_only) {
         // GPU backends
+        bool devices_skipped = false;
         for (const auto & dev : model.devices) {
+            if (devices_unused) {
+                LLAMA_LOG_INFO("%s: not initialising %s: no layer is assigned to it and op_offload is off\n", __func__, ggml_backend_dev_name(dev.dev));
+                continue;
+            }
+            // A device that reads the CPU's weights only in its own host memory gets them there only when the application
+            // named it (dev_host_buffer_type, the OpenCL hybrid): with no layer on it, the default device list leaves it
+            // nothing to take.
+            if (model.n_gpu_layers() == 0 && !model.has_tensor_overrides() && cparams.ctx_other == nullptr &&
+                    cparams.moe_cache_size == 0 &&
+                    ggml_backend_dev_host_buffer_type(dev.dev) != nullptr && model.dev_host_buffer_type(dev.dev) == nullptr) {
+                LLAMA_LOG_INFO("%s: not initialising %s: it takes prompt batches (op_offload) only when the application names it "
+                               "in llama_model_params.devices (llama_default_gpu_device())\n", __func__, ggml_backend_dev_name(dev.dev));
+                devices_skipped = true;
+                continue;
+            }
             ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
             backends.emplace_back(backend);
+        }
+        // no device left to offload to: the cache and the scheduler then work as with op_offload off (the cache would
+        // otherwise still ask the skipped device what it reads, which starts its driver)
+        if (devices_skipped && backends.empty()) {
+            cparams.op_offload = false;
+            devices_unused     = true;
+        }
+
+        // With the layers on the CPU, a device that reads CPU buffers in place takes the weight matmuls of a prompt batch and
+        // with them the rest of the layer (op_offload). If it reads only a part of the model's weights (other types or
+        // layouts), or if the model has recurrent layers whose ops stay on the CPU, every layer goes back and forth between
+        // the two, which is slower than the CPU alone: the device is then not used. The layers of a model with a recurrent
+        // floor move whole, from batches of that many tokens.
+        if (cparams.op_offload && model.n_gpu_layers() == 0 && !backends.empty() && !model.has_tensor_overrides() && cparams.ctx_other == nullptr) {
+            ggml_backend_dev_t gpu = model.devices[0].dev;
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu);
+            auto borrows = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
+            if (borrows && borrows(gpu, nullptr)) {
+                const bool     recurrent = llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch);
+                const uint32_t floor     = recurrent ? op_offload_recurrent_min_batch(model.arch) : 0;
+                const bool     plain     = !recurrent || (floor > 0 && cparams.n_ubatch >= floor);
+                const float    share     = plain ? op_offload_share(model, gpu, cparams.n_ubatch) : 0.0f;
+                if (share < 0.9f) {
+                    if (plain) {
+                        LLAMA_LOG_INFO("%s: op_offload is not used: %s would take %.0f%% of the weight matmuls of a batch of %u tokens\n",
+                                __func__, ggml_backend_dev_name(gpu), 100.0f*share, cparams.n_ubatch);
+                    } else if (floor > 0) {
+                        LLAMA_LOG_INFO("%s: op_offload is not used: %s takes the layers of this model from batches of %u tokens (n_ubatch = %u)\n",
+                                __func__, ggml_backend_dev_name(gpu), floor, cparams.n_ubatch);
+                    } else {
+                        LLAMA_LOG_INFO("%s: op_offload is not used: the recurrent layers of the model stay on the CPU\n", __func__);
+                    }
+                    cparams.op_offload = false;
+                    devices_unused     = true;
+                    backends.clear();
+                } else {
+                    cparams.op_offload_min_batch = floor;
+                }
+            }
         }
 
         // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
@@ -553,10 +666,10 @@ llama_context::llama_context(
             auto * buft = ggml_backend_get_default_buffer_type(backend.get());
             auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
 
-            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
+            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty() && !devices_unused) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 const auto & dev = model.devices[0];
-                auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
+                auto * host_buft = model.dev_host_buffer_type(dev.dev);
                 if (host_buft) {
                     buft = host_buft;
                 }
@@ -609,7 +722,33 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+#if defined(__ANDROID__)
+        const bool flash_attn_was_auto = cparams.auto_fa;
+#else
+        const bool flash_attn_was_auto = false;
+#endif
+
         sched_reserve();
+
+        // "auto" assumed flash attention when the cache was created. If the device then turned out not to support it, the graph
+        // without flash attention wants V stored transposed and would copy the transposed view of V in every layer otherwise.
+        // Create the cache again in the layout of the resolved setting.
+        if (flash_attn_was_auto && !cparams.flash_attn && memory && cparams.ctx_other == nullptr) {
+            llama_memory_params params_mem = {
+                /*.type_k    =*/ params.type_k,
+                /*.type_v    =*/ params.type_v,
+                /*.swa_full  =*/ params.swa_full,
+                /*.ctx_type  =*/ cparams.ctx_type,
+                /*.mem_other =*/ nullptr,
+                /*.no_alloc  =*/ model.no_alloc(),
+            };
+
+            memory.reset();
+            memory.reset(model.create_memory(params_mem, cparams));
+
+            sched_need_reserve = true;
+            sched_reserve();
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -646,6 +785,10 @@ llama_context::~llama_context() {
             const size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
+                    __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
+            } else if (kv_storage_epoch_prev != kv_storage_epoch_reserve) {
+                // the buffers were sized for the cache as it was then, and followed it when it grew
+                LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB after the cache grew, %8.4f MiB were reserved\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
             } else {
                 LLAMA_LOG_WARN("%s: %10s compute buffer size of %8.4f MiB, does not match expectation of %8.4f MiB\n",
@@ -782,6 +925,7 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_op_offload_min_batch(sched.get(), cparams.op_offload_min_batch);
 
     sched_params_cur = params;
 }
@@ -922,6 +1066,7 @@ void llama_context::sched_reserve() {
         ggml_backend_buffer_type_t buft    = backend_buft[i];
         if (!model.no_alloc()) {
             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            kv_storage_epoch_reserve = llama_kv_cache_storage_epoch();
         }
         if (backend_buf_exp_size[i] > 1) {
             LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
@@ -1711,6 +1856,11 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_draft_vocab(int32_t n_vocab) {
+    // whole groups of rows for the interleaved weight layouts
+    cparams.n_vocab_draft = n_vocab > 0 ? GGML_PAD(n_vocab, 256) : 0;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1853,7 +2003,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    // a cache that grew has new tensors, which the previous graph does not point to
+    const uint64_t kv_storage_epoch = llama_kv_cache_storage_epoch();
+    const bool kv_storage_same = kv_storage_epoch == kv_storage_epoch_prev;
+    kv_storage_epoch_prev = kv_storage_epoch;
+
+    if (!graph_reuse_disable && gf_res_prev_active == res && kv_storage_same && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2752,7 +2907,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         auto * buft = ggml_backend_cpu_buffer_type();
         // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
         auto * output_dev = model.dev_output();
-        auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+        auto * output_dev_host_buft = output_dev ? model.dev_host_buffer_type(output_dev) : nullptr;
         if (output_dev_host_buft) {
             buft = output_dev_host_buft;
         }
@@ -3412,6 +3567,10 @@ public:
         buf_size -= size;
     }
 
+    bool copies_to_host() const override {
+        return true;
+    }
+
     size_t n_bytes() override {
         return size_written;
     }
@@ -3518,6 +3677,10 @@ public:
         temp_buffer.resize(size);
         ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
         write(temp_buffer.data(), temp_buffer.size());
+    }
+
+    bool copies_to_host() const override {
+        return true;
     }
 
     size_t n_bytes() override {
@@ -4824,6 +4987,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_draft_vocab(llama_context * ctx, int32_t n_vocab) {
+    ctx->set_draft_vocab(n_vocab);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

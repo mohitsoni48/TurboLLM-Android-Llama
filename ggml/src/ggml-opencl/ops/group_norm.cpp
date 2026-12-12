@@ -103,6 +103,8 @@ void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0, const 
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }

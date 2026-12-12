@@ -70,6 +70,11 @@ kernel void kernel_mul_mv_iq3_s_f32_flat(
         int ne1,
         int r2,
         int r3
+#ifdef GRID_IMG
+        // the grid as an image (one table entry per texel): lanes of a subgroup reading different entries of a table in
+        // constant memory are served one after the other on some GPUs (Mali); image reads go through the texture unit
+        , read_only image1d_t grid_img
+#endif
 ) {
     src1 = src1 + offset1;
     dst  = dst  + offsetd;
@@ -119,8 +124,13 @@ kernel void kernel_mul_mv_iq3_s_f32_flat(
             for (int l = 0; l < 4; ++l) {
                 uint i1 = (uint)qsb[2*l+0] | (((uint)qhb << (8-2*l)) & 256);
                 uint i2 = (uint)qsb[2*l+1] | (((uint)qhb << (7-2*l)) & 256);
+#ifdef GRID_IMG
+                uint g1 = read_imageui(grid_img, (int) i1).x;
+                uint g2 = read_imageui(grid_img, (int) i2).x;
+#else
                 uint g1 = iq3_s_grid[i1];
                 uint g2 = iq3_s_grid[i2];
+#endif
                 uchar sg = sgb[l];
                 for (int j = 0; j < 4; ++j) {
                     acc += yl[8*l+j+0] * (float)((g1 >> (8*j)) & 0xFF) * ((sg & (1 << j))     ? -1.f : 1.f);

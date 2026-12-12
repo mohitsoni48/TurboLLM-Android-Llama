@@ -18,6 +18,7 @@
 #include "ggml.h"
 
 #include "cl-program-cache.h"
+#include "ggml-alloc.h"
 #include "ops.h"
 
 #ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
@@ -31,13 +32,28 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
     size_t     * out_size
 );
 
+#include <CL/cl.h>
+
+// the environment, for the key of the self-check outcomes
+#if defined(_WIN32)
+#include <stdlib.h>
+#define GGML_CL_ENVIRON _environ
+#else
+#include <unistd.h>
+#define GGML_CL_ENVIRON environ
+#endif
+
 #include <inttypes.h>
 #include <string.h>
 
+#include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include <functional>
 #include <string>
 #include <cmath>
 #include <map>
@@ -55,6 +71,41 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #define ROUND_UP(M, N) (CEIL_DIV(M, N) * (N))
 
 #define UNUSED(x) (void)(x)
+
+//------------------------------------------------------------------------------
+// Kernels on demand
+//------------------------------------------------------------------------------
+// The backend has several hundred kernels and a model uses a few dozen of them. Creating a kernel is not free: on Arm Mali
+// the memory of the driver grows by more than 200 MB when all of them exist. So a program that must compile (the default
+// of build_program_from_source) is only recorded when the backend starts. It is built, together with the kernel asked
+// for, the first time one of its kernels is used. Until then the backend holds placeholders in place of the cl_program
+// and the cl_kernel. Every OpenCL call of this file that takes a kernel or a program goes through the wrappers below,
+// which put the real object in. A program whose build decides a path is built at start, but its kernels are created on
+// first use too, and the work-group and subgroup sizes the backend asks about at start are kept in a file next to the
+// program cache (ggml_cl_kernel_query), so a later start creates only the kernels the model uses: on Mali every kernel
+// object holds GPU memory. GGML_OPENCL_EAGER_KERNELS=1 builds everything at start, as before.
+cl_kernel ggml_cl_kernel_real(cl_kernel k);
+cl_kernel ggml_cl_lazy_create_kernel(cl_program p, const char * name, cl_int * err);
+cl_int    ggml_cl_lazy_release_kernel(cl_kernel k);
+cl_int    ggml_cl_lazy_release_program(cl_program p);
+
+// a name in parentheses is not expanded again, so these reach the functions of the driver
+#define clSetKernelArg(k, ...)            (clSetKernelArg)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#define clEnqueueNDRangeKernel(q, k, ...) (clEnqueueNDRangeKernel)(q, ggml_cl_kernel_real(k), __VA_ARGS__)
+cl_int ggml_cl_kernel_wg_info(cl_kernel k, cl_device_id dev, cl_kernel_work_group_info param, size_t size, void * value,
+                              size_t * ret);
+#define clGetKernelWorkGroupInfo(k, ...)  ggml_cl_kernel_wg_info(k, __VA_ARGS__)
+#if CL_TARGET_OPENCL_VERSION >= 210
+cl_int ggml_cl_kernel_sg_info(cl_kernel k, cl_device_id dev, cl_kernel_sub_group_info param, size_t in_size,
+                              const void * in, size_t size, void * value, size_t * ret);
+#define clGetKernelSubGroupInfo(k, ...)   ggml_cl_kernel_sg_info(k, __VA_ARGS__)
+#else
+#define clGetKernelSubGroupInfo(k, ...)   (clGetKernelSubGroupInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#endif
+#define clGetKernelInfo(k, ...)           (clGetKernelInfo)(ggml_cl_kernel_real(k), __VA_ARGS__)
+#define clCreateKernel(p, name, err)      ggml_cl_lazy_create_kernel(p, name, err)
+#define clReleaseKernel(k)                ggml_cl_lazy_release_kernel(k)
+#define clReleaseProgram(p)               ggml_cl_lazy_release_program(p)
 
 #define CL_CHECK(err)                                               \
     do {                                                            \
@@ -105,8 +156,79 @@ static inline fastdiv_vals init_fastdiv_values(uint64_t d_64) {
 enum GPU_FAMILY {
     ADRENO,
     INTEL,
+    MALI,
+    GENERIC,  // other GPUs that pass the capability checks: 16-wide subgroups, fp16, OpenCL 2.0+
     UNKNOWN,
 };
+
+// Mali and the other GPUs without vendor kernels here run the kernel variants for 16-wide subgroups
+static inline bool ggml_cl_sg16_family(GPU_FAMILY gpu_family) {
+    return gpu_family == GPU_FAMILY::MALI || gpu_family == GPU_FAMILY::GENERIC;
+}
+
+// blocks of 32 weights per work-item of the fp16 dequantize kernels (F16_DQ_NB of mul_mm_f16_img.cl), passed to the build and
+// used for the launch; measured on Mali-G715 (q3_K is slower with two)
+static int ggml_cl_f16_dq_nb(ggml_type type) {
+    return type == GGML_TYPE_Q3_K ? 1 : 2;
+}
+
+// the launch of a dequantize kernel of mul_mm_f16_img.cl for rows x k weights: 8 work-items (one per group of 4 inputs of a
+// block) per 4 rows, ggml_cl_f16_dq_nb blocks each
+static void ggml_cl_f16_dq_range(ggml_type type, int rows, int k, size_t global[2], size_t local[2]) {
+    global[0] = (size_t)((rows/4*8 + 63)/64)*64;
+    global[1] = (size_t)((k/32 + ggml_cl_f16_dq_nb(type) - 1)/ggml_cl_f16_dq_nb(type));
+    local[0]  = 64;
+    local[1]  = 1;
+}
+
+// Per-vendor choices among the generic paths.
+// - Mali: measured on Mali-G715 (fp16 image GEMM 1.3-2x the l4_lm / int8 paths at >= 32 tokens, FA kernels spill).
+// - Adreno: the fp16 matmul runs only for weight types where it beats the Qualcomm kernels when timed on the device
+//   (ggml_cl_choose_f16_matmul). ML Drift's Adreno choices (weights as textures, 8x2 work-groups, a block size picked
+//   by waves per compute unit: ml_drift/common/kernels/conv_generic.cc, GetKernelParamsAdreno) are not implemented,
+//   it uses the Mali geometry.
+// - Intel and other GPUs: unmeasured; fp16 image GEMM on like Mali, activations as image2d as ML Drift does for every
+//   mobile GPU (ml_drift/cl/environment.cc, GetFastestStorageType), FA kept on.
+// - The host buffer type (hybrid with the CPU, see ggml_cl_host_alloc) is measured on Mali only; on Adreno and Intel it
+//   would move the CPU's buffers into ALLOC_HOST_PTR memory with an unmeasured cost, so it stays off there.
+struct ggml_cl_vendor_params {
+    bool f16_img_gemm;  // prefill weight matmul in fp16 FMA with image activations (kernel_mul_mm_f16_img)
+    bool soft_max_wg;   // prefill soft_max with the row in registers (kernel_soft_max_4_wg)
+    bool flash_attn;    // report FLASH_ATTN_EXT as supported
+    bool host_buffer;   // offer the host buffer type on unified memory
+    bool finish_sync;   // wait for the queue by clFinish: on Mali a barrier and its event take a GPU round trip also when the queue is idle
+    bool async_input;   // the scheduler writes the host inputs of a split without waiting, then waits once (fast_async_host_input)
+    bool f16_img_tb4;   // the fp16 weight matmul with 4 tokens per work-item, 2 for GEMMs with few work-groups (measured on
+                        // Mali-G715); Adreno and Intel keep 2: their choice between it and their own matmuls was timed with 2
+    int  f16_img_min_n; // the smallest batch the fp16 weight matmul takes. Its cost hardly depends on the batch below 32 tokens
+                        // (every weight is expanded to fp16 and read in fp16), while the GEMVs below it cost about one token per
+                        // column: on Mali-G715 the two are level at 16-19 tokens (Qwen3-0.6B, Llama-3.2-1B, Q4_0 / Q4_K_M).
+                        // Adreno and Intel keep 32, the size their timing ran at.
+};
+
+static ggml_cl_vendor_params ggml_cl_vendor_params_for(GPU_FAMILY gpu_family) {
+    switch (gpu_family) {
+        case GPU_FAMILY::MALI:    return { true,  true,  false, true,  true,  true,  true,  20 };
+        case GPU_FAMILY::ADRENO:  return { true,  true,  true,  false, false, false, false, 32 };
+        case GPU_FAMILY::INTEL:   return { true,  true,  true,  false, false, false, false, 32 };
+        case GPU_FAMILY::GENERIC: return { true,  true,  false, true,  true,  true,  true,  20 };
+        default:                  return { false, false, true,  false, false, false, false, 32 };
+    }
+}
+
+// Releases *k and sets it to nullptr if the device cannot run it in work-groups of n work-items: the limit of a kernel
+// (CL_KERNEL_WORK_GROUP_SIZE) can be below the device's under register pressure, and a launch above it fails
+
+// Mali rejects a local size larger than the global size. The clamp gives the single partial work-group that non-uniform work-groups
+// give elsewhere (get_local_size() is the same either way), so it is applied on all GPUs of the generic kernels.
+static void ggml_cl_clamp_local_size(GPU_FAMILY gpu_family, cl_uint work_dim, const size_t * global_work_size, size_t * local_work_size) {
+    if (!ggml_cl_sg16_family(gpu_family) || local_work_size == nullptr) {
+        return;
+    }
+    for (cl_uint i = 0; i < work_dim; i++) {
+        local_work_size[i] = std::min(local_work_size[i], global_work_size[i]);
+    }
+}
 
 enum ADRENO_GPU_GEN {
     ADRENO_UNKNOWN,
@@ -265,6 +387,7 @@ struct ggml_backend_opencl_device_context {
 
     GPU_FAMILY     gpu_family = GPU_FAMILY::UNKNOWN;
     ADRENO_GPU_GEN adreno_gen = ADRENO_GPU_GEN::ADRENO_UNKNOWN;
+    bool           host_unified_memory = false;
 
     std::regex *opfilter = nullptr; // regex of ops to not claim
     std::string opfilter_str = ""; // regex string for opfilter
@@ -474,10 +597,24 @@ struct ggml_backend_opencl_context {
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
     bool has_khr_subgroup_shuffle = false;
+    bool has_khr_subgroup_clustered_reduce = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
+    bool has_integer_dot_s8   = false;       // cl_khr_integer_dot_product with accelerated signed 4x8-bit packed dot products
+    bool has_arm_matrix_multiply = false;
     bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
     bool disable_fusion;
+    bool disable_f16_matmul;  // GGML_OPENCL_DISABLE_F16_MATMUL: no kernel_mul_mm_f16_img for weight matmuls
+    bool disable_q8_ncol = false; // GGML_OPENCL_DISABLE_INT8_BATCH (and while the fp32 few-token kernels are checked): no kernel_mul_mv_*_q8_ncol
+    bool f16_matmul_type[GGML_TYPE_COUNT];  // weight types the fp16 matmul passed its self-check and timing for
+    std::atomic<bool> self_checked { false };  // set once the self-check has finished
+    bool self_check_running = false;            // guarded by g_cl_self_check_mutex
+    bool self_check_failed  = false;            // the generic kernels gave wrong results: the backend takes no operations
+    bool host_buffer    = false;     // the host buffer type is offered (unified memory, GGML_OPENCL_DISABLE_HOST_BUFFER not set)
+    bool host_offloaded = false;     // a matmul on weights in host memory was offloaded: host buffers are read in place from then on
+    bool f16_cpu_type[GGML_TYPE_COUNT] = {};  // weight types whose CPU layout passed the self-check of the fp16 matmul
+    bool cpu_layouts_checked = false;
+    int  self_check_failures = 0;               // self-checks that failed (no pass is recorded for this start)
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
@@ -810,6 +947,12 @@ struct ggml_backend_opencl_context {
                 return;
             }
         }
+        size_t local_clamped[3];
+        if (ggml_cl_sg16_family(gpu_family) && local_work_size != nullptr) {
+            std::copy(local_work_size, local_work_size + work_dim, local_clamped);
+            ggml_cl_clamp_local_size(gpu_family, work_dim, global_work_size, local_clamped);
+            local_work_size = local_clamped;
+        }
 #ifdef GGML_OPENCL_PROFILING
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -858,6 +1001,9 @@ struct ggml_backend_opencl_context {
             }
         }
 #endif
+        if (fai_img_q != nullptr) {
+            CL_CHECK(clReleaseMemObject(fai_img_q));
+        }
         for (cl_kernel kernel : {
                 mul_mat.kernel_gemv_f32_f32_mcr,
                 mul.kernel_mul_mat_scale,
@@ -906,6 +1052,11 @@ struct ggml_backend_opencl_context {
         if (iq2_s_grid_image) {
             CL_CHECK(clReleaseMemObject(iq2_s_grid_image));
         }
+        for (cl_mem img : { iq1_s_grid_img, iq2_xxs_grid_img, iq2_xs_grid_img, iq2_s_grid_img, iq3_xxs_grid_img, iq3_s_grid_img }) {
+            if (img) {
+                CL_CHECK(clReleaseMemObject(img));
+            }
+        }
     }
 
     void free() {
@@ -943,6 +1094,188 @@ struct ggml_backend_opencl_context {
 #endif
         }
     }
+
+    // ---- the fork's members ----
+    cl_kernel kernel_rms_norm_scale2 = nullptr;            // RMS_NORM + SCALE of one or two tensors (gated delta net q and k)
+    cl_kernel kernel_add_softplus_mul_row_f32_4 = nullptr; // ADD of a row + SOFTPLUS + MUL by a row (gated delta net gate)
+    cl_kernel kernel_silu_mul_f32_4 = nullptr;             // SILU + MUL by it
+    // CPY between f32 and q8_0 / q4_0 (in set_rows.cl, next to the quantizers), index: 0 to the quantized type, 1 from it
+    cl_kernel kernel_cpy_q8_0[2] = { nullptr, nullptr }, kernel_cpy_q4_0[2] = { nullptr, nullptr };
+    cl_kernel kernel_cpy_u32_flat = nullptr;     // byte copies of whole words (buffer cpy_tensor)
+    cl_kernel kernel_mul_mat_q4_0_f32_8x_flat_multi = nullptr;
+    cl_kernel kernel_mul_mat_q4_0_f32_sg16_multi = nullptr;  // 16-wide family: single-token q4_0 GEMVs
+    cl_kernel kernel_mul_mat_q4_0_f32_sg16_swiglu = nullptr; // the same, gate and up GEMVs with the SwiGLU after them
+    cl_kernel kernel_mul_mat_q4_0_f32_sg16_add_norm = nullptr; // the same, one GEMV + residual add + the RMS_NORM and MUL after it
+    cl_mem    gemv_norm_cnt = nullptr;                          // its work-group counter (0 between launches)
+    bool      disable_gemv_norm = false;                        // GGML_OPENCL_DISABLE_GEMV_NORM, or its self-check failed
+    int       q4_0_gemv_rows = 2;                              // rows per work-group of that kernel (2: fastest on Mali-G715)
+    // the grids of the iq types as images for their flat GEMV kernels (ggml_cl_grid_image; a kernel is built with
+    // GRID_IMG when its image exists)
+    cl_mem iq1_s_grid_img = nullptr, iq2_xxs_grid_img = nullptr, iq2_xs_grid_img = nullptr, iq2_s_grid_img = nullptr,
+           iq3_xxs_grid_img = nullptr, iq3_s_grid_img = nullptr;
+    cl_kernel kernel_mul_mv_q4_K_f32_flat_multi = nullptr;  // 16-wide family: several GEMVs on one input in one launch
+    cl_kernel kernel_mul_mv_q4_K_f32_flat_swiglu = nullptr; // the same, gate and up GEMVs with the SwiGLU after them
+    // 16-wide family: q4_0 / q4_K / q6_K weights times batches of a few tokens (mul_mv_q4_0_f32_ncol.cl and the q4_k, q6_k
+    // ones), one kernel per number of tokens a work-group takes, [n - 2] for 2, 3 and 4 (q4_K, q6_K: 2 and 3)
+    cl_kernel kernel_mul_mv_q4_0_f32_ncol[3] = { nullptr, nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q4_K_f32_ncol[3] = { nullptr, nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q6_K_f32_ncol[3] = { nullptr, nullptr, nullptr };
+    // batches of a few tokens on q4_0, q4_K, q5_K, q6_K and q8_0 weights with the tokens quantized to 8 bits (kernel_quantize_q8_32)
+    // and signed 8-bit dot products (mul_mv_q8_ncol.cl), where the device accelerates them; [0] 2 tokens per work-group, [1] 4
+    cl_kernel kernel_quantize_q8_32 = nullptr;
+    cl_kernel kernel_mul_mv_q4_0_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q4_K_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q5_K_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q6_K_q8_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_q8_0_q8_ncol[2] = { nullptr, nullptr };
+    // 16-wide family: f32 weights with few rows (MoE routers) times a batch (mul_mm_f32_f32_small.cl), [0] tiles of 2 rows x 2
+    // tokens per work-group, [1] 4 x 4
+    cl_kernel kernel_mul_mm_f32_f32_small[2] = { nullptr, nullptr };
+    // 16-wide family: MUL_MAT_ID of a few tokens per expert with q4_0, q4_K and q6_K experts (mul_mv_id_*_f32_ncol.cl), [n - 2]
+    // for n pairs per work-group: 2, 3 and 4 (q4_0), 2 and 3 (q4_K, q6_K)
+    cl_kernel kernel_mul_mv_id_q4_0_f32_ncol[3] = { nullptr, nullptr, nullptr };
+    cl_kernel kernel_mul_mv_id_q4_K_f32_ncol[2] = { nullptr, nullptr };
+    cl_kernel kernel_mul_mv_id_q6_K_f32_ncol[2] = { nullptr, nullptr };
+    // the same kernel with 1 and 2 rows per subgroup and one subgroup per work-group (sg16 family, ggml_cl_q6_K_rows)
+    cl_kernel kernel_mul_mv_q6_K_f32_flat_r1 = nullptr, kernel_mul_mv_q6_K_f32_flat_r2 = nullptr;
+    cl_kernel kernel_mul_mv_q8_0_f32_flat_r1 = nullptr; // one row per subgroup, few rows (16-wide path)
+    cl_kernel kernel_concat_b4_tr = nullptr;            // dim 0, transposed src1: 16 x 16 local-memory tile
+    cl_kernel kernel_ssm_conv_f32_f32_4_tile = nullptr; // 4-wide kernel, prompts: 16 channels x 64 tokens per work-group
+    cl_kernel kernel_ssm_conv_cat_dec = nullptr;        // one token: CONCAT + state CPY + SSM_CONV (+ SILU), ggml_cl_conv_dec
+    cl_kernel kernel_mul_mv_id_q4_1_f32_flat = nullptr;  // 16-wide kernel family only
+    cl_kernel kernel_mul_mv_id_q4_K_f32_flat = nullptr;  // 16-wide kernel family only
+    cl_kernel kernel_mul_mv_id_q5_K_f32_flat = nullptr;  // 16-wide kernel family only
+    cl_kernel kernel_mul_mv_id_q6_K_f32_flat = nullptr;  // 16-wide kernel family only
+    cl_kernel kernel_mul_mm_f16_f32_mma = nullptr;
+    cl_kernel kernel_soft_max_4_wg = nullptr;
+    cl_kernel kernel_attn_decode = nullptr;
+    // prompt attention paths (ggml_cl_attn_prompt_node), each with its switch
+    cl_kernel kernel_rms_norm_mul_rows = nullptr;   // rms_norm + mul, several rows per work-group
+    cl_kernel kernel_qk_norm_rope_f32 = nullptr;    // rms_norm + mul + rope, optionally into f16 cache rows
+    cl_kernel kernel_qkv_norm_rope_f32 = nullptr;   // one token: that of Q and of K and the V cache row, in one launch
+    cl_kernel kernel_set_rows_vt_check = nullptr;
+    cl_kernel kernel_set_rows_f16_vt = nullptr;     // set_rows of single values into the transposed f16 cache
+    cl_kernel kernel_soft_max_4_wg_f16 = nullptr;   // kernel_soft_max_4_wg with f16 output
+    cl_kernel kernel_mul_mm_f16_f16_mma = nullptr;  // kernel_mul_mm_f16_f32_mma with f16 src1
+    bool disable_norm_rows = false;        // GGML_OPENCL_DISABLE_NORM_ROWS
+    bool disable_qkv_post_fusion = false;  // GGML_OPENCL_DISABLE_QKV_POST_FUSION: the next two together
+    bool disable_qk_norm_rope = false;     // GGML_OPENCL_DISABLE_QK_NORM_ROPE
+    bool disable_kv_write_fusion = false;  // GGML_OPENCL_DISABLE_KV_WRITE_FUSION
+    bool disable_qkv_norm_rope = false;    // GGML_OPENCL_DISABLE_QKV_NORM_ROPE
+    bool disable_attn_strided = false;     // GGML_OPENCL_DISABLE_ATTN_STRIDED
+    bool disable_soft_max_f16 = false;     // GGML_OPENCL_DISABLE_SOFTMAX_F16
+    int  attn_debug = 0;                   // GGML_OPENCL_ATTN_DEBUG: 1 = the first uses of each path, 2 = all
+    bool attn_single_token = false;        // the norm paths also for one token (GGML_OPENCL_ATTN_SINGLE_TOKEN)
+    bool qk_norm_rope_rows = true;         // kernel_qk_norm_rope_f32 may write f16 cache rows (self-check)
+    bool attn_cont_copy = false;           // self-check: take the linear copy to the CONT also where it is not needed
+    ggml_cl_buffer vt_ok;                  // int: 1 when the indices tested last have the layout of the transposed cache
+    const ggml_tensor * vt_ok_idx = nullptr;         // index tensor tested for vt_ok in the current graph
+    int vt_ok_n = 0;
+    const ggml_tensor * soft_max_f16_dst = nullptr;  // soft_max node asked for f16 output, cleared by ggml_cl_soft_max when it does
+    cl_kernel kernel_mul_mm_q4_0_q8_1_mma = nullptr;
+    cl_kernel kernel_mul_mm_q4_1_q8_1_mma = nullptr;
+    cl_kernel kernel_mul_mm_q8_0_q8_1_mma = nullptr;
+    cl_kernel kernel_mul_mm_q4_K_q8_1_mma = nullptr;
+    cl_kernel kernel_mma_q4_K_scales = nullptr;
+    cl_kernel kernel_mma_q6_K_scales = nullptr;
+    // fp16 image GEMM for prefill weights (Mali): activations to an fp16 image, weights expanded to fp16 per GEMM
+    cl_kernel kernel_mul_mm_f16_img = nullptr;      // f16_img_tb tokens per work-item
+    cl_kernel kernel_mul_mm_f16_img_tb2 = nullptr;  // 2 tokens per work-item (same sums), for GEMMs with few work-groups
+    int       f16_img_tb = 2;
+    bool      has_arm_register_allocation = false;  // cl_arm_scheduling_controls with the register allocation control
+    bool      image_support = false;                // CL_DEVICE_IMAGE_SUPPORT
+    cl_kernel kernel_f16_act_to_image = nullptr;
+    cl_kernel kernel_f16_dequant_q4_0 = nullptr;
+    cl_kernel kernel_f16_dequant_q4_1 = nullptr;
+    cl_kernel kernel_f16_dequant_q5_0 = nullptr;
+    cl_kernel kernel_f16_dequant_q5_1 = nullptr;
+    cl_kernel kernel_f16_dequant_q5_K = nullptr;
+    cl_kernel kernel_f16_dequant_iq4_xs = nullptr;
+    cl_kernel kernel_f16_dequant_q2_K = nullptr;
+    cl_kernel kernel_f16_dequant_q3_K = nullptr;
+    cl_kernel kernel_f16_dequant_iq3_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_iq3_s = nullptr;
+    cl_kernel kernel_f16_dequant_iq4_nl = nullptr;
+    cl_kernel kernel_f16_dequant_iq2_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_iq2_xs = nullptr;
+    cl_kernel kernel_f16_dequant_iq2_s = nullptr;
+    cl_kernel kernel_f16_dequant_q8_0 = nullptr;
+    cl_kernel kernel_f16_dequant_q4_K = nullptr;
+    cl_kernel kernel_f16_dequant_q6_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q4_0 = nullptr;  // the same from the CPU backend's layouts
+    cl_kernel kernel_f16_dequant_cpu_q4_1 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q5_0 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q5_1 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q5_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq4_xs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q2_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q3_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq3_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq3_s = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq4_nl = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq2_xxs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq2_xs = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_iq2_s = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q8_0 = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q4_K = nullptr;
+    cl_kernel kernel_f16_dequant_cpu_q6_K = nullptr;
+    // MUL_MAT_ID of prompt batches on the same GEMM (ggml_cl_mul_mat_id_f16_img)
+    cl_kernel kernel_mul_mm_f16_img_moe = nullptr;
+    cl_kernel kernel_f16_act_to_image_moe = nullptr;
+    cl_kernel kernel_f16_dequant_ks_q4_K = nullptr;  // q4_K / q5_K / q6_K with the scales decoded in the kernel
+    cl_kernel kernel_f16_dequant_ks_q5_K = nullptr;
+    cl_kernel kernel_f16_dequant_ks_q6_K = nullptr;
+    cl_mem    f16_act_image = nullptr;
+    const ggml_tensor * f16_act_src = nullptr;  // src1 whose fp16 copy is in f16_act_image, set only inside a graph
+    // the ids whose expert sort, and the src1 whose rows gathered by it, the MUL_MAT_ID prompt GEMM left in its buffers and in
+    // f16_act_image (set only inside a graph), and what the current node may reuse of them (graph pre-pass: 1 the sort, 2 both)
+    const ggml_tensor * moe_sorted_ids    = nullptr;
+    const ggml_tensor * moe_gathered_src1 = nullptr;
+    int                 moe_reuse         = 0;
+    int       f16_act_image_w = 0;
+    int       f16_act_image_h = 0;
+    ggml_cl_buffer prealloc_f16_weights;
+    ggml_cl_buffer prealloc_f16_tscale;
+    // flash attention on the fp16 image GEMM (ggml_cl_fa_img_run), for GPUs without a flash attention kernel here
+    cl_kernel kernel_fa_q_to_image = nullptr;
+    cl_kernel kernel_fa_k_to_weights = nullptr;
+    cl_kernel kernel_fa_v_to_weights = nullptr;
+    cl_kernel kernel_fa_bounds = nullptr;
+    cl_kernel kernel_fa_mask_runs = nullptr;
+    cl_kernel kernel_fa_scores = nullptr;
+    cl_kernel kernel_fa_pv = nullptr;
+    cl_kernel kernel_fa_stats = nullptr;
+    cl_kernel kernel_fa_finish = nullptr;
+    cl_kernel kernel_fa_decode_split[4] = {};  // by the number of query heads a work-group takes
+    cl_kernel kernel_fa_decode_split_d64[4] = {};  // the same for K rows of at most 64 values (FA_DEC_D64), where it built
+    bool      fa_dec_sg16 = false;      // its K and V rows go by 16-wide subgroups
+    cl_kernel kernel_fa_decode_merge = nullptr;
+    bool      fa_dec_fold = false;      // the merge runs in the last work-group of kernel_fa_decode_split
+    cl_mem    fa_dec_cnt  = nullptr;    // its work-group counters, one per head group (0 between launches)
+    bool      fai_loaded = false;       // the kernels above built
+    bool      fai_ok = false;           // and the self-check passed: FLASH_ATTN_EXT is reported as supported
+    bool      fai_q8_ok = false;        // K and V in q8_0 blocks passed it too
+    bool      fai_q4_ok = false;        // and in q4_0 blocks
+    bool      disable_fa_img = false;   // GGML_OPENCL_DISABLE_FLASH_ATTN
+    size_t    fai_tile_bytes = 32u << 20;  // GGML_OPENCL_FA_TILE_MB: probabilities and partial results of one query tile (half of it up to 2048 cache rows)
+    cl_mem    fai_img_q = nullptr;      // Q rows of the tile
+    ggml_cl_buffer fai_p;               // exp(score - max of its run of 16 columns) of the tile, half4 ordered [group of 4 columns][row]
+    ggml_cl_buffer fai_f;               // exp(run max - row max) per run of 16 columns, half ordered [run][row]
+    size_t    fai_img_q_wh[2] = {};
+    ggml_cl_buffer fai_k_w;             // K and V of the active rows in the weight layout of kernel_mul_mm_f16_img
+    ggml_cl_buffer fai_v_w;
+    ggml_cl_buffer fai_pmax;            // max of each run of 16 columns of a row
+    ggml_cl_buffer fai_psum;            // sum of exp(score - run max) of each run
+    ggml_cl_buffer fai_bounds;          // per query tile: the number of kv columns that can be visible
+    ggml_cl_buffer fai_mruns;           // per query tile and run of 16 kv columns: a row of the tile has a non-zero mask value
+    const ggml_tensor * fai_bounds_mask = nullptr;  // mask the bounds were computed from, valid inside one graph
+    int       fai_bounds_tq = 0;
+    ggml_cl_buffer fai_part;
+    ggml_cl_buffer fai_tscale;
+    ggml_cl_buffer fai_kmax;            // max |k| of each kv head (float bits), for the scale of the Q rows
+    ggml_cl_buffer fai_sums;
+    cl_kernel kernel_mul_mm_q6_K_q8_1_mma = nullptr;
+    cl_kernel kernel_quant_a_q8_1 = nullptr;          // plain activation q8_1 pre-pass
 };
 
 struct ggml_tensor_extra_cl {
@@ -963,6 +1296,158 @@ struct ggml_tensor_extra_cl {
         actual_size = 0;
     }
 };
+
+// ---- functions of the fork's paths that the files of the backend share
+const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer_type_t buffer_type);
+const char * ggml_backend_opencl_host_buffer_type_get_name(ggml_backend_buffer_type_t buft);
+bool ggml_cl_attn_prompt_node(ggml_backend_t backend, ggml_cgraph * cgraph, int i, std::vector<bool> & skip);
+void ggml_cl_check_fill(ggml_tensor * t, uint32_t seed, float scale);
+std::vector<float> ggml_cl_check_get(const ggml_tensor * t);
+std::string ggml_cl_check_marker(const ggml_backend_opencl_context * backend_ctx);
+double ggml_cl_check_nmse(const std::vector<float> & x, const std::vector<double> & ref);
+void ggml_cl_copy_to_contiguous(ggml_backend_t backend, const ggml_tensor * src, cl_mem dst, cl_ulong &nb0, cl_ulong &nb1,
+    cl_ulong &nb2, cl_ulong &nb3);
+bool ggml_cl_cpy_q_supported(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
+int ggml_cl_cumsum_max_nth(const ggml_backend_opencl_context * backend_ctx, size_t max_workgroup_size);
+bool ggml_cl_f16_act_image_reserve(ggml_backend_opencl_context * backend_ctx, int w_need, int h_need);
+cl_kernel ggml_cl_f16_dequant_args(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, cl_mem args[5]);
+cl_kernel ggml_cl_f16_dequant_cpu_kernel(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0,
+    int * ils = nullptr);
+bool ggml_cl_f16_img_cpu_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
+void ggml_cl_f16_img_dequant(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int row0, int rows,
+    int dst_row, const ggml_tensor * t);
+bool ggml_cl_f16_img_supported(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
+bool ggml_cl_fa_img_supported(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
+void ggml_cl_gdn_layout(int S_V, int sg_size, bool multi_token, int * lanes_per_column, int * cols_per_lane_group);
+cl_mem ggml_cl_grid_image(ggml_backend_opencl_context * backend_ctx, const std::string & grid_src, bool pairs);
+bool ggml_cl_moe_img_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
+bool ggml_cl_mul_mat_f16_img_multi(ggml_backend_opencl_context * backend_ctx, ggml_cgraph * cgraph, int i,
+    std::vector<bool> & done);
+int ggml_cl_ncol_max_n(ggml_type type);
+void ggml_cl_require_wg_size(ggml_backend_opencl_context * backend_ctx, cl_kernel * k, size_t n, const char * name);
+bool ggml_cl_rms_norm_mul_rows(ggml_backend_t backend, const ggml_tensor * rms_norm_tensor, const ggml_tensor * mul_tensor);
+void ggml_cl_self_check_attn(ggml_backend_t backend);
+void ggml_cl_self_check_fa(ggml_backend_t backend);
+bool ggml_cl_tensors_overlap(const ggml_tensor * x, const ggml_tensor * y);
+void load_cl_kernels_attn_prompt(ggml_backend_opencl_context * backend_ctx);
+void load_cl_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx);
+bool ggml_backend_opencl_device_borrows_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft);
+
+// Memory of the host buffer type: a CL_MEM_ALLOC_HOST_PTR buffer that the CPU uses through a mapping, which is undone
+// while a graph uses it (ggml_cl_host_unmap_graph, ggml_cl_host_map). The CPU backend can allocate its repacked weights
+// there (ggml_backend_cpu_repack_set_host_buffer_type), so that the prompt matmuls read the one copy of the weights.
+struct ggml_cl_host_alloc {
+    cl_mem                mem    = nullptr;
+    cl_command_queue      queue  = nullptr;
+    uint8_t *             base   = nullptr;
+    size_t                size   = 0;
+    bool                  mapped = false;
+    bool                  read_only = false;  // weights, mapped for reading only: kernels may read them while they are mapped
+    ggml_backend_buffer_t buffer = nullptr;
+    // extras of the tensors in it, so that the kernels address them as tensors of OpenCL buffers
+    std::vector<std::unique_ptr<ggml_tensor_extra_cl>> extras;
+    size_t                n_extras = 0;
+};
+
+// Models and contexts can be loaded, grown and freed on one thread while another computes a graph: the list and the
+// mapping state of its entries (mapped, read_only) are guarded by g_cl_host_mutex. An entry itself lives as long as its
+// buffer, so a pointer found under the lock stays valid while a graph uses the buffer.
+inline std::mutex                        g_cl_host_mutex;
+inline std::vector<ggml_cl_host_alloc *> g_cl_host_allocs;
+inline std::atomic<size_t>               g_cl_host_count { 0 };
+
+inline ggml_cl_host_alloc * ggml_cl_host_find_locked(const void * p) {
+    for (ggml_cl_host_alloc * a : g_cl_host_allocs) {
+        if ((const uint8_t *) p >= a->base && (const uint8_t *) p < a->base + a->size) {
+            return a;
+        }
+    }
+    return nullptr;
+}
+
+inline ggml_cl_host_alloc * ggml_cl_host_find(const void * p) {
+    if (g_cl_host_count.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_cl_host_mutex);
+    return ggml_cl_host_find_locked(p);
+}
+
+inline bool ggml_cl_host_alloc_candidate(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return g_cl_host_count.load(std::memory_order_acquire) != 0 && buffer != nullptr && t->data != nullptr &&
+           buffer->buft->iface.get_name != ggml_backend_opencl_buffer_type_get_name;
+}
+
+// the host allocation a tensor of a CPU-side buffer is in, nullptr otherwise
+inline ggml_cl_host_alloc * ggml_cl_host_alloc_of(const ggml_tensor * t) {
+    return ggml_cl_host_alloc_candidate(t) ? ggml_cl_host_find(t->data) : nullptr;
+}
+
+// where the data of a tensor of an OpenCL buffer or of a host allocation is: the buffer object and the offset in it
+inline void ggml_cl_tensor_mem(const ggml_tensor * t, cl_mem * mem, cl_ulong * offset) {
+    if (const ggml_cl_host_alloc * a = ggml_cl_host_alloc_of(t)) {
+        *mem    = a->mem;
+        *offset = (const uint8_t *) t->data - a->base;
+        return;
+    }
+    const ggml_tensor_extra_cl * extra = (const ggml_tensor_extra_cl *) t->extra;
+    *mem    = extra->data_device;
+    *offset = extra->offset + t->view_offs;
+}
+
+// the repack buffer type of the CPU backend and the layout of a weight in it
+struct ggml_cl_cpu_repack_api {
+    ggml_backend_buffer_type_t buft = nullptr;
+    bool (*get_layout)(const ggml_tensor * t, int64_t * nrows, int64_t * interleave) = nullptr;
+    bool (*supports)(const ggml_tensor * t) = nullptr;
+    // where the CPU allocates repacked weights, for the calling thread only
+    void (*set_host_buft)(ggml_backend_buffer_type_t buft) = nullptr;
+};
+
+// set by the backend registry (proc "ggml_backend_set_cpu_reg"); empty until then, which keeps the in-place paths off
+inline std::atomic<const ggml_cl_cpu_repack_api *> g_cl_cpu_repack { nullptr };
+
+inline const ggml_cl_cpu_repack_api & ggml_cl_cpu_repack() {
+    static const ggml_cl_cpu_repack_api none;
+    const ggml_cl_cpu_repack_api * api = g_cl_cpu_repack.load(std::memory_order_acquire);
+    return api ? *api : none;
+}
+
+inline void ggml_backend_opencl_set_cpu_reg(ggml_backend_reg_t cpu_reg) {
+    static std::once_flag once;
+    if (cpu_reg == nullptr) {
+        return;
+    }
+    std::call_once(once, [cpu_reg] {
+        static ggml_cl_cpu_repack_api api;
+        auto get_buft = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_type");
+        api.buft       = get_buft ? get_buft() : nullptr;
+        api.get_layout = (decltype(api.get_layout)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_get_layout");
+        api.supports   = (decltype(api.supports))   ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_supports");
+        api.set_host_buft = (decltype(api.set_host_buft)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_set_host_buffer_type");
+        g_cl_cpu_repack.store(&api, std::memory_order_release);
+    });
+}
+
+inline bool ggml_cl_in_cpu_repack(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return buffer != nullptr && ggml_cl_cpu_repack().buft != nullptr && buffer->buft == ggml_cl_cpu_repack().buft;
+}
+
+// a quantized tensor of the host buffer type that is a model weight, as opposed to a quantized cache: its buffer is marked as
+// weights, or the model is being loaded and the tensor has no data yet
+inline bool ggml_cl_host_weight(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return buffer != nullptr && buffer->buft->iface.get_name == ggml_backend_opencl_host_buffer_type_get_name &&
+        t->view_src == nullptr && ggml_is_quantized(t->type) &&
+        (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || (buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY && t->data == nullptr));
+}
+
+// a weight in a layout of the CPU backend: repacked by it, or quantized in the host buffer type, where it keeps the plain blocks
+inline bool ggml_cl_cpu_layout(const ggml_tensor * t) {
+    return ggml_cl_in_cpu_repack(t) || ggml_cl_host_weight(t);
+}
 
 struct ggml_tensor_extra_cl_q1_0 {
     cl_mem q = nullptr;
@@ -1349,6 +1834,8 @@ struct ggml_tensor_extra_cl_q4_K {
     cl_mem d = nullptr;
     // Min
     cl_mem dm  = nullptr;
+    // Sub-block scales and mins multiplied by d and dmin, for the Mali MMA GEMM.
+    cl_mem dm_mma = nullptr;
 
     ~ggml_tensor_extra_cl_q4_K() {
         reset();
@@ -1358,6 +1845,10 @@ struct ggml_tensor_extra_cl_q4_K {
         if (q != nullptr) {
             CL_CHECK(clReleaseMemObject(q));
             q = nullptr;
+        }
+        if (dm_mma != nullptr) {
+            CL_CHECK(clReleaseMemObject(dm_mma));
+            dm_mma = nullptr;
         }
         if (s != nullptr) {
             CL_CHECK(clReleaseMemObject(s));
@@ -1396,6 +1887,8 @@ struct ggml_tensor_extra_cl_q5_K {
     // Built from s/d/dm at set_tensor; q/qh are reused as-is.
     cl_mem scale = nullptr;
     cl_mem min   = nullptr;
+    // Sub-block scales and mins multiplied by d and dmin (the q4_K table), for the fp16 GEMM.
+    cl_mem dm_mma = nullptr;
 
     size_t size_q  = 0;
     size_t size_qh = 0;
@@ -1439,6 +1932,10 @@ struct ggml_tensor_extra_cl_q5_K {
         if (min != nullptr) {
             CL_CHECK(clReleaseMemObject(min));
             min = nullptr;
+        }
+        if (dm_mma != nullptr) {
+            CL_CHECK(clReleaseMemObject(dm_mma));
+            dm_mma = nullptr;
         }
 
         size_q  = 0;
@@ -1682,6 +2179,9 @@ struct ggml_tensor_extra_cl_q6_K {
     // Scales for each super block.
     cl_mem d  = nullptr;
 
+    // Scales of both halves of each sub-block multiplied by d, for the Mali MMA GEMM.
+    cl_mem d_mma = nullptr;
+
     size_t size_ql = 0;
     size_t size_qh = 0;
     size_t size_s  = 0;
@@ -1695,6 +2195,10 @@ struct ggml_tensor_extra_cl_q6_K {
         if (ql != nullptr) {
             CL_CHECK(clReleaseMemObject(ql));
             ql = nullptr;
+        }
+        if (d_mma != nullptr) {
+            CL_CHECK(clReleaseMemObject(d_mma));
+            d_mma = nullptr;
         }
         if (qh != nullptr) {
             CL_CHECK(clReleaseMemObject(qh));
@@ -2499,3 +3003,34 @@ extern std::vector<ggml_backend_device> g_ggml_backend_opencl_devices;
 extern std::vector<std::unique_ptr<ggml_backend_opencl_device_context>> g_ggml_backend_opencl_dev_ctxs;
 
 void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx);
+
+// Mali has 16-wide subgroups like Intel and uses the Intel kernel variants.
+static inline bool use_intel_kernels(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->gpu_family == INTEL || ggml_cl_sg16_family(backend_ctx->gpu_family);
+}
+
+// Rows per subgroup of the flat q6_K GEMV on the sg16 family (1 or 2, one subgroup per work-group), or 0 for Intel's
+// launch (4 rows, 2 subgroups). Matrices with few rows need more subgroups in flight to keep the memory busy; the
+// output heads (100k+ rows) and short rows with many rows are fastest with Intel's launch. Measured on Mali-G715.
+static inline int ggml_cl_q6_K_rows(int64_t ne00, int64_t ne01) {
+    if (ne01 >= 32768) {
+        return 0;
+    }
+    if (ne00 >= 2048) {
+        return ne01 <= 3072 ? 1 : 2;
+    }
+    return ne01 <= 2048 ? 1 : 0;
+}
+
+// the fp16 weight buffer is reused by every GEMM, larger weights go through it in chunks of rows
+static const size_t GGML_CL_F16_WEIGHTS_MAX = 16u << 20;
+
+// Longest run of inputs summed in fp16. Over the whole K (up to 3072 here) the fp16 sums leave the KL divergence
+// of Qwen3 Q4_0 slightly above the CPU backend's; 512 keeps every tested model at or below it.
+#define GGML_CL_F16_K_SPLIT 512
+
+// a self-check failed: warned, and counted in the caller's backend_ctx, so that no pass is recorded for this start
+#define GGML_CL_FAIL(...) do { backend_ctx->self_check_failures++; GGML_LOG_WARN(__VA_ARGS__); } while (0)
+
+// programs that did not build in this process
+extern std::atomic<int> g_cl_program_build_failures;

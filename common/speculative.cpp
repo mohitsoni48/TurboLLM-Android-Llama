@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -2917,7 +2918,69 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // draft vocabulary (llama_set_draft_vocab): the full one while the recent text has many tokens past the first n_vocab
+    llama_context *     dv_ctx     = nullptr;
+    int32_t             dv_n_vocab = 0;
+    bool                dv_full    = false;
+    std::deque<bool>    dv_recent;         // the last text tokens: past the first dv_n_vocab or not
+    int32_t             dv_n_past  = 0;    // number of true in dv_recent
+    std::vector<size_t> dv_n_seen;         // [n_seq] text tokens of the seq already counted
 };
+
+// The text is the target's whatever the draft proposes, so the tokens past the first n_vocab in it are the ones a reduced draft
+// cannot propose. Rare tokens are seldom drafted right anyway, so a few of them cost less than the full head; many of them
+// (text in another script, a vocabulary not ordered by frequency) cost more.
+static void common_speculative_update_draft_vocab(common_speculative * spec) {
+    if (spec->dv_ctx == nullptr) {
+        return;
+    }
+
+    const llama_vocab * vocab    = llama_model_get_vocab(llama_get_model(spec->dv_ctx));
+    const int32_t       n_tokens = llama_vocab_n_tokens(vocab);
+
+    for (size_t seq_id = 0; seq_id < spec->dparams.size(); ++seq_id) {
+        const auto & dp = spec->dparams[seq_id];
+        if (!dp.drafting || dp.prompt == nullptr) {
+            continue;
+        }
+
+        const llama_tokens & text = *dp.prompt;
+
+        // a new prompt, or the start of a long one: count its last 128 tokens
+        size_t from = spec->dv_n_seen[seq_id] <= text.size() ? spec->dv_n_seen[seq_id] : 0;
+        from = std::max(from, text.size() > 128 ? text.size() - 128 : (size_t) 0);
+
+        for (size_t i = from; i < text.size(); ++i) {
+            const llama_token t = text[i];
+            // the control tokens of a chat template come from the template, not from the draft
+            if (t >= 0 && t < n_tokens && llama_vocab_is_control(vocab, t)) {
+                continue;
+            }
+            const bool past = t >= spec->dv_n_vocab;
+            spec->dv_recent.push_back(past);
+            spec->dv_n_past += past;
+            if (spec->dv_recent.size() > 128) {
+                spec->dv_n_past -= spec->dv_recent.front();
+                spec->dv_recent.pop_front();
+            }
+        }
+        spec->dv_n_seen[seq_id] = text.size();
+    }
+
+    if (spec->dv_recent.size() < 16) {
+        return;
+    }
+
+    const float rate = (float) spec->dv_n_past / spec->dv_recent.size();
+    const bool  full = rate > (spec->dv_full ? 0.15f : 0.20f);
+    if (full != spec->dv_full) {
+        spec->dv_full = full;
+        llama_set_draft_vocab(spec->dv_ctx, full ? 0 : spec->dv_n_vocab);
+        LOG_DBG("%s: the draft scores %s (%.1f%% of the recent tokens are past the first %d)\n", __func__,
+                full ? "all tokens" : "the first tokens only", 100.0f*rate, spec->dv_n_vocab);
+    }
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -3303,6 +3366,7 @@ common_speculative_init_result::common_speculative_init_result(
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;
         }
+        llama_set_draft_vocab(ctx_dft, params.speculative.draft.n_vocab);
 
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
@@ -3315,6 +3379,7 @@ common_speculative_init_result::common_speculative_init_result(
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;
         }
+        llama_set_draft_vocab(ctx_dft, params.speculative.draft.n_vocab);
 
         pimpl->context.reset(ctx_dft);
     }
@@ -3518,6 +3583,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .dv_ctx      = */ params.draft.n_vocab > 0 ? params.draft.ctx_dft : nullptr,
+        /* .dv_n_vocab  = */ params.draft.n_vocab,
+        /* .dv_full     = */ false,
+        /* .dv_recent   = */ {},
+        /* .dv_n_past   = */ 0,
+        /* .dv_n_seen   = */ std::vector<size_t>(n_seq, 0),
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3613,6 +3684,8 @@ void common_speculative_draft(common_speculative * spec) {
             return;
         }
     }
+
+    common_speculative_update_draft_vocab(spec);
 
     for (auto & impl : spec->impls) {
         {

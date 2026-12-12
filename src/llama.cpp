@@ -108,6 +108,41 @@ bool llama_supports_gpu_offload(void) {
            llama_supports_rpc();
 }
 
+// The OpenCL backend reports as integrated GPUs only those it runs on its own generic kernels (Arm Mali and the other GPUs with
+// 16-wide subgroups; Adreno and Intel are GPUs there). The default device selection takes such a GPU from OpenCL rather than
+// from Vulkan, which offers the same GPU and is registered first: on Mali (G715) OpenCL ran prompts faster with less memory,
+// and generated faster with all layers on the GPU.
+static bool llama_igpu_from_opencl(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "OpenCL") == 0;
+}
+
+ggml_backend_dev_t llama_default_gpu_device(void) {
+    if (!ggml_backend_reg_count()) {
+        ggml_backend_load_all();
+    }
+    // the first local GPU of the default device selection in llama_prepare_model_devices (RPC servers come before it there)
+    ggml_backend_dev_t igpu = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        switch (ggml_backend_dev_type(dev)) {
+            case GGML_BACKEND_DEVICE_TYPE_GPU:
+                if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "RPC") != 0) {
+                    return dev;
+                }
+                break;
+            case GGML_BACKEND_DEVICE_TYPE_IGPU:
+                if (igpu == nullptr || (llama_igpu_from_opencl(dev) && !llama_igpu_from_opencl(igpu))) {
+                    igpu = dev;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    return igpu;
+}
+
 bool llama_supports_rpc(void) {
     if (!ggml_backend_reg_count()) {
         ggml_backend_load_all();
@@ -258,6 +293,11 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                     }
 
                     case GGML_BACKEND_DEVICE_TYPE_IGPU:
+                        // fork: an integrated GPU that OpenCL offers is taken from OpenCL also where a backend registered
+                        // before it (Vulkan) offers it too (see llama_igpu_from_opencl)
+                        if (llama_igpu_from_opencl(dev) && !igpus.empty() && !llama_igpu_from_opencl(igpus.back().dev)) {
+                            igpus.clear();
+                        }
                         // igpus.empty() - workaround for integrated devices seen by multiple backends
                         // ref: https://github.com/ggml-org/llama.cpp/pull/23897
                         // ggml_backend_dev_backend_reg - allow devices of the same backend regardless if integrated

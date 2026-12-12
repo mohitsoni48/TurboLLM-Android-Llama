@@ -23,6 +23,17 @@ void ggml_cl_load_kernels_cumsum(ggml_backend_opencl_context * backend_ctx) {
     }
 }
 
+// Largest power of two work-group size for kernel_cumsum_blk. One subgroup scans the subgroup partials, so with 16-wide subgroups a work-group can have at most 16 of them.
+int ggml_cl_cumsum_max_nth(const ggml_backend_opencl_context * backend_ctx, size_t max_workgroup_size) {
+    const size_t sg = backend_ctx->gpu_family == ADRENO ? 64 : backend_ctx->gpu_family == INTEL ? 32 : 16;
+    max_workgroup_size = std::min<size_t>(max_workgroup_size, sg*sg);
+    int nth = 1;
+    while (2*(size_t)nth <= max_workgroup_size) {
+        nth *= 2;
+    }
+    return nth;
+}
+
 void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -46,9 +57,9 @@ void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml
 
     cl_kernel kernel = backend_ctx->cumsum.kernel_cumsum_blk;
 
-    int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
+    const int max_nth = ggml_cl_cumsum_max_nth(backend_ctx, backend_ctx->get_kernel_workgroup_size(kernel));
     int nth = 1;
-    while (nth < ne00 && 2*nth <= max_workgroup_size) {
+    while (nth < ne00 && 2*nth <= max_nth) {
         nth *= 2;
     }
 
