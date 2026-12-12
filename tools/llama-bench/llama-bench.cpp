@@ -408,12 +408,7 @@ static const cmd_params cmd_params_defaults = {
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
     /* embeddings           */ { false },
-#if defined(__ANDROID__)
-    // as llama_context_default_params(): on Android host ops go to the GPU only on request
-    /* no_op_offload        */ { true },
-#else
     /* no_op_offload        */ { false },
-#endif
     /* no_host              */ { false },
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },

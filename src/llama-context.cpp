@@ -4664,12 +4664,7 @@ llama_context_params llama_context_default_params() {
         /*.embeddings                  =*/ false,
         /*.offload_kqv                 =*/ true,
         /*.no_perf                     =*/ true,
-#if defined(__ANDROID__)
-        // on phones the GPU shares memory, bus and heat with the CPU: host ops go to it only on request (--op-offload)
-        /*.op_offload                  =*/ false,
-#else
         /*.op_offload                  =*/ true,
-#endif
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.sampler                     =*/ nullptr,

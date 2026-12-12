@@ -31,7 +31,6 @@ the KleidiAI code), and other GPUs were not available.
 | setting | upstream | this fork on Android | effect on results |
 |---|---|---|---|
 | default thread count of the tools (`common`) | physical cores | cores above the slowest class | none with the same `-t` |
-| `op_offload` | on | off | with layers on the CPU, results are those of a build without a GPU |
 | Vulkan paths on Arm Mali | fp16 cooperative matrix matmul | integer dot matmul, chosen at run time | last digits differ from upstream's Vulkan results on Mali (section 4.1) |
 | GPUs the OpenCL backend accepts | Adreno and Intel | also Mali and other GPUs with 16-wide subgroups, reported as integrated GPUs | a build with the OpenCL plugins (section 2) runs all layers on a Mali GPU when the app sets nothing (section 4.5): results close to the CPU's, not the same; `GGML_OPENCL_DISABLE_GENERIC_GPUS=1` refuses these GPUs |
 | GPU used when the app names none | the integrated GPUs of the first backend that has one (Vulkan before OpenCL) | an integrated GPU that OpenCL offers is taken from OpenCL, by the model and by an image projector (section 4.5) | on Mali with both backends built: OpenCL's results instead of Vulkan's; the hybrid (`n_gpu_layers = 0` with `op_offload`) needs the device named, or the context runs on the CPU (section 4.2) |
@@ -154,9 +153,9 @@ or `$HOME/.cache/llama.cpp/vk-cache`. An app should set `GGML_VK_PIPELINE_CACHE_
 ### 4.2 Hybrid: layers on the CPU, prompt batches on the GPU
 
 This is `op_offload` (`--op-offload` on the command line, `llama_context_params.op_offload = true` in code, `--no-op-offload 0` in
-`llama-bench`) with `n_gpu_layers = 0`. Upstream has `op_offload` on by default; on Android this fork has it off, because the GPU
-computes with other precisions than the CPU kernels, so the results change, and because the GPU shares memory, bus and heat with
-the CPU.
+`llama-bench`) with `n_gpu_layers = 0`. `op_offload` is on by default, as upstream. The GPU computes with other precisions than the
+CPU kernels, so the results change, and it shares memory, bus and heat with the CPU: an app whose CPU mode should give the CPU's
+results without a GPU names no device for it (below), or sets `op_offload = false`.
 
 The idea: a long prompt is fastest on the GPU and single tokens are fastest on the CPU. With the model's layers on the CPU and a
 GPU on unified memory that reads the CPU's buffers in place, one model and one context do both. There is one copy of the weights
@@ -320,7 +319,7 @@ GPU with 16-wide subgroups such as a recent Mali; OpenCL 2.0 and half precision 
 cannot load (section 2), run on Vulkan. `llama_default_gpu_device()` returns that device, or `NULL` when there is no GPU (the hybrid
 below then runs as the CPU mode). Call it after the app has loaded the backends (section 2).
 
-**The mode.** The defaults put all layers on that device, with `op_offload` off. The three modes, in code:
+**The mode.** The defaults put all layers on that device. The three modes, in code:
 
 ```c
 struct llama_model_params   mp = llama_model_default_params();
@@ -391,7 +390,6 @@ in this fork:
 
 | switch | default | what it does | changes results |
 |---|---|---|---|
-| `op_offload` / `--op-offload` | off on Android (upstream: on) | section 4.2 | yes |
 | `GGML_VK_DISABLE_MALI_PATHS=1` | unset | upstream's Vulkan paths on Mali instead of the fast ones (section 4.1) | yes, back to upstream's |
 | `GGML_VK_DISABLE_HOST_IMPORT=1` | unset | no in-place reading of CPU buffers by Vulkan | only together with `op_offload` |
 | `GGML_VK_PIPELINE_CACHE_DIR=<dir>` or `off` | per-user cache directory with the Arm driver | where compiled Vulkan pipelines are kept | no |
