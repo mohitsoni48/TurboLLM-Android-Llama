@@ -271,6 +271,19 @@ batches still cost more than long prompts: on the test phone the CPU processed t
 tokens and more of Llama-3.2-1B, faster than the GPU. On Adreno and Intel GPUs the half precision matmul starts at 32 tokens,
 and the smaller batches run on the backend's other kernels (on Adreno, its GEMMs for weights in the Adreno layouts).
 
+The drafter of speculative decoding scores the whole vocabulary for each token it proposes. With a large vocabulary this
+output head is most of a draft step: the MTP head of Qwen3.5-2B reads the 248K rows of the output matrix, a third of the
+model, for every proposed token. `--spec-draft-vocab N` (`llama_set_draft_vocab()` on the draft context) makes the draft
+score the first N tokens only; BPE vocabularies put the frequent tokens first. The model still checks the proposed tokens
+against the whole vocabulary, so what it generates does not change (at temperature 0 the same text), only how many
+proposals are accepted. `common_speculative` gives
+the draft the whole vocabulary again while more than a fifth of the last 128 tokens of the text lie past the first N, as with
+text in another script, and the first N again below 15%: rare tokens are seldom drafted right anyway, so a few of them cost
+less than the whole head. On the test phone N = 32768 sped up Qwen3.5-2B with its MTP head on English text and code, on the
+GPU and on the CPU, with the same text; Chinese text and Nanbeige4.3-3B, whose frequent tokens are not first, kept the whole
+vocabulary. Three proposed tokens were faster than four on the GPU: a check of five tokens cost a third more than a check of
+four, which cost little more than one token.
+
 On Adreno and Intel GPUs the vendor kernels stay, except that the half precision prompt matmul and the prompt soft_max with the
 row in registers run there too. The matmul is timed against the vendor kernels for each weight type when the backend starts and
 takes over only where it is faster and passes its check (on Adreno only for weights not kept in the Adreno layouts), so prompt

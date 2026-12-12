@@ -1201,6 +1201,12 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // The output heads of a draft context score the first n_vocab tokens only, and give the others -inf logits: the head is
+    // most of a draft step's work. BPE vocabularies are ordered by merge, so the first tokens are the frequent ones.
+    // The target scores all tokens, so outputs do not change. n_vocab is rounded up to a multiple of 256; 0 (the default)
+    // scores all tokens.
+    LLAMA_API void llama_set_draft_vocab(struct llama_context * ctx, int32_t n_vocab);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

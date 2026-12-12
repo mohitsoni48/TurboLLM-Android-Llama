@@ -1912,7 +1912,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+
+    // an output head of a draft context (one row per token, see llama_set_draft_vocab) scores its first rows only
+    const int64_t n_rows     = w->ne[1];
+    const bool    draft_head = cparams.n_vocab_draft > 0 && n_rows > cparams.n_vocab_draft && n_rows >= (int64_t) model.vocab.n_tokens() &&
+            cur_mm == cur && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr &&
+            std::none_of(loras->begin(), loras->end(), [w](const auto & lora) { return lora.first->get_weight(w) != nullptr; });
+    ggml_tensor * w_mm = draft_head ? ggml_view_2d(ctx0, w, w->ne[0], cparams.n_vocab_draft, w->nb[1], 0) : w;
+
+    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w_mm, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -1936,6 +1944,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
+    }
+
+    if (draft_head) {
+        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_rows - cparams.n_vocab_draft, res->ne[1]), -INFINITY);
+        res = ggml_concat(ctx0, res, rest, 0);
     }
 
     return res;
