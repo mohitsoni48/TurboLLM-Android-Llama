@@ -3164,6 +3164,11 @@ struct ggml_cplan ggml_graph_plan(
 
         max_tasks = MAX(max_tasks, n_tasks);
 
+        // compute skips empty nodes, and their sources can have zero-sized dims (e.g. no KV heads on one device of a split)
+        if (ggml_is_empty(node)) {
+            continue;
+        }
+
         size_t cur = 0;
 
         if (!ggml_cpu_extra_work_size(n_threads, node, &cur)) {
