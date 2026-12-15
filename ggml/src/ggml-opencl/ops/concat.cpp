@@ -164,7 +164,12 @@ void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, const ggml
         size_t local_work_size[]  = {(size_t)lsz, 1, 1};
         backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, local_work_size, dst);
     } else {
-        size_t global_work_size[] = {(size_t)ne1*nth, (size_t)ne2, (size_t)ne3};
+        // few long rows: split each row over several work-groups, or one core copies the whole row
+        const int nrows  = ne1*ne2*ne3;
+        const int nsplit = nrows < 256 ? MAX(1, MIN((ne0 + 1023)/1024, 256/nrows)) : 1;
+        CL_CHECK(clSetKernelArg(kernel, 24, sizeof(int), &nsplit));
+
+        size_t global_work_size[] = {(size_t)ne1*nsplit*nth, (size_t)ne2, (size_t)ne3};
         size_t local_work_size[] = {(size_t)nth, 1, 1};
 
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);

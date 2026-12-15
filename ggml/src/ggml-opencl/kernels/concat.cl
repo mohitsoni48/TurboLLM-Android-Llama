@@ -26,7 +26,8 @@ kernel void kernel_concat_##SUFFIX(                                             
     ulong           nb1,                                                             \
     ulong           nb2,                                                             \
     ulong           nb3,                                                             \
-    int             dim                                                              \
+    int             dim,                                                             \
+    int             nsplit                                                           \
 ) {                                                                                  \
     src0 = src0 + offset0;                                                           \
     src1 = src1 + offset1;                                                           \
@@ -34,14 +35,15 @@ kernel void kernel_concat_##SUFFIX(                                             
                                                                                      \
     const int i3 = get_group_id(2);                                                  \
     const int i2 = get_group_id(1);                                                  \
-    const int i1 = get_group_id(0);                                                  \
+    const int i1 = get_group_id(0) / nsplit;                                         \
+    const int is = get_group_id(0) % nsplit;                                         \
                                                                                      \
     int o[4] = {0, 0, 0, 0};                                                         \
     o[dim] = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));         \
                                                                                      \
     global const T * x;                                                              \
                                                                                      \
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {              \
+    for (int i0 = is*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += nsplit*get_local_size(0)) { \
         if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {                      \
             x = (global const T *)(src0 + (i3       )*nb03 + (i2       )*nb02 + (i1       )*nb01 + (i0       )*nb00); \
         } else {                                                                     \
