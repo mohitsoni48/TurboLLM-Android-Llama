@@ -151,6 +151,9 @@ kernel that decodes the scales did not build, when a matmul first takes the weig
 | Outputs read without waiting (`get_tensor_async`: the logits after each token are read behind the graph and the read is waited for with it); f32, f16 and integer tensors in device buffers, the other types as before | Mali and other GPUs | - |
 | Buffers cleared (a new K/V cache, and each step of a cache that grows) with a 16-byte fill pattern, which fills faster than a 1-byte one on Mali | all | - |
 | Copies within the device's memory (the buffer's `cpy_tensor`) by a kernel that copies 32-bit words, faster than `clEnqueueCopyBuffer` on Mali, for f32, f16, i32 and plain q8_0 / q4_0 tensors outside weight buffers: a cache that grows moves its rows to its new buffer this way instead of through host memory | all | - |
+| `CONCAT` of few long rows (such as the full logits row of a draft that scores part of the vocabulary) with each row split over several work-groups instead of one | all | - |
+| `ADD` of two contiguous tensors of the same shape (the residual adds of a batch) as one pass over float4s instead of one work-group per row | all | - |
+| `TOP_K` (backend sampling): the search for the bucket of the k-th value sums groups of 16 of the 256 buckets in 16 threads, then one thread looks at 16 groups and 16 buckets instead of all 256 | all | - |
 | `CPY` between contiguous f32 and q8_0 / q4_0 tensors, plain blocks or the converted layout (SET_ROWS's quantizers, so the cache gets the same rounding as its writes; the dequantization is exact): the context shift of a quantized cache casts K to f32, rotates it and copies it back, and aborted on the GPU without it | all (the converted layout: not with the Adreno kernels, which may keep it transposed) | - |
 
 ### Hybrid with the CPU: one copy of the weights and of the cache

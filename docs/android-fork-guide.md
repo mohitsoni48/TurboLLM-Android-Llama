@@ -282,7 +282,9 @@ text in another script, and the first N again below 15%: rare tokens are seldom 
 less than the whole head. On the test phone N = 32768 sped up Qwen3.5-2B with its MTP head on English text and code, on the
 GPU and on the CPU, with the same text; Chinese text and Nanbeige4.3-3B, whose frequent tokens are not first, kept the whole
 vocabulary. Three proposed tokens were faster than four on the GPU: a check of five tokens cost a third more than a check of
-four, which cost little more than one token.
+four. In the server a check of four tokens of Qwen3.5-2B took about 1.3 times one token (`llama-bench` about 1.2
+times: the server also keeps the recurrent state of each token, for a rejected proposal, and samples four rows), and it was
+about 70% of an MTP step; the three proposals took most of the rest.
 
 On Adreno and Intel GPUs the vendor kernels stay, except that the half precision prompt matmul and the prompt soft_max with the
 row in registers run there too. The matmul is timed against the vendor kernels for each weight type when the backend starts and
