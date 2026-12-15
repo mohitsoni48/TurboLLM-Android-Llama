@@ -75,9 +75,12 @@ void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
 
     cl_kernel kernel;
 
-    const bool bcast_row = ggml_is_contiguous(src0) && ggml_nelements(src1) == ne10 && ggml_is_contiguous(src1) && ne00 % 4 == 0 && ne10 % 4 == 0;
+    // same shape, all contiguous: one flat pass over float4s; the per-row kernel runs one work-group per row
+    const bool flat = ggml_are_same_shape(src0, src1) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                      ggml_nelements(dst) % 4 == 0 && offset0 % 16 == 0 && offset1 % 16 == 0 && offsetd % 16 == 0;
+    const bool bcast_row = flat || (ggml_is_contiguous(src0) && ggml_nelements(src1) == ne10 && ggml_is_contiguous(src1) && ne00 % 4 == 0 && ne10 % 4 == 0);
 
-    if (bcast_row) {
+    if (bcast_row && !flat) {
         GGML_ASSERT(ggml_is_contiguous(src0));
         GGML_ASSERT(ne11 == 1);
     }
@@ -86,7 +89,7 @@ void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
         GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
         if (bcast_row) {
             kernel = backend_ctx->add.kernel_add_row;
-            const int ne = ne10 / 4;
+            const int ne = (flat ? (int) ggml_nelements(dst) : ne10) / 4;
             CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0->data_device));
             CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offset0));
             CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra1->data_device));
@@ -134,7 +137,7 @@ void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
         const int type_src1 = (src1->type == GGML_TYPE_F32);
         if (bcast_row) {
             kernel = backend_ctx->add.kernel_add_row_f16;
-            const int ne = ne10 / 4;
+            const int ne = (flat ? (int) ggml_nelements(dst) : ne10) / 4;
             CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0->data_device));
             CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offset0));
             CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra1->data_device));
