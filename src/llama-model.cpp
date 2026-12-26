@@ -1357,7 +1357,7 @@ llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op
 }
 
 // CPU: ACCEL -> GPU host -> CPU extra -> CPU
-static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host) {
+static buft_list_t make_cpu_buft_list(const llama_model & model, const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host) {
     buft_list_t buft_list;
 
     // add ACCEL buffer types
@@ -1380,7 +1380,7 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     // function of the device to determine if it would benefit from being stored in a host buffer
     if (!no_host) {
         for (const auto & dev : devices) {
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
+            ggml_backend_buffer_type_t buft = model.dev_host_buffer_type(dev.dev);
             if (buft) {
                 buft_list.emplace_back(dev.dev, buft);
                 break;
@@ -1481,6 +1481,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    bool moe_prefetch = false;
     std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
@@ -1872,7 +1873,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
-    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
+    // Upstream gives up the mapping when a device does not support mmap (integrated GPUs), because the mapped file would stay
+    // resident next to the copy on the device. Here the loader releases every range it has copied (see load_all_data), so the
+    // file stays mapped where that is possible: the weights that remain on the CPU, such as the token embeddings, then cost
+    // only the pages that are used, instead of being read into anonymous memory.
+#if defined(__ANDROID__)
+    const bool mapping_releases_copied_ranges = true;
+#else
+    const bool mapping_releases_copied_ranges = false;
+#endif
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && n_gpu_layers > 0 && !mapping_releases_copied_ranges) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
@@ -1903,7 +1913,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(*this, devices, params.use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -1914,6 +1924,43 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (cpu_dev == nullptr) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+    }
+
+    // with no layer on the GPU, a GPU that reads the CPU's repacked weights only in its own host memory gets them allocated there,
+    // so that offloaded prompt matmuls use the one copy the CPU uses. Only for a GPU the application named in
+    // llama_model_params.devices: whether a context uses it (op_offload) is not known here, and the automatic device choice
+    // must not move the weights of a CPU-only run into driver memory.
+    // The CPU backend's setting holds for the buffers allocated on this thread and is reset once the weight buffers exist.
+    struct repack_host_setting {
+        void (*set)(ggml_backend_buffer_type_t) = nullptr;
+        void reset() {
+            if (set) {
+                set(nullptr);
+                set = nullptr;
+            }
+        }
+        ~repack_host_setting() { reset(); }
+    } repack_host_set;
+    ggml_backend_buffer_type_t repack_host_buft = nullptr;
+    {
+        ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+        auto set_repack_host_buft = (void (*)(ggml_backend_buffer_type_t)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_set_host_buffer_type");
+        auto get_repack_buft      = (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_type");
+        if (n_gpu_layers == 0 && params.devices != nullptr && !devices.empty() && params.use_extra_bufts && !params.no_host && get_repack_buft) {
+            ggml_backend_dev_t gpu = devices[0].dev;
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu);
+            auto host_alloc = reg ? (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_host_alloc") : nullptr;
+            auto borrows    = reg ? (ggml_backend_dev_borrows_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_buft") : nullptr;
+            ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(gpu);
+            if (host_alloc && borrows && host_buft && host_alloc(gpu) && borrows(gpu, get_repack_buft())) {
+                repack_host_buft = host_buft;
+                LLAMA_LOG_INFO("%s: repacked weights in %s memory, read in place by offloaded matmuls\n", __func__, ggml_backend_buft_name(host_buft));
+            }
+        }
+        if (set_repack_host_buft && repack_host_buft) {
+            set_repack_host_buft(repack_host_buft);
+            repack_host_set.set = set_repack_host_buft;
+        }
     }
 
     // calculate the split points
@@ -2027,7 +2074,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // reading the whole file in first (MAP_POPULATE) only pays off for weights that stay in the mapping: weights copied to
+    // another buffer (repacked, offloaded, or in device host memory, which is committed when it is allocated) are read once
+    // by the copy, so populating the file for them holds every page twice at the peak of the load. The loader reads each
+    // copied weight ahead of its copy instead.
+    size_t bytes_mapped = 0;
+    size_t bytes_copied = 0;
+    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        if (ctx_key.lazy) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ctx_key.buft;
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (!dev) {
+            dev = cpu_dev;
+        }
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        const bool mapped = ml.use_mmap && use_mmap_buffer && props.caps.buffer_from_host_ptr && buft == ggml_backend_dev_buffer_type(dev);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+            (mapped ? bytes_mapped : bytes_copied) += ggml_nbytes(t);
+        }
+    }
+#if defined(__ANDROID__)
+    const bool prefetch_file = repack_host_buft == nullptr && !ml.no_alloc && bytes_copied <= bytes_mapped;
+#else
+    // a desktop has the memory for the whole file: read it in first, as upstream
+    const bool prefetch_file = true;
+    GGML_UNUSED(bytes_mapped);
+    GGML_UNUSED(bytes_copied);
+#endif
+    ml.init_mappings(prefetch_file, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2134,6 +2211,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
+    repack_host_set.reset();
 
     if (llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
@@ -2184,6 +2262,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
     }
+
+#if defined(__ANDROID__)
+    // experts read from the mapped file: pages the kernel dropped are read again while generating, so the MoE layers read
+    // the selected experts ahead while major page faults occur (an I/O hint, the results are the same)
+    {
+        size_t bytes_mapped = 0;
+        for (const auto & [name, t] : tensors_by_name) {
+            if (is_mapped(t) && name.find("_exps") != std::string::npos) {
+                bytes_mapped += ggml_nbytes(t);
+            }
+        }
+        pimpl->moe_prefetch = bytes_mapped > 0;
+        if (pimpl->moe_prefetch) {
+            LLAMA_LOG_INFO("%s: experts are read from the mapped file (%.0f MiB): the selected experts are read ahead while pages are missing\n",
+                __func__, bytes_mapped/1048576.0);
+        }
+    }
+#endif
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
@@ -2611,6 +2707,29 @@ size_t llama_model::size() const {
     return pimpl->n_bytes;
 }
 
+bool llama_model::moe_prefetch() const {
+    return pimpl->moe_prefetch;
+}
+
+bool llama_model::is_mapped(const ggml_tensor * t) const {
+    if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+        return false;
+    }
+    // CPU memory only: a device buffer created from the mapped pages is read by its device
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+    const uintptr_t p = (uintptr_t) t->data;
+    for (const auto & mapping : pimpl->mappings) {
+        const uintptr_t addr = (uintptr_t) mapping->addr();
+        if (p >= addr && p + ggml_nbytes(t) <= addr + mapping->size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t llama_model::n_tensors() const {
     return tensors_by_name.size();
 }
@@ -2626,6 +2745,19 @@ const float * llama_model::tensor_split() const {
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+}
+
+ggml_backend_buffer_type_t llama_model::dev_host_buffer_type(ggml_backend_dev_t dev) const {
+    // a device that reads borrowed buffers only in its own host memory offers it for the hybrid only: no layer on the GPU, and
+    // the device named by the application (see load_tensors)
+    if (n_gpu_layers() > 0 || params.devices == nullptr) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto host_alloc = reg ? (ggml_backend_dev_borrows_host_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_borrows_host_alloc") : nullptr;
+        if (host_alloc && host_alloc(dev)) {
+            return nullptr;
+        }
+    }
+    return ggml_backend_dev_host_buffer_type(dev);
 }
 
 llama_split_mode llama_model::split_mode() const {
@@ -3061,6 +3193,12 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
+
+    // without op_offload the cache of CPU layers stays in CPU memory, and the recurrent state where the device does not take
+    // the recurrent layers whole
+    llama_kv_cache_set_host_buffer_borrowing(cparams.op_offload);
+    llama_kv_cache_set_state_borrowing(cparams.op_offload && cparams.op_offload_min_batch > 0);
+    llama_kv_cache_set_growable(false);
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
     if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
@@ -3649,6 +3787,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 
+                        // nothing else is sized after this cache, so it may grow with use
+                        llama_kv_cache_set_growable(true);
+
                         res = new llama_kv_cache(
                                 *this,
                                 params.no_alloc,
@@ -3666,6 +3807,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 filter,
                                 nullptr,
                                 nullptr);
+
+                        llama_kv_cache_set_growable(false);
                     }
                 }
             }

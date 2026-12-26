@@ -2927,26 +2927,37 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
-
-        const int count = token_iter->second;
-
+    const auto penalize = [ctx](llama_token_data & td, int count) {
         assert(count > 0 && count <= ctx->penalty_last_n);
 
         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
+        if (td.logit <= 0) {
+            td.logit *= ctx->penalty_repeat;
         } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
+            td.logit /= ctx->penalty_repeat;
         }
 
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        td.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // the whole vocabulary in token order (penalties first in the chain): reach the counted tokens by index, not by a lookup per candidate
+    bool by_index = cur_p->size == (size_t) ctx->n_vocab;
+    for (auto it = ctx->token_count.begin(); by_index && it != ctx->token_count.end(); ++it) {
+        by_index = it->first >= 0 && (size_t) it->first < cur_p->size && cur_p->data[it->first].id == it->first;
+    }
+
+    if (by_index) {
+        for (const auto & [token, count] : ctx->token_count) {
+            penalize(cur_p->data[token], count);
+        }
+    } else {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+            if (token_iter != ctx->token_count.end()) {
+                penalize(cur_p->data[i], token_iter->second);
+            }
+        }
     }
 
     cur_p->sorted = false;

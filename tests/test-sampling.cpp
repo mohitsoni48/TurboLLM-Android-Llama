@@ -188,6 +188,47 @@ static void test_penalties(
     tester.check();
 }
 
+// the same penalties on the vocabulary in token order, reversed and without its first token
+static void test_penalties_order(const std::vector<float> & logits, const std::vector<llama_token> & last_tokens) {
+    const int32_t n_vocab = (int32_t) logits.size();
+    const float   repeat  = 1.5f;
+    const float   freq    = 0.5f;
+    const float   present = 0.25f;
+
+    std::vector<float> expected = logits;
+    for (llama_token id = 0; id < n_vocab; id++) {
+        const int count = (int) std::count(last_tokens.begin(), last_tokens.end(), id);
+        if (count > 0) {
+            expected[id] = expected[id] <= 0 ? expected[id] * repeat : expected[id] / repeat;
+            expected[id] -= float(count) * freq + float(count > 0) * present;
+        }
+    }
+
+    auto penalized = [&](std::vector<llama_token_data> cur) {
+        auto * sampler = llama_sampler_init_penalties(n_vocab, 64, repeat, freq, present);
+        for (llama_token token : last_tokens) {
+            llama_sampler_accept(sampler, token);
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+        llama_sampler_free(sampler);
+        return cur;
+    };
+
+    std::vector<llama_token_data> in_order;
+    for (llama_token id = 0; id < n_vocab; id++) {
+        in_order.push_back({ id, logits[id], 0.0f });
+    }
+
+    for (const auto & cur : { penalized(in_order),
+                              penalized(std::vector<llama_token_data>(in_order.rbegin(), in_order.rend())),
+                              penalized(std::vector<llama_token_data>(in_order.begin() + 1, in_order.end())) }) {
+        for (const auto & td : cur) {
+            GGML_ASSERT(td.logit == expected[td.id]);
+        }
+    }
+}
+
 static void test_dry(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
     const std::vector<float> & expected_probs, float dry_multiplier, float dry_base,
@@ -384,6 +425,10 @@ int main(void) {
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0},             {0.000011f, 0.249997f, 0.249997f, 0.249997f, 0.249997f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2},       {0.000023f, 0.000023f, 0.000023f, 0.499966f, 0.499966f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0.000000f, 0.000023f, 0.000023f, 0.499977f, 0.499977f}, 1.0f, 5.0f, 5.0f);
+
+    test_penalties_order({-2.0f, -0.5f, 0.0f, 0.5f, 1.0f, 2.0f, 3.0f}, {1, 3, 3, 4, 4, 4});
+    test_penalties_order({-2.0f, -0.5f, 0.0f, 0.5f, 1.0f, 2.0f, 3.0f}, {3, 3});
+    test_penalties_order({-2.0f, -0.5f, 0.0f, 0.5f, 1.0f, 2.0f, 3.0f}, {0, 1, 3, 9});
 
 
     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1}, {0.25f, 0.25f, 0.25f, 0.25f}, 1.0f, 1.1f, 2, 4, {});

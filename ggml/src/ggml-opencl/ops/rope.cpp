@@ -13,8 +13,19 @@ void ggml_cl_load_kernels_rope(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("rope.cl");
 #endif
+        std::string rope_opts = compile_opts;
+        // the fast-math sin/cos of the Mali compiler miss the f16 rope tolerance; unmeasured elsewhere, so the same on all GPUs of
+        // the generic kernels
+        if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+            for (const char * opt : { " -cl-unsafe-math-optimizations", " -cl-fast-relaxed-math" }) {
+                const size_t pos = rope_opts.find(opt);
+                if (pos != std::string::npos) {
+                    rope_opts.erase(pos, strlen(opt));
+                }
+            }
+        }
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), rope_opts);
 
         CL_CHECK((backend_ctx->rope.kernel_rope_norm_f32   = clCreateKernel(prog, "kernel_rope_norm_f32", &err), err));
         CL_CHECK((backend_ctx->rope.kernel_rope_norm_f16   = clCreateKernel(prog, "kernel_rope_norm_f16", &err), err));

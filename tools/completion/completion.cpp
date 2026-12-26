@@ -110,6 +110,12 @@ int llama_completion(int argc, char ** argv) {
         return 0;
     }
 
+    // every batch here reads the logits of its last token only: reserve one output row instead of one per token of a batch
+    // (n_vocab floats each, allocated at once by a GPU backend)
+    if (params.n_outputs_max == 0) {
+        params.n_outputs_max = 1;
+    }
+
     if (params.n_ctx != 0 && params.n_ctx < 8) {
         LOG_WRN("%s: warning: minimum context size is 8, using minimum size.\n", __func__);
         params.n_ctx = 8;

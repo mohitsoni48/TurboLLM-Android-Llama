@@ -18,6 +18,7 @@ void ggml_cl_load_kernels_silu(ggml_backend_opencl_context * backend_ctx) {
 
         CL_CHECK((backend_ctx->silu.kernel_silu        = clCreateKernel(prog, "kernel_silu", &err), err));
         CL_CHECK((backend_ctx->silu.kernel_silu_4      = clCreateKernel(prog, "kernel_silu_4", &err), err));
+        CL_CHECK((backend_ctx->kernel_silu_mul_f32_4 = clCreateKernel(prog, "kernel_silu_mul_f32_4", &err), err));
         CL_CHECK((backend_ctx->silu.kernel_silu_nc     = clCreateKernel(prog, "kernel_silu_nc", &err), err));
         CL_CHECK((backend_ctx->silu.kernel_silu_f16    = clCreateKernel(prog, "kernel_silu_f16", &err), err));
         CL_CHECK((backend_ctx->silu.kernel_silu_f16_4  = clCreateKernel(prog, "kernel_silu_f16_4", &err), err));

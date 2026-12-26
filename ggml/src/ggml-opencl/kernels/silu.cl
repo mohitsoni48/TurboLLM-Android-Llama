@@ -16,6 +16,25 @@ kernel void kernel_silu(
     dst[get_global_id(0)] = x / (1.0f + exp(-x));
 }
 
+// g * silu(z), the arithmetic of kernel_silu_4 and of the MUL after it (one fp32 product)
+kernel void kernel_silu_mul_f32_4(
+        global const float4 * z,
+        ulong                 offsetz,
+        global const float4 * g,
+        ulong                 offsetg,
+        global       float4 * dst,
+        ulong                 offsetd,
+        int                   zero // 0: keeps the compiler from merging g*(x/d), which the unfused kernels round apart
+) {
+    z   = (global const float4*)((global const char*)z + offsetz);
+    g   = (global const float4*)((global const char*)g + offsetg);
+    dst = (global float4*)((global char*)dst + offsetd);
+
+    const float4 x = z[get_global_id(0)];
+    const float4 s = as_float4(as_int4(x / (1.0f + exp(-x))) ^ zero);
+    dst[get_global_id(0)] = g[get_global_id(0)] * s;
+}
+
 kernel void kernel_silu_4(
         global float4 * src0,
         ulong offset0,

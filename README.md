@@ -9,6 +9,9 @@
 > results in immediate PR closure*. AI-generated code is fine there; AI-written
 > prose in the commit/PR is not. [PR #28593](https://github.com/ggml-org/llama.cpp/pull/28593)
 > got flagged for exactly this — don't repeat it.
+>
+> **Android:** what this fork changes for phones, how to use it in an app and the
+> GPU options are in [docs/android-fork-guide.md](docs/android-fork-guide.md).
 
 # llama.cpp
 

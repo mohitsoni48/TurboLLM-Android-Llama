@@ -1031,11 +1031,21 @@ struct llama_model {
     llama_ftype ftype() const;
 
     size_t size() const; // file size
+
+    // t is read by the CPU from a mapping of the model file (its pages are in the page cache, not copied)
+    bool is_mapped(const ggml_tensor * t) const;
+
+    // experts are read from the mapped model file (Linux): the MoE layers read the selected experts ahead
+    // (llama_moe_prefetch_op), which does work only while the process has major page faults (pages the kernel dropped)
+    bool moe_prefetch() const;
     size_t n_tensors() const;
     size_t n_devices() const;
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
+
+    // host buffer type of a device for CPU-side buffers, nullptr if they stay in plain CPU memory
+    ggml_backend_buffer_type_t dev_host_buffer_type(ggml_backend_dev_t dev) const;
     llama_split_mode split_mode() const;
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;

@@ -68,6 +68,30 @@ kernel void kernel_softplus_f32_4(
     dst[get_global_id(0)] = softplus_f32_4(src0[get_global_id(0)]);
 }
 
+// softplus(src0 + a) * m with a and m rows of ne float4, the arithmetic of kernel_add_row, kernel_softplus_f32_4 and
+// kernel_mul_row in a row (the gate of a gated delta net layer: softplus(alpha + dt_bias) * ssm_a)
+kernel void kernel_add_softplus_mul_row_f32_4(
+        global const float4 * src0,
+        ulong                 offset0,
+        global const float4 * a,
+        ulong                 offseta,
+        global const float4 * m,
+        ulong                 offsetm,
+        global       float4 * dst,
+        ulong                 offsetd,
+        int                   ne
+) {
+    src0 = (global const float4*)((global const char*)src0 + offset0);
+    a    = (global const float4*)((global const char*)a + offseta);
+    m    = (global const float4*)((global const char*)m + offsetm);
+    dst  = (global float4*)((global char*)dst + offsetd);
+
+    const uint gid  = get_global_id(0);
+    const uint idx1 = gid - (gid/ne)*ne; // get_global_id(0) % ne
+    const float4 sp = softplus_f32_4(src0[gid] + a[idx1]);
+    dst[gid] = sp * m[idx1];
+}
+
 kernel void kernel_softplus_f16(
         global const half * src0,
         ulong               offset0,

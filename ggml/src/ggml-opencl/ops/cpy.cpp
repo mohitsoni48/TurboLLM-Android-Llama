@@ -31,6 +31,10 @@ void ggml_cl_load_kernels_cpy(ggml_backend_opencl_context * backend_ctx) {
             if (err_flat == CL_SUCCESS) {
                 backend_ctx->cpy.kernel_cpy_f32_f32_flat = k;
             }
+            k = clCreateKernel(prog, "kernel_cpy_u32_flat", &err_flat);
+            if (err_flat == CL_SUCCESS) {
+                backend_ctx->kernel_cpy_u32_flat = k;
+            }
         }
         CL_CHECK((backend_ctx->cpy.kernel_cpy_i32_i32 = clCreateKernel(prog, "kernel_cpy_i32_i32", &err), err));
         CL_CHECK((backend_ctx->cpy.kernel_cpy_i32_f32 = clCreateKernel(prog, "kernel_cpy_i32_f32", &err), err));
@@ -39,6 +43,90 @@ void ggml_cl_load_kernels_cpy(ggml_backend_opencl_context * backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+}
+
+// CPY between f32 and q8_0 / q4_0, see ggml_cl_cpy_q_supported: four work-items per block. The quantized tensor is in plain
+// blocks, or in the SoA layout set_tensor converts it to (a cache restored from a saved state), which SET_ROWS also writes.
+static void ggml_cl_cpy_q(ggml_backend_t backend, const ggml_tensor * src, const ggml_tensor * dst) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+
+    const bool to_q = src->type == GGML_TYPE_F32;
+    const ggml_tensor * qt = to_q ? dst : src;
+    const ggml_tensor * ft = to_q ? src : dst;
+    const bool q8  = qt->type == GGML_TYPE_Q8_0;
+    const bool soa = q8 ? ggml_cl_is_q8_0_soa(qt) : ggml_cl_is_q4_0_soa(qt);
+    cl_kernel kernel = (q8 ? backend_ctx->kernel_cpy_q8_0 : backend_ctx->kernel_cpy_q4_0)[to_q ? 0 : 1];
+    GGML_ASSERT(kernel != nullptr);
+
+    ggml_tensor_extra_cl * extraf = (ggml_tensor_extra_cl *) ft->extra;
+    const cl_ulong offf = extraf->offset + ft->view_offs;
+    cl_mem   p = nullptr, q = nullptr, d = nullptr;
+    cl_ulong offp = 0, blk0 = 0;
+    if (soa) {
+        const ggml_tensor * root = qt->view_src != nullptr ? qt->view_src : qt;
+        if (q8) {
+            ggml_tensor_extra_cl_q8_0 * e = (ggml_tensor_extra_cl_q8_0 *) root->extra;
+            q = e->q;
+            d = e->d;
+        } else {
+            ggml_tensor_extra_cl_q4_0 * e = (ggml_tensor_extra_cl_q4_0 *) root->extra;
+            q = e->q;
+            d = e->d;
+        }
+        p    = q;
+        blk0 = qt->view_offs / ggml_type_size(qt->type);
+    } else {
+        ggml_tensor_extra_cl * extraq = (ggml_tensor_extra_cl *) qt->extra;
+        p    = extraq->data_device;
+        offp = extraq->offset + qt->view_offs;
+        q    = p;
+        d    = p;
+    }
+    const cl_ulong nblk  = (cl_ulong) (ggml_nelements(qt) / ggml_blck_size(qt->type));
+    const cl_int   soa_i = soa ? 1 : 0;
+
+    CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extraf->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offf));
+    CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &p));
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &offp));
+    CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &q));
+    CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_mem),   &d));
+    CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &blk0));
+    CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_int),   &soa_i));
+    CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_ulong), &nblk));
+
+    // four work-items per block, in work-groups of at most CPYQ_WG (64) of them
+    const size_t lsz   = MIN((size_t) 64, backend_ctx->max_workgroup_size & ~(size_t) 3);
+    const size_t items = (size_t) nblk*4;
+    size_t global_work_size[] = { (items + lsz - 1)/lsz*lsz, 1, 1 };
+    size_t local_work_size[]  = { lsz, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, local_work_size, dst);
+}
+
+// CPY between a contiguous f32 tensor and a contiguous q8_0 or q4_0 tensor of as many elements, as the K-shift of a quantized
+// cache does: the cache is cast to f32, rotated and copied back, and the cache cannot leave this device's buffer for a CPU copy
+bool ggml_cl_cpy_q_supported(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
+    if (op->op != GGML_OP_CPY) {
+        return false;
+    }
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * dst = op->src[1];
+    const bool to_q   = src->type == GGML_TYPE_F32 && (dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0);
+    const bool from_q = dst->type == GGML_TYPE_F32 && (src->type == GGML_TYPE_Q8_0 || src->type == GGML_TYPE_Q4_0);
+    if (!to_q && !from_q) {
+        return false;
+    }
+    const ggml_tensor * qt = to_q ? dst : src;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    // the Adreno kernels keep some converted tensors transposed or unshuffled: the plain blocks only (a cache is never converted)
+    if (backend_ctx->gpu_family == ADRENO && (ggml_cl_is_q8_0_soa(qt) || ggml_cl_is_q4_0_soa(qt))) {
+        return false;
+    }
+#else
+    GGML_UNUSED(backend_ctx);
+#endif
+    return ggml_is_contiguous(src) && ggml_is_contiguous(dst) && ggml_nelements(src) == ggml_nelements(dst) &&
+           qt->ne[0] % ggml_blck_size(qt->type) == 0 && qt->view_offs % ggml_type_size(qt->type) == 0;
 }
 
 void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -50,6 +138,12 @@ void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
     // GGML_OP_CPY happens between src0 and src1.
     // GGML_OP_DUP and GGML_OP_CONT happen between src0 and dst.
     UNUSED(dst);
+
+    if ((src0->type == GGML_TYPE_F32 && (src1->type == GGML_TYPE_Q8_0 || src1->type == GGML_TYPE_Q4_0)) ||
+        (src1->type == GGML_TYPE_F32 && (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0))) {
+        ggml_cl_cpy_q(backend, src0, src1);
+        return;
+    }
 
     GGML_TENSOR_LOCALS(int,      ne0, src0, ne);
     GGML_TENSOR_LOCALS(cl_ulong, nb0, src0, nb);

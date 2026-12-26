@@ -5,6 +5,11 @@
 #include <mutex>
 #include <shared_mutex>
 
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
     return _aligned_malloc(size, align);
@@ -283,7 +288,7 @@ void * ggml_vk_host_malloc(size_t size) {
 
     ggml_vk_instance_init();
 
-    if (vk_instance.multi_device) {
+    if (vk_instance.multi_device || vk_instance.host_import_uma) {
         const size_t align      = std::max<size_t>(vk_instance.host_import_alignment, TENSOR_ALIGNMENT);
         const size_t alloc_size = (size + align - 1) / align * align;
 
@@ -326,6 +331,44 @@ void * ggml_vk_host_malloc(size_t size) {
     return buf->ptr;
 }
 
+// Zero a host allocation by giving its pages back to the kernel, which returns them zeroed on first use, so a new KV cache
+// takes memory only where it is written. Not for memory the device has imported (it holds those pages): the caller then writes zeros.
+bool ggml_vk_host_zero_lazy(void * ptr, size_t size) {
+#ifdef __linux__
+    if (!vk_instance.host_import_uma) {
+        return false;
+    }
+    std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+    const size_t index = ggml_vk_host_allocation_find(ptr);
+    if (index == SIZE_MAX) {
+        return false;
+    }
+    const vk_host_allocation & entry = vk_instance.host_allocations[index];
+    if (entry.base != ptr || size > entry.size || entry.owner != nullptr || !entry.imports.empty()) {
+        return false;
+    }
+    for (const auto & view : entry.views) {
+        if (view != nullptr) {
+            return false;
+        }
+    }
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    uint8_t * data  = (uint8_t *) ptr;
+    uint8_t * first = (uint8_t *) (((uintptr_t) data + page - 1) / page * page);
+    uint8_t * last  = (uint8_t *) (((uintptr_t) data + size) / page * page);
+    if (last <= first || madvise(first, last - first, MADV_DONTNEED) != 0) {
+        return false;
+    }
+    memset(data, 0, first - data);
+    memset(last, 0, data + size - last);
+    return true;
+#else
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
 void ggml_vk_host_free(void * ptr) {
     if (ptr == nullptr) {
         return;
@@ -347,12 +390,15 @@ void ggml_vk_host_free(void * ptr) {
     for (auto & view : entry.views) {
         ggml_vk_destroy_buffer(view);
     }
-    if (vk_instance.multi_device) {
+    for (auto & import : entry.imports) {
+        ggml_vk_destroy_buffer(import.buf);
+    }
+    if (vk_instance.multi_device || vk_instance.host_import_uma) {
         portable_aligned_free(entry.base);
     }
 }
 
-void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset) {
+static void ggml_vk_host_get_impl(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset, bool allow_noncoherent, size_t size = 1) {
     buf = nullptr;
     buf_offset = 0;
 
@@ -363,6 +409,39 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
         return;
     }
     vk_host_allocation & entry = vk_instance.host_allocations[index];
+
+    if (vk_instance.host_import_uma && entry.owner == nullptr) {
+        // host buffers are non-coherent, copies use staging
+        if (!allow_noncoherent) {
+            return;
+        }
+        const size_t offset = (const uint8_t *) ptr - (const uint8_t *) entry.base;
+        const size_t end    = std::min(offset + size, entry.size);
+        for (const auto & import : entry.imports) {
+            if (import.begin <= offset && end <= import.end) {
+                buf = import.buf;
+                buf_offset = offset - import.begin;
+                return;
+            }
+        }
+        if (vk_instance.host_import_failed & (1u << device->idx)) {
+            return;
+        }
+        // a chunk grid keeps the number of distinct imports small when tensors move around the buffer between graphs
+        const size_t chunk = 4u << 20;
+        vk_host_import import;
+        import.begin = offset / chunk * chunk;
+        import.end   = std::min(CEIL_DIV(end, chunk) * chunk, entry.size);
+        import.buf   = ggml_vk_buffer_from_host_ptr(const_cast<vk_device&>(device), (uint8_t *) entry.base + import.begin, import.end - import.begin);
+        if (import.buf == nullptr) {
+            vk_instance.host_import_failed |= 1u << device->idx;
+            return;
+        }
+        entry.imports.push_back(import);
+        buf = import.buf;
+        buf_offset = offset - import.begin;
+        return;
+    }
 
     if (entry.views[device->idx] == nullptr) {
         const uint32_t bit = 1u << device->idx;
@@ -379,8 +458,106 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
         }
     }
 
+    // copies through non-coherent memory would need cache maintenance, they use staging instead
+    if (!allow_noncoherent && !(entry.views[device->idx]->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
+        return;
+    }
+
     buf = entry.views[device->idx];
     buf_offset = (const uint8_t *) ptr - (const uint8_t *) entry.base;
+}
+
+void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset) {
+    ggml_vk_host_get_impl(device, ptr, buf, buf_offset, false);
+}
+
+static void ggml_vk_imported_buffer_free(ggml_backend_buffer_t buffer) {
+    vk_host_allocation entry;
+    {
+        std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+        for (size_t i = 0; i < vk_instance.host_allocations.size(); i++) {
+            if (vk_instance.host_allocations[i].owner == buffer) {
+                entry = std::move(vk_instance.host_allocations[i]);
+                vk_instance.host_allocations.erase(vk_instance.host_allocations.begin() + i);
+                break;
+            }
+        }
+    }
+    for (auto & view : entry.views) {
+        ggml_vk_destroy_buffer(view);
+    }
+    GGML_ASSERT(entry.owner_free != nullptr);
+    entry.owner_free(buffer);
+}
+
+// Import a whole CPU buffer once, widened to whole pages. The import is released when the buffer is freed.
+bool ggml_vk_host_import_buffer(vk_device & device, ggml_backend_buffer_t buffer) {
+    std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+    for (const auto & entry : vk_instance.host_allocations) {
+        if (entry.owner == buffer) {
+            return entry.views[device->idx] != nullptr;
+        }
+    }
+    if (vk_instance.host_import_failed & (1u << device->idx)) {
+        return false;
+    }
+    const uintptr_t align = vk_instance.host_import_alignment;
+    const uintptr_t base  = (uintptr_t) ggml_backend_buffer_get_base(buffer);
+    const uintptr_t begin = base / align * align;
+    const uintptr_t end   = CEIL_DIV(base + ggml_backend_buffer_get_size(buffer), align) * align;
+
+    vk_host_allocation entry;
+    entry.base = (void *) begin;
+    entry.size = end - begin;
+    entry.views[device->idx] = ggml_vk_buffer_from_host_ptr(device, entry.base, entry.size);
+    if (entry.views[device->idx] == nullptr) {
+        vk_instance.host_import_failed |= 1u << device->idx;
+        GGML_LOG_WARN("ggml_vulkan: %s: importing a CPU buffer failed, it stays on the CPU\n", device->name.c_str());
+        return false;
+    }
+    entry.owner      = buffer;
+    entry.owner_free = buffer->iface.free_buffer;
+    buffer->iface.free_buffer = ggml_vk_imported_buffer_free;
+    vk_instance.host_allocations.push_back(std::move(entry));
+    return true;
+}
+
+static void ggml_vk_host_sync_range(const vk_buffer & buf, size_t offset, size_t size, bool flush) {
+    const size_t atom  = buf->device->properties.limits.nonCoherentAtomSize;
+    const size_t begin = offset / atom * atom;
+    const size_t end   = std::min(CEIL_DIV(offset + size, atom) * atom, buf->size);
+    const vk::MappedMemoryRange range(buf->device_memory, begin, end - begin);
+    if (flush) {
+        buf->device->device.flushMappedMemoryRanges(range);
+    } else {
+        buf->device->device.invalidateMappedMemoryRanges(range);
+    }
+}
+
+void ggml_vk_host_invalidate(const vk_host_range & range) {
+    ggml_vk_host_sync_range(range.buf, range.offset, range.size, false);
+}
+
+// Resolve a tensor in host memory for use by a shader. Non-coherent memory gets its CPU writes flushed to the GPU first.
+void ggml_vk_host_get_compute(const vk_device& device, const ggml_tensor * tensor, vk_buffer& buf, size_t& buf_offset, bool flush) {
+    ggml_vk_host_get_impl(device, tensor->data, buf, buf_offset, true, std::max<size_t>(ggml_nbytes(tensor), 1));
+    const ggml_backend_buffer_t tbuf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (!buf && tbuf && ggml_vk_buft_is_cpu_side(tbuf->buft)) {
+        GGML_ABORT("ggml_vulkan: tensor %s is in a CPU buffer that is not imported into the device", tensor->name);
+    }
+    if (!buf || !flush || (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
+        return;
+    }
+    if (tbuf && tbuf->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        // weights are written once at load time, flush the whole allocation on first use
+        std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+        if (!buf->host_weights_flushed) {
+            ggml_vk_host_sync_range(buf, 0, buf->size, true);
+            buf->host_weights_flushed = true;
+        }
+        return;
+    }
+    ggml_vk_host_sync_range(buf, buf_offset, ggml_nbytes(tensor), true);
 }
 
 void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
@@ -1073,13 +1250,27 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
         return {};
     }
 
-    const vk::MemoryPropertyFlags property_flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached;
+    // without a coherent + cached type, import as non-coherent cached memory and do the cache maintenance explicitly
+    const vk::MemoryPropertyFlags property_flags = vk_instance.host_import_uma ?
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached :
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached;
 
     vk_buffer buf {};
     try {
         buf = ggml_vk_create_buffer(device, size, { property_flags }, ptr);
     } catch (vk::SystemError& e) {
         GGML_LOG_WARN("ggml_vulkan: Failed ggml_vk_create_buffer (%s)\n", e.what());
+        return {};
+    }
+    if (buf && !(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
+        // flush and invalidate need the memory to be mapped
+        try {
+            (void) device->device.mapMemory(buf->device_memory, 0, VK_WHOLE_SIZE);
+        } catch (vk::SystemError& e) {
+            GGML_LOG_WARN("ggml_vulkan: Failed to map imported memory (%s)\n", e.what());
+            ggml_vk_destroy_buffer(buf);
+            return {};
+        }
     }
 
     return buf;

@@ -19,6 +19,7 @@ void ggml_cl_load_kernels_rms_norm(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm     = clCreateKernel(prog, "kernel_rms_norm", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul = clCreateKernel(prog, "kernel_rms_norm_mul", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_add = clCreateKernel(prog, "kernel_rms_norm_mul_add", &err), err));
+        CL_CHECK((backend_ctx->kernel_rms_norm_scale2 = clCreateKernel(prog, "kernel_rms_norm_scale2", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -66,6 +67,7 @@ void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor *
     size_t sgs;
     if (backend_ctx->gpu_family == ADRENO) sgs = 64;
     else if (backend_ctx->gpu_family == INTEL) sgs = 32;
+    else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) sgs = 16;
     else GGML_ASSERT(false && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->rms_norm.kernel_rms_norm_mul_add;
@@ -75,6 +77,8 @@ void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor *
     while (nth < ne00 && nth < max_workgroup_size) nth *= 2;
     nth = MIN(nth, max_workgroup_size);
     nth = MIN(nth, ne00);
+    // the kernel reduces one partial sum per subgroup with a single subgroup
+    nth = MIN(nth, (int)(sgs*sgs));
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[]  = {(size_t)nth, 1, 1};
@@ -170,6 +174,8 @@ void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const gg
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -195,6 +201,10 @@ void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const gg
 void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor) {
     GGML_ASSERT(mul_tensor);
     GGML_ASSERT(rms_norm_tensor);
+
+    if (ggml_cl_rms_norm_mul_rows(backend, rms_norm_tensor, mul_tensor)) {
+        return;
+    }
 
     // src0 is the src of rms_norm, src1 is the other src of mul (one being rms_norm)
     const ggml_tensor * src0 = rms_norm_tensor->src[0];
@@ -257,6 +267,8 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (ggml_cl_sg16_family(backend_ctx->gpu_family)) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -270,6 +282,8 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
     }
     nth = MIN(nth, max_workgroup_size);
     nth = MIN(nth, ne00);
+    // the kernel reduces one partial sum per subgroup with a single subgroup
+    nth = MIN(nth, (int)(sgs*sgs));
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};

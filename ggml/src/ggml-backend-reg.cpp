@@ -209,6 +209,38 @@ struct ggml_backend_registry {
         for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); i++) {
             register_device(ggml_backend_reg_dev_get(reg, i));
         }
+
+        // backends that read CPU buffer types get the CPU backend's registry, whichever registers first
+        if (reg_is_cpu(reg)) {
+            for (auto & entry : backends) {
+                if (entry.reg != reg) {
+                    set_cpu_reg(entry.reg, reg);
+                }
+            }
+        } else {
+            for (auto & entry : backends) {
+                if (reg_is_cpu(entry.reg)) {
+                    set_cpu_reg(reg, entry.reg);
+                    break;
+                }
+            }
+        }
+    }
+
+    static bool reg_is_cpu(ggml_backend_reg_t reg) {
+        for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); i++) {
+            if (ggml_backend_dev_type(ggml_backend_reg_dev_get(reg, i)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void set_cpu_reg(ggml_backend_reg_t reg, ggml_backend_reg_t cpu_reg) {
+        auto set_fn = (ggml_backend_set_cpu_reg_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_cpu_reg");
+        if (set_fn) {
+            set_fn(cpu_reg);
+        }
     }
 
     void register_device(ggml_backend_dev_t device) {

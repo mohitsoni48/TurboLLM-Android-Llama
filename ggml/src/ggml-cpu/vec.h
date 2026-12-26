@@ -71,6 +71,11 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_fp16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// ggml_vec_dot_f16_f32 of one F16 row x and four F32 rows vy[0..3] (results s[0], s[bs], s[2*bs], s[3*bs]), each computed as
+// the one-row function computes it
+void ggml_vec_dot_f16_f32_c4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * const * vy);
+#endif
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
@@ -469,6 +474,163 @@ inline static void ggml_vec_mad_f16_f32(const int n, float * GGML_RESTRICT y, co
     for (; i < n; ++i) {
         y[i] += GGML_CPU_FP16_TO_FP32(x[i])*v;
     }
+}
+
+// s[r] = dot(x[r], y) for four F16 rows x and one F32 row y, the four sums hide the FMA latency of each other
+inline static void ggml_vec_dot4_f16_f32(const int n, float * GGML_RESTRICT s, const ggml_fp16_t * const * x, const float * GGML_RESTRICT y) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)
+    float32x4_t acc[4][2];
+    for (int r = 0; r < 4; ++r) {
+        acc[r][0] = vdupq_n_f32(0.0f);
+        acc[r][1] = vdupq_n_f32(0.0f);
+    }
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t y0 = vld1q_f32(y + i + 0);
+        const float32x4_t y1 = vld1q_f32(y + i + 4);
+        for (int r = 0; r < 4; ++r) {
+            const float16x8_t ax = vld1q_f16((const __fp16 *)(x[r] + i));
+            acc[r][0] = vfmaq_f32(acc[r][0], vcvt_f32_f16(vget_low_f16 (ax)), y0);
+            acc[r][1] = vfmaq_f32(acc[r][1], vcvt_f32_f16(vget_high_f16(ax)), y1);
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        float sum = vaddvq_f32(vaddq_f32(acc[r][0], acc[r][1]));
+        for (int j = i; j < n; ++j) {
+            sum += GGML_CPU_FP16_TO_FP32(x[r][j])*y[j];
+        }
+        s[r] = sum;
+    }
+#else
+    for (int r = 0; r < 4; ++r) {
+        ggml_vec_dot_f16_f32(n, s + r, 0, x[r], 0, y, 0, 1);
+    }
+#endif
+}
+
+// y (F32) += x[0]*v[0] + x[1]*v[1] + x[2]*v[2] + x[3]*v[3] (x F16), one pass over y for four rows
+inline static void ggml_vec_mad4_f16_f32(const int n, float * GGML_RESTRICT y, const ggml_fp16_t * const * x, const float * v) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)
+    int i = 0;
+    const float32x4_t v0 = vdupq_n_f32(v[0]);
+    const float32x4_t v1 = vdupq_n_f32(v[1]);
+    const float32x4_t v2 = vdupq_n_f32(v[2]);
+    const float32x4_t v3 = vdupq_n_f32(v[3]);
+    for (; i + 8 <= n; i += 8) {
+        const float16x8_t a0 = vld1q_f16((const __fp16 *)(x[0] + i));
+        const float16x8_t a1 = vld1q_f16((const __fp16 *)(x[1] + i));
+        const float16x8_t a2 = vld1q_f16((const __fp16 *)(x[2] + i));
+        const float16x8_t a3 = vld1q_f16((const __fp16 *)(x[3] + i));
+        float32x4_t lo = vld1q_f32(y + i + 0);
+        float32x4_t hi = vld1q_f32(y + i + 4);
+        lo = vfmaq_f32(lo, vcvt_f32_f16(vget_low_f16 (a0)), v0);
+        hi = vfmaq_f32(hi, vcvt_f32_f16(vget_high_f16(a0)), v0);
+        lo = vfmaq_f32(lo, vcvt_f32_f16(vget_low_f16 (a1)), v1);
+        hi = vfmaq_f32(hi, vcvt_f32_f16(vget_high_f16(a1)), v1);
+        lo = vfmaq_f32(lo, vcvt_f32_f16(vget_low_f16 (a2)), v2);
+        hi = vfmaq_f32(hi, vcvt_f32_f16(vget_high_f16(a2)), v2);
+        lo = vfmaq_f32(lo, vcvt_f32_f16(vget_low_f16 (a3)), v3);
+        hi = vfmaq_f32(hi, vcvt_f32_f16(vget_high_f16(a3)), v3);
+        vst1q_f32(y + i + 0, lo);
+        vst1q_f32(y + i + 4, hi);
+    }
+    for (; i < n; ++i) {
+        y[i] += GGML_CPU_FP16_TO_FP32(x[0][i])*v[0] + GGML_CPU_FP16_TO_FP32(x[1][i])*v[1] + GGML_CPU_FP16_TO_FP32(x[2][i])*v[2] + GGML_CPU_FP16_TO_FP32(x[3][i])*v[3];
+    }
+#else
+    for (int j = 0; j < 4; ++j) {
+        ggml_vec_mad_f16_f32(n, y, x[j], v[j]);
+    }
+#endif
+}
+
+// s[4*j + r] = dot(x[r], y[j]) for four F16 rows x and two F32 rows y, each x row is loaded and widened once
+inline static void ggml_vec_dot4x2_f16_f32(const int n, float * GGML_RESTRICT s, const ggml_fp16_t * const * x, const float * const * y) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)
+    float32x4_t acc[2][4][2];
+    for (int j = 0; j < 2; ++j) {
+        for (int r = 0; r < 4; ++r) {
+            acc[j][r][0] = vdupq_n_f32(0.0f);
+            acc[j][r][1] = vdupq_n_f32(0.0f);
+        }
+    }
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t y00 = vld1q_f32(y[0] + i + 0);
+        const float32x4_t y01 = vld1q_f32(y[0] + i + 4);
+        const float32x4_t y10 = vld1q_f32(y[1] + i + 0);
+        const float32x4_t y11 = vld1q_f32(y[1] + i + 4);
+        for (int r = 0; r < 4; ++r) {
+            const float16x8_t ax = vld1q_f16((const __fp16 *)(x[r] + i));
+            const float32x4_t lo = vcvt_f32_f16(vget_low_f16 (ax));
+            const float32x4_t hi = vcvt_f32_f16(vget_high_f16(ax));
+            acc[0][r][0] = vfmaq_f32(acc[0][r][0], lo, y00);
+            acc[0][r][1] = vfmaq_f32(acc[0][r][1], hi, y01);
+            acc[1][r][0] = vfmaq_f32(acc[1][r][0], lo, y10);
+            acc[1][r][1] = vfmaq_f32(acc[1][r][1], hi, y11);
+        }
+    }
+    for (int j = 0; j < 2; ++j) {
+        for (int r = 0; r < 4; ++r) {
+            float sum = vaddvq_f32(vaddq_f32(acc[j][r][0], acc[j][r][1]));
+            for (int k = i; k < n; ++k) {
+                sum += GGML_CPU_FP16_TO_FP32(x[r][k])*y[j][k];
+            }
+            s[4*j + r] = sum;
+        }
+    }
+#else
+    for (int j = 0; j < 2; ++j) {
+        for (int r = 0; r < 4; ++r) {
+            ggml_vec_dot_f16_f32(n, s + 4*j + r, 0, x[r], 0, y[j], 0, 1);
+        }
+    }
+#endif
+}
+
+// y[j] (F32) += x[0]*v[4*j + 0] + ... + x[3]*v[4*j + 3] (x F16) for two accumulators y, each x row is loaded and widened once
+inline static void ggml_vec_mad4x2_f16_f32(const int n, float * const * y, const ggml_fp16_t * const * x, const float * v) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)
+    int i = 0;
+    float32x4_t w[2][4];
+    for (int j = 0; j < 2; ++j) {
+        for (int r = 0; r < 4; ++r) {
+            w[j][r] = vdupq_n_f32(v[4*j + r]);
+        }
+    }
+    float * GGML_RESTRICT y0 = y[0];
+    float * GGML_RESTRICT y1 = y[1];
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t a0 = vld1q_f32(y0 + i + 0);
+        float32x4_t a1 = vld1q_f32(y0 + i + 4);
+        float32x4_t b0 = vld1q_f32(y1 + i + 0);
+        float32x4_t b1 = vld1q_f32(y1 + i + 4);
+        for (int r = 0; r < 4; ++r) {
+            const float16x8_t ax = vld1q_f16((const __fp16 *)(x[r] + i));
+            const float32x4_t lo = vcvt_f32_f16(vget_low_f16 (ax));
+            const float32x4_t hi = vcvt_f32_f16(vget_high_f16(ax));
+            a0 = vfmaq_f32(a0, lo, w[0][r]);
+            a1 = vfmaq_f32(a1, hi, w[0][r]);
+            b0 = vfmaq_f32(b0, lo, w[1][r]);
+            b1 = vfmaq_f32(b1, hi, w[1][r]);
+        }
+        vst1q_f32(y0 + i + 0, a0);
+        vst1q_f32(y0 + i + 4, a1);
+        vst1q_f32(y1 + i + 0, b0);
+        vst1q_f32(y1 + i + 4, b1);
+    }
+    for (; i < n; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            y[j][i] += GGML_CPU_FP16_TO_FP32(x[0][i])*v[4*j + 0] + GGML_CPU_FP16_TO_FP32(x[1][i])*v[4*j + 1] + GGML_CPU_FP16_TO_FP32(x[2][i])*v[4*j + 2] + GGML_CPU_FP16_TO_FP32(x[3][i])*v[4*j + 3];
+        }
+    }
+#else
+    for (int j = 0; j < 2; ++j) {
+        for (int r = 0; r < 4; ++r) {
+            ggml_vec_mad_f16_f32(n, y[j], x[r], v[4*j + r]);
+        }
+    }
+#endif
 }
 
 inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float v) {
@@ -1137,6 +1299,53 @@ https://github.com/openvinotoolkit/openvino/blob/master/src/plugins/intel_cpu/sr
 #endif
 
 #if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+
+// NEON versions of ggml_v_expf, ggml_v_silu and ggml_v_gelu_quick below for SVE builds: the same operations on four
+// lanes, so the same result for every element. With 128-bit SVE vectors (the Arm phone cores so far) the loops in
+// vec.cpp run them on whole vectors, several times faster than the SVE functions (SwiGLU 5x, softmax 3.6x on a
+// Cortex-X4), and leave only the last partial vector to the SVE function.
+inline static float32x4_t ggml_v_expf_neon(float32x4_t x) {
+    const float32x4_t r = vdupq_n_f32(0x1.8p23f);
+    const float32x4_t z = vfmaq_f32(r, x, vdupq_n_f32(0x1.715476p+0f));
+    const float32x4_t n = vsubq_f32(z, r);
+    const float32x4_t b = vfmsq_f32(vfmsq_f32(x, n, vdupq_n_f32(0x1.62e4p-1f)), n,
+                                    vdupq_n_f32(0x1.7f7d1cp-20f));
+    const uint32x4_t e = vshlq_n_u32(vreinterpretq_u32_f32(z), 23);
+    const float32x4_t k = vreinterpretq_f32_u32(vaddq_u32(e, vreinterpretq_u32_f32(vdupq_n_f32(1))));
+    const uint32x4_t c = vcagtq_f32(n, vdupq_n_f32(126));
+    const float32x4_t u = vmulq_f32(b, b);
+    const float32x4_t j = vfmaq_f32(
+        vmulq_f32(vdupq_n_f32(0x1.ffffecp-1f), b),
+        vfmaq_f32(vfmaq_f32(vdupq_n_f32(0x1.fffdb6p-2f), vdupq_n_f32(0x1.555e66p-3f), b),
+                  vfmaq_f32(vdupq_n_f32(0x1.573e2ep-5f), vdupq_n_f32(0x1.0e4020p-7f), b), u), u);
+    if (!vpaddd_u64(vreinterpretq_u64_u32(c)))
+        return vfmaq_f32(k, j, k);
+    const uint32x4_t d = vandq_u32(vclezq_f32(n), vdupq_n_u32(0x82000000));
+    const float32x4_t s1 = vreinterpretq_f32_u32(vaddq_u32(d, vdupq_n_u32(0x7f000000)));
+    const float32x4_t s2 = vreinterpretq_f32_u32(vsubq_u32(e, d));
+    return vbslq_f32(vcagtq_f32(n, vdupq_n_f32(192)), vmulq_f32(s1, s1),
+                     vbslq_f32(c, vmulq_f32(vfmaq_f32(s2, s2, j), s1), vfmaq_f32(k, k, j)));
+}
+
+inline static float32x4_t ggml_v_silu_neon(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t neg_x = vsubq_f32(zero, x);
+    const float32x4_t exp_neg_x = ggml_v_expf_neon(neg_x);
+    const float32x4_t one_plus_exp_neg_x = vaddq_f32(one, exp_neg_x);
+    return vdivq_f32(x, one_plus_exp_neg_x);
+}
+
+inline static float32x4_t ggml_v_gelu_quick_neon(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t exp_cx = ggml_v_expf_neon(vmulq_n_f32(x, GELU_QUICK_COEF));
+    return vdivq_f32(x, vaddq_f32(one, exp_cx));
+}
+
+// true where the loops take the NEON functions above
+inline static bool ggml_sve_use_neon(void) {
+    return svcntw() == 4;
+}
 
 inline static svfloat32_t ggml_v_expf(svbool_t pg, svfloat32_t x) {
     const svfloat32_t r = svdup_n_f32_x(pg, 0x1.8p23f);

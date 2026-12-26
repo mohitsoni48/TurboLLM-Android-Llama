@@ -138,6 +138,7 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_draft_vocab(int32_t n_vocab);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -461,6 +462,10 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // llama_kv_cache_storage_epoch() when the previous graph was built, and when the compute buffers were reserved
+    uint64_t kv_storage_epoch_prev    = 0;
+    uint64_t kv_storage_epoch_reserve = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

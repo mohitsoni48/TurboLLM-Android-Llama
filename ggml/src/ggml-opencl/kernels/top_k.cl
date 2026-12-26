@@ -72,9 +72,26 @@ void top_k_select(
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
+        // sums of 16 buckets in parallel, then one thread finds the group and the bucket in it
+        if (tid < 16) {
+            uint sum = 0;
+            for (int b = 0; b < 16; ++b) {
+                sum += hist[16*tid + b];
+            }
+            hist[259 + tid] = sum;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
         if (tid == 0) {
             uint above = 0;
-            for (int b = 255; b >= 0; --b) {
+            int g = 15;
+            for (; g > 0; --g) {
+                const uint sum = hist[259 + g];
+                if (above + sum >= rank) {
+                    break;
+                }
+                above += sum;
+            }
+            for (int b = 16*g + 15; b >= 16*g; --b) {
                 uint count = hist[b];
                 if (above + count >= rank) {
                     hist[256] = b;

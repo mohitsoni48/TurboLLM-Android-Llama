@@ -2165,7 +2165,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         const std::string kernel_src = read_file("quant_a_q8_1.cl");
 #endif
         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1 = clCreateKernel(prog, "kernel_quant_a_q8_1", &err), err));
+        CL_CHECK((backend_ctx->kernel_quant_a_q8_1 = clCreateKernel(prog, "kernel_quant_a_q8_1", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -3432,18 +3432,20 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         cl_program prog =
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
+        // the kernels with sub_group_shuffle exist only with a shuffle extension; the program is built on first use, so
+        // clCreateKernel cannot tell
         cl_int err_x8gi = CL_SUCCESS;
-        backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa4_img =
+        backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa4_img = !backend_ctx->has_subgroup_shuffle ? nullptr :
             clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_x8_gqa4_img", &err_x8gi);
         if (err_x8gi != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa4_img = nullptr; }
 
         cl_int err_x8gi_r4 = CL_SUCCESS;
-        backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img =
+        backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img = !backend_ctx->has_subgroup_shuffle ? nullptr :
             clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img", &err_x8gi_r4);
         if (err_x8gi_r4 != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img = nullptr; }
 
         cl_int err_r2dk256 = CL_SUCCESS;
-        backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img =
+        backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img = !backend_ctx->has_subgroup_shuffle ? nullptr :
             clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img", &err_r2dk256);
         if (err_r2dk256 != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img = nullptr; }
 
@@ -4342,7 +4344,7 @@ static bool ggml_cl_mul_mat_q2_0_dp4a(ggml_backend_t backend, const ggml_tensor 
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -4613,7 +4615,7 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
             CL_CHECK((b_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             cl_int    tb = (cl_int)((size_t)N * (K / 32));
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -4968,7 +4970,7 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             }
 
             cl_int n_blocks = (cl_int)((size_t)N * (K / 32));
-            cl_kernel kernel_quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel kernel_quant = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(kernel_quant, 0, sizeof(cl_mem), &b_sub_buf));
             CL_CHECK(clSetKernelArg(kernel_quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(kernel_quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -5024,7 +5026,7 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -5457,7 +5459,7 @@ void ggml_cl_mul_mat_q5_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -5885,7 +5887,7 @@ void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -6218,7 +6220,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks_pad * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -6303,7 +6305,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -6840,7 +6842,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
         }
 
         cl_int n_blocks = (cl_int)((size_t)N * (K / 32));
-        cl_kernel kernel_quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+        cl_kernel kernel_quant = backend_ctx->kernel_quant_a_q8_1;
         CL_CHECK(clSetKernelArg(kernel_quant, 0, sizeof(cl_mem), &b_sub_buf));
         CL_CHECK(clSetKernelArg(kernel_quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
         CL_CHECK(clSetKernelArg(kernel_quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -6942,7 +6944,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
             CL_CHECK((b_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             cl_int    tb = (cl_int)((size_t)N * (K / 32));
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -7404,7 +7406,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tbq = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub_buf));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -7466,7 +7468,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             }
 
             cl_int n_blocks = (cl_int)((size_t)N * (K / 32));
-            cl_kernel kernel_quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel kernel_quant = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(kernel_quant, 0, sizeof(cl_mem), &b_sub_buf));
             CL_CHECK(clSetKernelArg(kernel_quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(kernel_quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -7579,7 +7581,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub_buf));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -7848,7 +7850,7 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
             CL_CHECK((b_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             cl_int    tb = (cl_int)((size_t)N * (K / 32));
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -8240,7 +8242,7 @@ void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub_buf));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -8498,7 +8500,7 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
             CL_CHECK((b_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             cl_int    tb = (cl_int)((size_t)N * (K / 32));
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -8923,7 +8925,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             }
 
             cl_int n_blocks = (cl_int)((size_t)N * (K / 32));
-            cl_kernel kernel_quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel kernel_quant = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(kernel_quant, 0, sizeof(cl_mem), &b_sub_buf));
             CL_CHECK(clSetKernelArg(kernel_quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(kernel_quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -8982,7 +8984,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            cl_kernel qk = backend_ctx->kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &b_sub_buf));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -9157,7 +9159,7 @@ static bool ggml_cl_mul_mat_q2_K_dp4a(ggml_backend_t backend, const ggml_tensor 
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -9215,7 +9217,7 @@ static bool ggml_cl_mul_mat_q3_K_dp4a(ggml_backend_t backend, const ggml_tensor 
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -9274,7 +9276,7 @@ static bool ggml_cl_mul_mat_iq3_s_dp4a(ggml_backend_t backend, const ggml_tensor
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -9334,7 +9336,7 @@ static bool ggml_cl_mul_mat_iq3_xxs_dp4a(ggml_backend_t backend, const ggml_tens
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -9392,7 +9394,7 @@ static bool ggml_cl_mul_mat_iq1_m_dp4a(ggml_backend_t backend, const ggml_tensor
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -9450,7 +9452,7 @@ static bool ggml_cl_mul_mat_iq1_s_dp4a(ggml_backend_t backend, const ggml_tensor
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -9714,7 +9716,7 @@ static bool ggml_cl_mul_mat_iq4_xs_dp4a(ggml_backend_t backend, const ggml_tenso
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -10074,7 +10076,7 @@ static bool ggml_cl_mul_mat_iq2_s_dp4a(ggml_backend_t backend, const ggml_tensor
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -10134,7 +10136,7 @@ static bool ggml_cl_mul_mat_iq2_xs_dp4a(ggml_backend_t backend, const ggml_tenso
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
@@ -10192,7 +10194,7 @@ static bool ggml_cl_mul_mat_iq2_xxs_dp4a(ggml_backend_t backend, const ggml_tens
     backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks*sizeof(cl_half));
 
     cl_int nb = n_blocks;
-    cl_kernel quant = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+    cl_kernel quant = backend_ctx->kernel_quant_a_q8_1;
     CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &activation));
     CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
     CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));

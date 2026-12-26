@@ -43,17 +43,33 @@
 #define COLS_PER_WG         (SUBGROUPS_PER_WG * COLS_PER_SG)
 #define ROWS_PER_LANE       (S_V / LANES_PER_COLUMN)
 
+#ifndef USE_KHR_SUBGROUP_SHUFFLE
+#define USE_KHR_SUBGROUP_SHUFFLE 0
+#endif
+
 #if USE_QCOM_SUBGROUP_SHUFFLE
 #pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+#elif USE_KHR_SUBGROUP_SHUFFLE
+#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle : enable
 #endif
 
 // XOR-based parallel sum
 // This does a reduction across groups of LANES_PER_COLUMN
 static inline float reduce_add_shmem(float partial, __local float * temp, uint lane) {
-#if USE_QCOM_SUBGROUP_SHUFFLE
+#if LANES_PER_COLUMN == SUBGROUP_SIZE
+    // a whole subgroup per column
+    return sub_group_reduce_add(partial);
+#elif USE_QCOM_SUBGROUP_SHUFFLE
    #pragma unroll
     for (uint s = LANES_PER_COLUMN / 2u; s > 0u; s >>= 1u) {
         partial += qcom_sub_group_shuffle_xor(partial, s, CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, partial);
+    }
+    return partial;
+#elif USE_KHR_SUBGROUP_SHUFFLE
+    // the same pairs in the same order as the local-memory tree below: the same sums
+    #pragma unroll
+    for (uint s = LANES_PER_COLUMN / 2u; s > 0u; s >>= 1u) {
+        partial += sub_group_shuffle_xor(partial, s);
     }
     return partial;
 #else
@@ -108,7 +124,8 @@ kernel void kernel_gated_delta_net(
         global const char * pgb_buf, ulong off_pgb, ulong spg1, ulong spg2, ulong spg3,
         global const char * rep_buf, ulong off_rep,
 #endif
-        uint K) {
+        uint K,
+        global char * sout_buf, ulong off_sout) {
 
     global const float * data_q     = (global const float *)(q_buf     + off_q);
     global const float * data_k     = (global const float *)(k_buf     + off_k);
@@ -117,6 +134,8 @@ kernel void kernel_gated_delta_net(
     global const float * data_beta  = (global const float *)(beta_buf  + off_beta);
     global const float * data_state = (global const float *)(state_buf + off_state);
     global       float * data_dst   = (global       float *)(dst_buf   + off_dst);
+    // the final state: the state part of dst, or the cache rows of a fused CPY
+    global       float * data_sout  = (global       float *)(sout_buf  + off_sout);
 
     const uint head_id     = get_group_id(0);
     const uint seq_id      = get_group_id(1);
@@ -221,7 +240,7 @@ kernel void kernel_gated_delta_net(
             const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
             #pragma unroll
             for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+                data_sout[state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
             }
         }
     }
@@ -330,7 +349,7 @@ kernel void kernel_gated_delta_net(
             const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
             #pragma unroll
             for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+                data_sout[state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
             }
         }
     }

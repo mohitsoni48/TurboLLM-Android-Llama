@@ -59,6 +59,9 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // drop the resident pages of a range that stays mapped (they are read again from the file when touched)
+    void drop_fragment(size_t first, size_t last);
+
     static const bool SUPPORTED;
 
 private:
@@ -89,3 +92,10 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// Read ahead the pages of a range that are not in memory (Linux: mincore, then MADV_WILLNEED on the missing runs; the reads
+// are queued, not waited for). Returns the bytes hinted. No-op elsewhere.
+size_t llama_prefetch_missing(const void * addr, size_t size);
+
+// Major page faults of the process so far (Linux), -1 elsewhere.
+long llama_major_faults();

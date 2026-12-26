@@ -96,6 +96,89 @@ kernel void kernel_rms_norm(
 }
 
 //------------------------------------------------------------------------------
+// rms_norm_scale2: kernel_rms_norm followed by kernel_scale_f32_4 (x*s + b) for one or two tensors of the same shape and
+// strides (the q and k of a gated delta net layer), with the arithmetic of the two kernels. get_group_id(2) is
+// t*ne03 + i03 for tensor t (0, 1). The rows are whole float4 (ne00 % 4 == 0) and dst is contiguous.
+//------------------------------------------------------------------------------
+#ifdef INTEL_GPU
+REQD_SUBGROUP_SIZE_32
+#elif defined (ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_rms_norm_scale2(
+        global char * src0,
+        ulong offset0,
+        global char * src1,
+        ulong offset1,
+        global char * dst0,
+        ulong offsetd0,
+        global char * dst1,
+        ulong offsetd1,
+        int ne00,
+        int ne01,
+        int ne02,
+        int ne03,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03,
+        float eps0,
+        float s0,
+        float b0,
+        float eps1,
+        float s1,
+        float b1,
+        int zero, // 0: keeps the compiler from merging the two products (x*scale)*s, which the unfused kernels round apart
+        local float * sum // Note, the size depends on number of subgroups
+) {
+    const int t   = get_group_id(2) / ne03;
+    const int i03 = get_group_id(2) - t*ne03;
+    const int i02 = get_group_id(1);
+    const int i01 = get_group_id(0);
+
+    global char  * src = t == 0 ? src0 + offset0 : src1 + offset1;
+    global float * dst = (global float *)(t == 0 ? dst0 + offsetd0 : dst1 + offsetd1);
+    const float eps = t == 0 ? eps0 : eps1;
+    const float s   = t == 0 ? s0   : s1;
+    const float b   = t == 0 ? b0   : b1;
+
+    global float4 * x = (global float4 *) (src + i03*nb03 + i02*nb02 + i01*nb01);
+    float4 sumf = 0;
+    float all_sum = 0;
+
+    // parallel sum
+    for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
+        sumf += x[i00] * x[i00];
+    }
+    all_sum = sumf.s0 + sumf.s1 + sumf.s2 + sumf.s3;
+    all_sum = sub_group_reduce_add(all_sum);
+    if (get_sub_group_local_id() == 0) {
+        sum[get_sub_group_id()] = all_sum;
+    }
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // broadcast
+    for (uint i = get_local_size(0) / get_max_sub_group_size() / 2; i > 0; i /= 2) {
+       if (get_local_id(0) < i) {
+           sum[get_local_id(0)] += sum[get_local_id(0) + i];
+       }
+    }
+    if (get_local_id(0) == 0) {
+        sum[0] /= ne00;
+    }
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float mean  = sum[0];
+    const float scale = 1.0f/sqrt(mean + eps);
+
+    global float4 * y = (global float4 *) (dst + i03*ne02*ne01*ne00 + i02*ne01*ne00 + i01*ne00);
+    for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
+        const float4 r = as_float4(as_int4(x[i00] * scale) ^ zero);
+        y[i00] = r * s + b;
+    }
+}
+
+//------------------------------------------------------------------------------
 // rms_norm_mul
 //------------------------------------------------------------------------------
 #ifdef INTEL_GPU

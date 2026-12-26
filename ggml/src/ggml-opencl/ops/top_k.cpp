@@ -40,6 +40,7 @@ void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, const ggml_
     while (2*nth <= MIN(target, max_wg)) {
         nth *= 2;
     }
+    GGML_ASSERT(nth >= 16); // the bucket search sums 16 groups in 16 threads
 
     const size_t n_rows = ggml_nrows(src0);
     const bool tiled = ne00 > 32768 && k > 0 && k <= 256 && n_rows <= 4;
@@ -65,7 +66,7 @@ void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, const ggml_
     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb02));
     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb03));
     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &k));
-    CL_CHECK(clSetKernelArg(kernel, 12, MAX(259, 2*nth)*sizeof(cl_uint), nullptr));
+    CL_CHECK(clSetKernelArg(kernel, 12, MAX(275, 2*nth)*sizeof(cl_uint), nullptr));
     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_mem),   &candidates));
     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &tile_width));
 
@@ -83,13 +84,14 @@ void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, const ggml_
         while (2*nth_merge <= MIN(target_merge, max_wg_merge)) {
             nth_merge *= 2;
         }
+        GGML_ASSERT(nth_merge >= 16);
 
         CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &candidates));
         CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extrad->data_device));
         CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_ulong), &offsetd));
         CL_CHECK(clSetKernelArg(kernel,  3, sizeof(int),      &n_candidates));
         CL_CHECK(clSetKernelArg(kernel,  4, sizeof(int),      &k));
-        CL_CHECK(clSetKernelArg(kernel,  5, MAX(259, 2*nth_merge)*sizeof(cl_uint), nullptr));
+        CL_CHECK(clSetKernelArg(kernel,  5, MAX(275, 2*nth_merge)*sizeof(cl_uint), nullptr));
 
         global_work_size[0] = nth_merge;
         local_work_size[0] = nth_merge;

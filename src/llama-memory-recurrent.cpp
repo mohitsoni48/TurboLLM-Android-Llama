@@ -5,6 +5,7 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-kv-cache.h"
 
 #include <algorithm>
 #include <cassert>
@@ -73,6 +74,10 @@ llama_memory_recurrent::llama_memory_recurrent(
         return it->second.get();
     };
 
+    // as for the KV cache: the state of CPU layers in the host buffer of a GPU that reads it in place, for offloaded ops (only
+    // where the GPU takes the recurrent layers whole)
+    ggml_backend_buffer_type_t borrowing_buft = llama_kv_cache_state_borrowing_buft(model, offload);
+
     r_l.resize(n_layer);
     s_l.resize(n_layer);
     p_l.resize(n_layer);
@@ -95,6 +100,10 @@ llama_memory_recurrent::llama_memory_recurrent(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && borrowing_buft) {
+                buft = borrowing_buft;
+            }
         }
 
         LLAMA_LOG_DEBUG("%s, layer %3d: dev = %s\n", __func__, i, dev_name);

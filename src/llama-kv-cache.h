@@ -17,6 +17,28 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// Whether the caches this thread creates next may be placed in the host buffer of a GPU that reads CPU buffers in place
+// (for ops of CPU layers offloaded to it). Follows the op_offload of the context, default true.
+void llama_kv_cache_set_host_buffer_borrowing(bool value);
+
+// The host buffer type of the first GPU of the model, if that GPU reads it in place and would take some weight matmul of a
+// prefill batch, and the caches this thread creates may borrow it (see above); nullptr otherwise.
+ggml_backend_buffer_type_t llama_kv_cache_borrowing_buft(const llama_model & model, bool offload);
+
+// Whether the recurrent state of CPU layers that this thread creates next may be borrowed in the same way: only where the
+// device takes the recurrent layers whole (a context with an op_offload floor); default false.
+void llama_kv_cache_set_state_borrowing(bool value);
+
+// llama_kv_cache_borrowing_buft() for a recurrent state, nullptr without state borrowing
+ggml_backend_buffer_type_t llama_kv_cache_state_borrowing_buft(const llama_model & model, bool offload);
+
+// Whether the cache this thread creates next may start with a part of its cells and get the rest with use.
+// Only for a cache nothing else is built around; default false. See llama_kv_cache::grow().
+void llama_kv_cache_set_growable(bool value);
+
+// Changes whenever some cache replaced its tensors; a graph built before that must not be reused.
+uint64_t llama_kv_cache_storage_epoch();
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -342,6 +364,20 @@ private:
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
+
+    // Device memory on a phone is committed when a buffer is created, so a cache there starts with size_init cells
+    // and gets more when a batch does not fit, up to size_max. size_max is 0 for a cache that has its full size.
+    uint32_t size_max  = 0;
+    uint32_t size_init = 0;
+
+    // new tensors with size_new cells, the rows in use copied over; false, with the cache unchanged, if a buffer cannot be allocated
+    bool resize_storage(uint32_t size_new);
+
+    // one layer of resize_storage, from size_cur to size_new cells; false, with the layer unchanged, if its buffer cannot be allocated
+    bool resize_layer(kv_layer & layer, uint32_t size_cur, uint32_t size_new, uint32_t n_keep);
+
+    // make the cache hold at least n_cells; false if it cannot get larger
+    bool grow(uint32_t n_cells);
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;

@@ -18,6 +18,8 @@ void ggml_cl_load_kernels_ssm_conv(ggml_backend_opencl_context * backend_ctx) {
 
         CL_CHECK((backend_ctx->ssm_conv.kernel_ssm_conv_f32_f32   = clCreateKernel(prog, "kernel_ssm_conv_f32_f32", &err), err));
         CL_CHECK((backend_ctx->ssm_conv.kernel_ssm_conv_f32_f32_4 = clCreateKernel(prog, "kernel_ssm_conv_f32_f32_4", &err), err));
+        CL_CHECK((backend_ctx->kernel_ssm_conv_f32_f32_4_tile = clCreateKernel(prog, "kernel_ssm_conv_f32_f32_4_tile", &err), err));
+        CL_CHECK((backend_ctx->kernel_ssm_conv_cat_dec = clCreateKernel(prog, "kernel_ssm_conv_cat_dec", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -59,6 +61,31 @@ void ggml_cl_ssm_conv(ggml_backend_t backend, const ggml_tensor * src0, const gg
 
     if (ne10 % 4 == 0) {
         kernel = backend_ctx->ssm_conv.kernel_ssm_conv_f32_f32_4;
+    }
+
+    // prompts with a 4-wide kernel and a contiguous time axis: 16 channels x 64 tokens per work-group through local
+    // memory (the kernel above reads one time row per work-item, a row of stride apart)
+    if (ne10 == 4 && nb00 == sizeof(float) && ne1 >= 16 && backend_ctx->kernel_ssm_conv_f32_f32_4_tile != nullptr &&
+        backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_ssm_conv_f32_f32_4_tile) >= 256) {
+        cl_kernel kt = backend_ctx->kernel_ssm_conv_f32_f32_4_tile;
+        CL_CHECK(clSetKernelArg(kt,  0, sizeof(cl_mem),   &extra0->data_device));
+        CL_CHECK(clSetKernelArg(kt,  1, sizeof(cl_ulong), &offset0));
+        CL_CHECK(clSetKernelArg(kt,  2, sizeof(cl_mem),   &extra1->data_device));
+        CL_CHECK(clSetKernelArg(kt,  3, sizeof(cl_ulong), &offset1));
+        CL_CHECK(clSetKernelArg(kt,  4, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kt,  5, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kt,  6, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kt,  7, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kt,  8, sizeof(cl_ulong), &nb11));
+        CL_CHECK(clSetKernelArg(kt,  9, sizeof(cl_ulong), &nb0));
+        CL_CHECK(clSetKernelArg(kt, 10, sizeof(cl_ulong), &nb1));
+        CL_CHECK(clSetKernelArg(kt, 11, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kt, 12, sizeof(int),      &ne1));
+        CL_CHECK(clSetKernelArg(kt, 13, sizeof(int),      &ne01));
+        size_t gws[] = {(size_t)(ne01 + 15)/16*16, (size_t)(ne1 + 63)/64*16, (size_t)ne2};
+        size_t lws[] = {16, 16, 1};
+        backend_ctx->enqueue_ndrange_kernel(kt, 3, gws, lws, dst);
+        return;
     }
 
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));

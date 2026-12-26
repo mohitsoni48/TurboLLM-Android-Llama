@@ -986,6 +986,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.n_vocab_draft != other.cparams.n_vocab_draft) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
