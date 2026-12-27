@@ -4,6 +4,9 @@
 > here since it already bit us once: the "Prohibited AI Usage" section below bans AI-written PR
 > descriptions and commit messages, not just AI-written code. Write those yourself before opening
 > a PR upstream from this fork.
+>
+> **Branches:** open PRs for TurboLLM against `turbollm`, the branch TurboLLM builds its engines from.
+> Upstream changes reach it through the weekly sync PR (`.github/workflows/turbollm-sync-upstream.yml`).
 
 # Instructions for llama.cpp
 
