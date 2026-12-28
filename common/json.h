@@ -82,6 +82,9 @@ struct common_json_value {
     // note: a nested pair {"a", "b"} does not build, use common_json::array({"a", "b"}) for an array
     common_json_value(std::initializer_list<common_json_item> items);
 
+    template <typename T, typename std::enable_if<std::is_enum<T>::value, int>::type = 0>
+    common_json_value(T val) : common_json_value((typename std::underlying_type<T>::type) val) {}
+
     template <typename T, typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type = 0>
     common_json_value(T val) : type(std::is_signed<T>::value ? VAL_INT : VAL_UINT) {
         if (std::is_signed<T>::value) {
@@ -111,6 +114,7 @@ struct common_json_item {
 // the types common_json_value holds on its own
 // anything else reaches its common_json ctor and recurses forever
 template <typename T> struct common_json_is_value : std::integral_constant<bool,
+    std::is_enum<T>::value ||
     std::is_arithmetic<T>::value ||
     std::is_same<T, std::nullptr_t>::value ||
     std::is_same<T, std::string>::value ||
@@ -264,7 +268,7 @@ class common_json {
     // a plain value gives itself once, same as the backing library
     class iterator {
       public:
-        using iterator_category = std::forward_iterator_tag;
+        using iterator_category = std::bidirectional_iterator_tag;
         using value_type        = common_json;
         using difference_type   = std::ptrdiff_t;
         using pointer           = common_json *;
@@ -272,12 +276,18 @@ class common_json {
 
         iterator(common_json * node, size_t idx) : node(node), idx(idx) {}
 
-        common_json & operator*() const;
-        common_json & value()     const { return **this; }
-        std::string   key()       const;
+        common_json & operator*()  const;
+        common_json * operator->() const { return &**this; }
+        common_json & value()      const { return **this; }
+        std::string   key()        const;
 
         iterator & operator++() {
             idx++;
+            return *this;
+        }
+
+        iterator & operator--() {
+            idx--;
             return *this;
         }
 
@@ -291,6 +301,11 @@ class common_json {
 
     iterator begin() const;
     iterator end()   const;
+
+    using reverse_iterator = std::reverse_iterator<iterator>;
+
+    reverse_iterator rbegin() const { return reverse_iterator(end()); }
+    reverse_iterator rend()   const { return reverse_iterator(begin()); }
 
     // allows: for (const auto & [key, val] : obj.items())
     class items_view {
